@@ -126,6 +126,67 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
     }
 
 
+def _affine_service(record, operand_bytes, *, positive_slope=True):
+    a, b = record["a_ms"], record["b_ms_per_byte"]
+    lower, upper = record["range_bytes"]
+    if (any(not math.isfinite(v) for v in (a, b, lower, upper)) or a < 0 or b < 0
+            or (positive_slope and b == 0) or not 0 < lower <= operand_bytes <= upper):
+        raise ValueError("Invalid affine coefficients or unsupported physical byte range")
+    if record["design_matrix_rank"] != 2 or record["distinct_sizes"] < 3:
+        raise ValueError("Affine service requires identified slope/intercept and three sizes")
+    qualification = record["qualification"]
+    if (qualification["status"] != "PASS" or not qualification["independent"]
+            or not qualification["observations"] or not record["calibration_receipt"]):
+        raise ValueError("Affine service requires independent qualification and raw receipts")
+    if not all(math.isfinite(v) for v in record["signed_residuals_ms"]):
+        raise ValueError("Signed calibration residuals must remain finite and preserved")
+    return a + b * operand_bytes
+
+
+def estimate_plan_local_ms(scenario: Scenario):
+    """Measured HBM proxies, or calibrated full-device TP8 ring approximation."""
+    plan, params = scenario.collective.plan, scenario.collective.local_parameters
+    if params["context"] != plan["context"] or not params["model_identity"]:
+        raise ValueError("Local model/native context identity mismatch")
+    if params["evidence_kind"] not in ("native_measurement", "cpu_fixture"):
+        raise ValueError("Local service requires explicit measured or CPU-fixture evidence")
+    phase, tensors, sizes = plan["phase"], plan["tensors"], plan["sizes"]
+    if phase in ("shared_tp", "routed_tp"):
+        cfg = params["tp_nvlink"]
+        bw, efficiency = cfg["nvlink_one_way_bw_GBps"], cfg["nvlink_efficiency"]
+        latency, overhead = cfg["nvlink_latency_us"], cfg["nvlink_allreduce_launch_overhead_us"]
+        if (not all(math.isfinite(v) for v in (bw, efficiency, latency, overhead))
+                or bw <= 0 or not 0 < efficiency <= 1 or min(latency, overhead) < 0):
+            raise ValueError("Invalid calibrated TP8 effective NVLink parameters")
+        bytes_per_row = tensors[0]["columns"] * tensors[0]["element_size"]
+        values = []
+        for rows in sizes:
+            operand = rows * bytes_per_row
+            _affine_service(cfg["fit"], operand)
+            values.append(2 * (8-1) / 8 * operand / (bw * efficiency * 1e9) * 1000
+                          + 2 * (8-1) * (latency + overhead) / 1000)
+        return tuple(values[rank // 8] for rank in range(16)), 0.0
+    per_rank = []
+    for rank in range(16):
+        own_rows, total_rows = sizes[rank // 8], sum(sizes)
+        copies = params["copy"][str(rank)]
+        local = 0.0
+        for tensor in tensors:
+            row_bytes = tensor["columns"] * tensor["element_size"]
+            copy = copies[tensor["dtype"]]
+            own, total = own_rows * row_bytes, total_rows * row_bytes
+            _affine_service(copy, total / 2)
+            if phase == "dispatch":
+                local += _affine_service(copy, own) + copy["b_ms_per_byte"] * total / 2
+            else:
+                local += _affine_service(params["reduce"][str(rank)], own)
+                local += copy["b_ms_per_byte"] * total / 2
+        per_rank.append(local)
+    feature = sum(sizes) * sum(t["columns"] * t["element_size"] for t in tensors)
+    remainder = _affine_service(params["protocol"], feature, positive_slope=False)
+    return tuple(per_rank), remainder
+
+
 def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:
     # g: GPUs per server in the domain group (1 = fully cross-server, no NVLink needed)
     # n: total ranks in the domain group

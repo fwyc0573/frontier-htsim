@@ -7,6 +7,7 @@ from .intra_server_model import (
     _compute_g_in_group,
     _compute_n_group,
     estimate_intra_server_ms,
+    estimate_plan_local_ms,
 )
 from .runner import run_htsim_runner
 from .schema import Scenario
@@ -21,6 +22,28 @@ def predict_collective_time(
     sc.validate()
 
     root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
+    if sc.collective.plan is not None:
+        local_rank_ms, remainder_ms = estimate_plan_local_ms(sc)
+        tp_only = sc.collective.plan["phase"] in ("shared_tp", "routed_tp")
+        payload = {} if tp_only else run_htsim_runner(
+            repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
+        if not tp_only and "makespan_us" not in payload:
+            raise ValueError("Joint Step HTSIM run did not produce a makespan")
+        network_ms = 0.0 if tp_only else float(payload["makespan_us"]) / 1000
+        if network_ms < 0:
+            raise ValueError("Joint Step HTSIM makespan must be nonnegative")
+        total = network_ms + max(local_rank_ms) + remainder_ms
+        return {
+            "predicted_time_ms": total,
+            "breakdown": {"network_ms": network_ms, "local_rank_ms": local_rank_ms,
+                          "intra_server_ms": max(local_rank_ms), "remainder_ms": remainder_ms,
+                          "combined_ms": total, "combine_rule": "sum"},
+            "assumptions": {"network": "joint8rails_ordered_tensor_root_element_stripes",
+                            "local": "calibrated_full_device_tp8" if tp_only else "measured_copy_add_hbm_proxy",
+                            "remainder": "fitted_effective_remainder_not_isolated_protocol",
+                            "overlap": "none", "evidence_kind": sc.collective.local_parameters["evidence_kind"]},
+            "raw_runner_payload": payload,
+        }
     payload = run_htsim_runner(repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
 
     raw_network_ms = float(payload.get("makespan_us", 0.0)) / 1000.0

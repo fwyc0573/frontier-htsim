@@ -85,6 +85,8 @@ class CollectiveConfig:
     # When set, runner will simulate this specific communication group instead of
     # enumerating all domain groups.
     participant_ranks: Optional[Tuple[int, ...]] = None
+    plan: Optional[Dict[str, Any]] = None
+    local_parameters: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,24 @@ class Scenario:
             raise ValueError(
                 f"nodes mismatch: tp*cp*dp*ep={nodes} but servers*gpus_per_server={expected_nodes}"
             )
+        if self.collective.plan is not None:
+            validate_collective_plan(self.collective.plan)
+            if (self.collective.kind != "plan" or self.collective.tensor_bytes != 0
+                    or self.collective.participant_ranks is not None):
+                raise ValueError("Plan must not contain scalar payload or participant override")
+            if (self.cluster != ClusterConfig(2, 8) or self.parallelism != ParallelismConfig(tp=8, dp=2)
+                    or tuple(self.collective.placement_order or ()) != ("TP", "DP")):
+                raise ValueError("Step plan requires the frozen two-node TP8/DP2 layout")
+            if self.collective.intra_server_combine_rule != "sum" or not self.collective.use_triggers:
+                raise ValueError("Step plan requires sum/no-overlap and group-local triggers")
+            if self.collective.local_parameters is None:
+                raise ValueError("Step plan requires measured local/remainder parameters")
+            for selector in (self.collective.allreduce_model, self.collective.allgather_model,
+                             self.collective.reducescatter_model):
+                if selector not in ("ring_steps", "nccl_ring"):
+                    raise ValueError("Unsupported frozen Step collective algorithm")
+            if type(self.collective.nchannels) is not int or self.collective.nchannels <= 0:
+                raise ValueError("Step channels must be positive")
         if self.cluster.gpus_per_server % self.parallelism.tp != 0:
             raise ValueError("gpus_per_server must be divisible by tp")
         if self.topology.kind not in SUPPORTED_TOPOLOGY_KINDS:
@@ -271,6 +291,7 @@ class Scenario:
             },
             # htsim_runner reads collective params from collective.* (primary path).
             "collective": {
+                **({"plan": self.collective.plan} if self.collective.plan is not None else {}),
                 "type": self.collective.kind,
                 "tensor_bytes": self.collective.tensor_bytes,
                 "domain_dims": list(self.collective.domain_dims or ()),
@@ -327,3 +348,35 @@ class Scenario:
             runner=runner,
             intra_server=intra_server,
         )
+
+
+def validate_collective_plan(plan: Dict[str, Any]) -> None:
+    """Validate serialized workload facts, not another native operator registry."""
+    phase, sizes, tensors = plan["phase"], plan["sizes"], plan["tensors"]
+    if phase not in ("dispatch", "combine", "shared_tp", "routed_tp"):
+        raise ValueError("Unsupported Step plan phase")
+    if len(sizes) != 2 or any(type(n) is not int or n <= 0 for n in sizes):
+        raise ValueError("Step plan needs exact positive DP2 sizes")
+    expected = ([[t, 8+t] for t in range(8)] if phase in ("dispatch", "combine") else
+                [list(range(8)), list(range(8, 16))])
+    if [list(g) for g in plan["groups"]] != expected:
+        raise ValueError("Step plan groups disagree with TP8/DP2 rank order")
+    if not tensors or len({t["name"] for t in tensors}) != len(tensors):
+        raise ValueError("Step requires distinct ordered tensors")
+    if phase != "dispatch" and len(tensors) != 1:
+        raise ValueError("Step combine/TP requires one output tensor")
+    for t in tensors:
+        if not t["name"] or not t["dtype"] or any(type(t[k]) is not int or t[k] <= 0
+                for k in ("columns", "row_stride", "element_size")) or t["columns"] != t["row_stride"]:
+            raise ValueError("Step tensor geometry must be positive and contiguous")
+    if plan["graph_mode"] not in ("none", "full") or (plan["graph_mode"] == "full" and sizes[0] != sizes[1]):
+        raise ValueError("Invalid actual Step graph modality/physical sizes")
+    if not plan["context"] or not plan["buffers"]:
+        raise ValueError("Step requires native context and buffer receipts")
+    uniform = sizes[0] == sizes[1]
+    primitive = ("AllGather" if phase == "dispatch" else "ReduceScatter") if uniform else (
+        "Broadcast" if phase == "dispatch" else "Reduce")
+    stages = ([['AllReduce', 0, None]] if phase in ("shared_tp", "routed_tp") else
+              [[primitive, j, root] for j in range(len(tensors)) for root in ((None,) if uniform else (0, 1))])
+    if [list(s) for s in plan["stages"]] != stages:
+        raise ValueError("Step plan has missing/duplicate/out-of-order tensor/root stages")

@@ -42,6 +42,7 @@ class CollectiveSpec:
     domain_dims: Tuple[str, ...]
     placement_order: Tuple[str, ...]
     exclude_intra_server: bool
+    plan: Optional[dict] = None
     # For collective_type == "allreduce":
     # If true, generate step-by-step ring allreduce using triggers (barriers)
     # instead of starting all steps at time 0.
@@ -529,6 +530,44 @@ def _emit_server_ring_steps(
                 ))
 
 
+def lower_collective_plan(spec: CollectiveSpec, groups):
+    """Ordered group-local stages in one matrix, exact element channel stripes."""
+    from collective_sim_core.schema import validate_collective_plan
+    plan = spec.plan
+    validate_collective_plan(plan)
+    if [list(g) for g in plan["groups"]] != [list(g) for g in groups]:
+        raise ValueError("Explicit Step groups disagree with existing placement")
+    if not spec.use_triggers or plan["phase"] not in ("dispatch", "combine"):
+        raise ValueError("Network lowering requires triggered DP dispatch/combine")
+    selector = spec.allgather_model if plan["phase"] == "dispatch" else spec.reducescatter_model
+    if selector not in ("ring_steps", "nccl_ring") or spec.nchannels <= 0:
+        raise ValueError("Unsupported frozen Step channel model")
+    channels = 1 if selector == "ring_steps" else spec.nchannels
+    flows, triggers = [], []
+    for group in groups:
+        release = None
+        for index, (primitive, tensor_index, root) in enumerate(plan["stages"]):
+            tensor = plan["tensors"][tensor_index]
+            directions = ((0, 1), (1, 0)) if root is None else (
+                ((root, 1-root),) if primitive == "Broadcast" else ((1-root, root),))
+            stage = []
+            for src, dst in directions:
+                owner = src if primitive in ("Broadcast", "AllGather") else dst
+                elements = plan["sizes"][owner] * tensor["columns"]
+                quotient, remainder = divmod(elements, channels)
+                for channel in range(channels):
+                    count = quotient + (channel < remainder)
+                    if count:
+                        stage.append((group[src], group[dst], count * tensor["element_size"]))
+            done = len(triggers) + 1 if index + 1 < len(plan["stages"]) else None
+            if done is not None:
+                triggers.append(TriggerDef(done, "barrier", len(stage)))
+            flows.extend(FlowDef(src, dst, size, start=0 if release is None else None,
+                         trigger=release, send_done_trigger=done) for src, dst, size in stage)
+            release = done
+    return flows, triggers
+
+
 def generate_tm_from_spec(
     out_dir: Path,
     *,
@@ -575,6 +614,14 @@ def generate_tm_from_spec(
 
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
+    if spec.plan is not None:
+        if spec.collective_type != "plan" or tensor_bytes != 0 or spec.participant_ranks:
+            raise ValueError("Plan cannot use scalar payload/participant override")
+        if (nodes, servers, gpus_per_server, tp, cp, dp, ep) != (16, 2, 8, 8, 1, 2, 1):
+            raise ValueError("Step plan requires two-node TP8/DP2")
+        flows, triggers = lower_collective_plan(spec, groups)
+        _write_tm(cm_path, nodes=nodes, flows=flows, triggers=triggers)
+        return cm_path, len(flows)
     if spec.collective_type == "alltoall":
         for g in groups:
             n = len(g)
@@ -1445,6 +1492,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("p2p_src_index", _spec_get(spec, "collective.src_index", _spec_get(spec, "p2p_src_index", None)))
     set_if_none("p2p_dst_index", _spec_get(spec, "collective.dst_index", _spec_get(spec, "p2p_dst_index", None)))
     set_if_none("p2p_direction", _spec_get(spec, "collective.direction", _spec_get(spec, "p2p_direction", None)))
+    args.plan = _spec_get(spec, "collective.plan", None)
     participant_ranks = _spec_get(spec, "collective.participant_ranks", _spec_get(spec, "participant_ranks", None))
     if isinstance(participant_ranks, (list, tuple)):
         participant_ranks = ",".join(str(rank) for rank in participant_ranks)
@@ -2073,7 +2121,7 @@ def run_htsim(
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Run htsim_ndp with a simple Python interface.")
     ap.add_argument("--spec", type=str, default="", help="Spec file (JSON/YAML). CLI args override spec fields.")
-    ap.add_argument("--collective-type", choices=["alltoall", "allreduce", "allgather", "reducescatter", "p2p", "t2g"], default=None)
+    ap.add_argument("--collective-type", choices=["alltoall", "allreduce", "allgather", "reducescatter", "p2p", "t2g", "plan"], default=None)
     ap.add_argument("--domain-dims", type=str, default=None)
     ap.add_argument("--placement-order", type=str, default=None)
     ap.add_argument("--exclude-intra-server", default=None, action=argparse.BooleanOptionalAction)
@@ -2380,7 +2428,7 @@ def main(argv: list[str]) -> int:
     # Only an all-to-all defines an empty payload: every pair still exchanges one
     # byte. The other kinds size their cross-server flows from the payload, and
     # htsim never finishes a zero-size flow.
-    if args.tensor_bytes == 0 and args.collective_type != "alltoall":
+    if args.tensor_bytes == 0 and args.collective_type not in ("alltoall", "plan"):
         print(f"Error: tensor_bytes=0 is defined only for alltoall, not {args.collective_type}.", file=sys.stderr)
         return 2
 
@@ -2440,6 +2488,7 @@ def main(argv: list[str]) -> int:
 
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
+        plan=getattr(args, "plan", None),
         domain_dims=_parse_dim_list(args.domain_dims),
         placement_order=_parse_dim_list(args.placement_order),
         exclude_intra_server=bool(args.exclude_intra_server),
