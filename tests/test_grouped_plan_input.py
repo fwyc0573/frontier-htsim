@@ -37,7 +37,7 @@ def affine(a=1., b=.001):
 
 def scenario(plan):
     params = dict(context=plan["context"], model_identity="cpu_fixture", evidence_kind="cpu_fixture",
-        copy={str(r):{d:affine() for d in ("float8_e4m3fn","float32","int32","bfloat16")}
+        copy={str(r):{d:affine() for d in ("activation","weights","ids","scales","output")}
               for r in range(16)}, reduce={str(r):affine(2.) for r in range(16)}, protocol=affine(3.,0.))
     return Scenario(ClusterConfig(2,8), ParallelismConfig(tp=8,dp=2), collective=CollectiveConfig(
         kind="plan", tensor_bytes=0, domain_dims=("DP",), placement_order=("TP","DP"),
@@ -75,7 +75,7 @@ def test_local_proxy_and_signed_fit_evidence_are_not_zero_or_clipped():
     assert ranks[0] == pytest.approx(4+.001*16*rowbytes+.001*17*rowbytes/2)
     assert ranks[8] == pytest.approx(4+.001*rowbytes+.001*17*rowbytes/2)
     assert remainder == 3. and sc.collective.local_parameters["protocol"]["signed_residuals_ms"][0] < 0
-    sc.collective.local_parameters["copy"]["0"]["float32"]["b_ms_per_byte"]=0
+    sc.collective.local_parameters["copy"]["0"]["weights"]["b_ms_per_byte"]=0
     with pytest.raises(ValueError,match="coefficients"):
         estimate_plan_local_ms(sc)
 

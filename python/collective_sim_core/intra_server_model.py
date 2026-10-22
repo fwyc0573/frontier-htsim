@@ -162,29 +162,45 @@ def estimate_plan_local_ms(scenario: Scenario):
         values = []
         for rows in sizes:
             operand = rows * bytes_per_row
-            _affine_service(cfg["fit"], operand)
-            values.append(2 * (8-1) / 8 * operand / (bw * efficiency * 1e9) * 1000
-                          + 2 * (8-1) * (latency + overhead) / 1000)
+            fitted = _affine_service(cfg["fit"], operand)
+            modeled = (2 * (8-1) / 8 * operand / (bw * efficiency * 1e9) * 1000
+                       + 2 * (8-1) * (latency + overhead) / 1000)
+            if not math.isclose(fitted, modeled, rel_tol=1e-10, abs_tol=1e-12):
+                raise ValueError("TP8 effective fields disagree with their measured affine fit")
+            values.append(modeled)
         return tuple(values[rank // 8] for rank in range(16)), 0.0
-    per_rank = []
     for rank in range(16):
         own_rows, total_rows = sizes[rank // 8], sum(sizes)
         copies = params["copy"][str(rank)]
-        local = 0.0
         for tensor in tensors:
             row_bytes = tensor["columns"] * tensor["element_size"]
-            copy = copies[tensor["dtype"]]
+            copy = copies[tensor["name"]]
             own, total = own_rows * row_bytes, total_rows * row_bytes
             _affine_service(copy, total / 2)
             if phase == "dispatch":
-                local += _affine_service(copy, own) + copy["b_ms_per_byte"] * total / 2
+                _affine_service(copy, own)
             else:
-                local += _affine_service(params["reduce"][str(rank)], own)
-                local += copy["b_ms_per_byte"] * total / 2
-        per_rank.append(local)
+                _affine_service(copy, own)
+                _affine_service(params["reduce"][str(rank)], own)
     feature = sum(sizes) * sum(t["columns"] * t["element_size"] for t in tensors)
     remainder = _affine_service(params["protocol"], feature, positive_slope=False)
-    return tuple(per_rank), remainder
+    return plan_memory_service_ms(plan,params["copy"],params["reduce"]), remainder
+
+
+def plan_memory_service_ms(plan, copies, reductions):
+    """One frozen HBM proxy equation, also used before candidate remainder fitting."""
+    per_rank=[]
+    for rank in range(16):
+        value=0.
+        for tensor in plan["tensors"]:
+            row_bytes=tensor["columns"]*tensor["element_size"]
+            own=plan["sizes"][rank//8]*row_bytes
+            copy=copies[str(rank)][tensor["name"]]
+            local=copy if plan["phase"] == "dispatch" else reductions[str(rank)]
+            value+=local["a_ms"]+local["b_ms_per_byte"]*own
+            value+=copy["b_ms_per_byte"]*sum(plan["sizes"])*row_bytes/2
+        per_rank.append(value)
+    return tuple(per_rank)
 
 
 def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:

@@ -532,6 +532,7 @@ def _emit_server_ring_steps(
 
 def lower_collective_plan(spec: CollectiveSpec, groups):
     """Ordered group-local stages in one matrix, exact element channel stripes."""
+    sys.path.insert(0, str(REPO_ROOT / "python"))
     from collective_sim_core.schema import validate_collective_plan
     plan = spec.plan
     validate_collective_plan(plan)
