@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 from typing import Any, Dict, Union
 
 from .intra_server_model import (
@@ -11,6 +12,16 @@ from .intra_server_model import (
 )
 from .runner import run_htsim_runner
 from .schema import Scenario
+
+
+def completed_plan_network_ms(payload):
+    """Require the nonempty joint workload to finish before using its makespan."""
+    expected,finished=payload.get("expected_flows"),payload.get("finished_flows")
+    makespan=float(payload.get("makespan_us",float("nan")))
+    if (type(expected) is not int or expected <= 0 or type(finished) is not int or
+            finished != expected or not math.isfinite(makespan) or makespan <= 0):
+        raise ValueError("Joint Step HTSIM requires all flows and a positive finite completed makespan")
+    return makespan/1000
 
 
 def predict_collective_time(
@@ -27,11 +38,7 @@ def predict_collective_time(
         tp_only = sc.collective.plan["phase"] in ("shared_tp", "routed_tp")
         payload = {} if tp_only else run_htsim_runner(
             repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
-        if not tp_only and "makespan_us" not in payload:
-            raise ValueError("Joint Step HTSIM run did not produce a makespan")
-        network_ms = 0.0 if tp_only else float(payload["makespan_us"]) / 1000
-        if network_ms < 0:
-            raise ValueError("Joint Step HTSIM makespan must be nonnegative")
+        network_ms = 0.0 if tp_only else completed_plan_network_ms(payload)
         total = network_ms + max(local_rank_ms) + remainder_ms
         return {
             "predicted_time_ms": total,

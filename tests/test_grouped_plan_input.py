@@ -103,3 +103,17 @@ def test_actual_htsim_completes_all_joint_flows_and_composes_the_result(tmp_path
     assert raw["finished_flows"] == raw["expected_flows"] > 0
     assert raw["tm_total_bytes"] == 8*17*4288 and breakdown["network_ms"] > 0
     assert result["predicted_time_ms"] == pytest.approx(breakdown["network_ms"]+109.056+3.)
+
+
+@pytest.mark.parametrize("payload", [
+    {"expected_flows":8,"finished_flows":7,"makespan_us":1.},
+    {"expected_flows":8,"finished_flows":0,"makespan_us":0.},
+    {"expected_flows":8,"finished_flows":8,"makespan_us":0.},
+    {"expected_flows":8,"finished_flows":8,"makespan_us":float("nan")},
+    {"expected_flows":8,"finished_flows":8,"makespan_us":float("inf")},
+])
+def test_joint_plan_rejects_incomplete_or_invalid_runner_results(monkeypatch,payload):
+    from collective_sim_core import predictor
+    monkeypatch.setattr(predictor,"run_htsim_runner",lambda **kw:payload)
+    with pytest.raises(ValueError,match="completed"):
+        predictor.predict_collective_time(scenario(workload()),repo_root=ROOT)
