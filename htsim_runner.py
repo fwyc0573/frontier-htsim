@@ -1667,7 +1667,7 @@ def _run_with_heartbeat(
 
     start = time.time()
     scan_pos = 0
-    finished_cnt = 0
+    finished_ids: set[str] = set()
     requested_terminate = False
     with stdout_path.open("w") as out_f, stderr_path.open("w") as err_f:
         p = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, env=env, stdout=out_f, stderr=err_f)
@@ -1678,20 +1678,23 @@ def _run_with_heartbeat(
             if rc is not None:
                 break
             def _scan_finished_incremental() -> None:
-                nonlocal scan_pos, finished_cnt
+                nonlocal scan_pos
                 try:
                     out_f.flush()
                     with stdout_path.open("rb") as rf:
                         rf.seek(scan_pos)
                         chunk = rf.read()
+                    # Read complete lines only; a line cut at the read boundary is read next time.
+                    chunk = chunk[:chunk.rfind(b"\n") + 1]
                     if chunk:
                         scan_pos += len(chunk)
-                        finished_cnt += chunk.count(b" finished at ")
+                        finished_ids.update(
+                            m.group(1) for m in FINISHED_RE.finditer(chunk.decode(errors="replace")))
                 except Exception:
                     pass
 
             # Scan stdout at most once per loop iteration, then reuse the updated
-            # finished_cnt for both stop_on_finished and heartbeat display.
+            # finished_ids for both stop_on_finished and heartbeat display.
             need_scan = (stop_on_finished and expected_flows is not None and expected_flows > 0) or (
                 progress and heartbeat_s > 0 and (now - last) >= heartbeat_s
             )
@@ -1699,9 +1702,9 @@ def _run_with_heartbeat(
                 _scan_finished_incremental()
 
             if stop_on_finished and expected_flows is not None and expected_flows > 0:
-                if finished_cnt >= expected_flows:
+                if len(finished_ids) >= expected_flows:
                     if progress:
-                        _eprint(f"[htsim_runner] all flows finished ({finished_cnt}/{expected_flows}); terminating early")
+                        _eprint(f"[htsim_runner] all flows finished ({len(finished_ids)}/{expected_flows}); terminating early")
                     requested_terminate = True
                     p.terminate()
             if progress and heartbeat_s > 0 and (now - last) >= heartbeat_s:
@@ -1713,12 +1716,12 @@ def _run_with_heartbeat(
                 if expected_flows is not None and expected_flows > 0:
                     _eprint(
                         f"[htsim_runner] running... elapsed={now-start:.1f}s "
-                        f"out_log_size={sz} bytes finished_flows={finished_cnt}/{expected_flows}"
+                        f"out_log_size={sz} bytes finished_flows={len(finished_ids)}/{expected_flows}"
                     )
                 else:
                     _eprint(
                         f"[htsim_runner] running... elapsed={now-start:.1f}s "
-                        f"out_log_size={sz} bytes finished_flows={finished_cnt}"
+                        f"out_log_size={sz} bytes finished_flows={len(finished_ids)}"
                     )
             time.sleep(0.2)
         if rc != 0:

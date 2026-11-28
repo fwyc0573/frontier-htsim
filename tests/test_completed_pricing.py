@@ -2,12 +2,14 @@
 
 A run that stops at its time horizon with a flow outstanding must raise rather
 than return its partial makespan. A workload without flows is an explicit no-op.
-The runner counts distinct flow ids, so a repeated finish line cannot stand in
-for a missing flow. These tests need no simulator binary.
+The runner counts distinct flow ids, both for the price and for stopping a run
+early, so a repeated finish line cannot stand in for a missing flow. These tests
+need no simulator binary.
 """
 
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -16,7 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
-from htsim_runner import _parse_finished_times  # noqa: E402
+from htsim_runner import _parse_finished_times, _run_with_heartbeat  # noqa: E402
 from collective_sim_core import predictor  # noqa: E402
 from collective_sim_core.schema import Scenario  # noqa: E402
 
@@ -59,3 +61,22 @@ def test_a_repeated_finish_line_counts_one_flow(tmp_path):
         "Flow intra_8_9 flow_id 2 finished at 10.0 total bytes 512\n"
     )
     assert _parse_finished_times(out) == (2, 11.0)
+
+
+def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
+    # Flow 1 reports twice before flow 2 finishes; the run must go on until flow 2 has finished.
+    script = (
+        "import time\n"
+        "print('Flow a flow_id 1 finished at 1.0 total bytes 1', flush=True)\n"
+        "print('Flow a flow_id 1 finished at 2.0 total bytes 1', flush=True)\n"
+        "time.sleep(1.0)\n"
+        "print('Flow b flow_id 2 finished at 3.0 total bytes 1', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    out = tmp_path / "run.out"
+    start = time.monotonic()
+    _run_with_heartbeat([sys.executable, "-c", script], cwd=None, stdout_path=out,
+                        stderr_path=tmp_path / "run.err", heartbeat_s=0, progress=False,
+                        stop_on_finished=True, expected_flows=2)
+    assert time.monotonic() - start < 30
+    assert _parse_finished_times(out) == (2, 3.0)
