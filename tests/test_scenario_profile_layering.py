@@ -52,7 +52,7 @@ def test_a_profile_supplies_the_hardware_sections_for_the_actual_server_count(se
     sc = Scenario.from_dict(data(servers=servers, profile="h800_rail"))
     assert sc.topology.servers_per_tor == servers_per_tor
     assert (sc.topology.spines, sc.topology.paths) == (8, 8)
-    assert sc.network == NetworkConfig()
+    assert (sc.network.linkspeed_mbps, sc.network.cwnd) == (200_000, 32)
     assert sc.intra_server.model == "nvlink_analytic"
     assert (sc.intra_server.nvlink_one_way_bw_GBps, sc.intra_server.nvlink_latency_us) == (200.0, 0.6)
 
@@ -67,10 +67,10 @@ def test_an_explicit_field_overrides_the_profile_and_the_rest_stays_from_the_pro
 
 
 @pytest.mark.parametrize("network, cwnd", [
-    ({}, 64),
+    ({}, 32),
     ({"linkspeed_mbps": 800_000}, 128),
     ({"linkspeed_mbps": 800_000, "cwnd": 40}, 40),
-    ({"q": 256}, 64),
+    ({"q": 256}, 32),
 ])
 def test_the_window_is_derived_again_only_for_an_overriding_link_speed(network, cwnd):
     assert Scenario.from_dict(data(profile="h800_rail", network=network)).network.cwnd == cwnd
@@ -98,3 +98,4 @@ def test_the_h200_profile_is_registered_with_its_nvlink_values():
     sc = Scenario.from_dict(data(profile="h200_rail"))
     assert sc.intra_server == IntraServerConfig(model="nvlink_analytic", nvlink_one_way_bw_GBps=450.0,
                                                 nvlink_latency_us=0.5, nvlink_efficiency=0.8)
+    assert (sc.network.linkspeed_mbps, sc.network.cwnd) == (400_000, 64)

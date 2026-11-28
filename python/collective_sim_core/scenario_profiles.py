@@ -111,6 +111,16 @@ def intra_a800_nvlink() -> IntraServerConfig:
     )
 
 
+def network_h800_ib() -> NetworkConfig:
+    """H800 server NIC: NCCL reports 200000 Mb/s for each IB device."""
+    return NetworkConfig(linkspeed_mbps=200_000)
+
+
+def network_h200_ib() -> NetworkConfig:
+    """H200 server NIC: the Stepfun-IB NCCL plugin reports 400000 Mb/s for each bond device."""
+    return NetworkConfig(linkspeed_mbps=400_000)
+
+
 def topology_rail_optimized(
     *,
     servers: int,
@@ -256,7 +266,7 @@ def scenario_profile_h800_rail(
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network,
+        network=network or network_h800_ib(),
         runner=runner,
         intra_server=intra_h800_nvlink(),
     )
@@ -278,7 +288,7 @@ def scenario_profile_h200_rail(
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network,
+        network=network or network_h200_ib(),
         runner=runner,
         intra_server=intra_h200_nvlink(),
     )
