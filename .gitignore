@@ -37,5 +37,6 @@ idmap.txt
 # descending into the directory, which makes the negation below unreachable.
 tests/*
 !tests/test_zero_payload_input.py
+!tests/test_scenario_profile_layering.py
 nccl/
 nccl_analysis/

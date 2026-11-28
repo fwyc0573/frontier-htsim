@@ -26,6 +26,11 @@ def cluster_h800_8gpu(servers: int) -> ClusterConfig:
     return ClusterConfig(servers=servers, gpus_per_server=8)
 
 
+def cluster_h200_8gpu(servers: int) -> ClusterConfig:
+    """Common cluster template: H200 server with 8 GPUs."""
+    return ClusterConfig(servers=servers, gpus_per_server=8)
+
+
 def cluster_a100_8gpu(servers: int) -> ClusterConfig:
     """Common cluster template: A100 server with 8 GPUs."""
     return ClusterConfig(servers=servers, gpus_per_server=8)
@@ -60,6 +65,20 @@ def intra_h800_nvlink() -> IntraServerConfig:
         model="nvlink_analytic",
         nvlink_one_way_bw_GBps=200.0,
         nvlink_latency_us=0.6,
+        nvlink_efficiency=0.8,
+    )
+
+
+def intra_h200_nvlink() -> IntraServerConfig:
+    """
+    Starter NVLink profile for H200 SXM servers (fourth-generation NVLink, as on H100).
+    nvlink_one_way_bw_GBps is single-direction (one-way) bandwidth in GB/s.
+    These are baseline defaults and should be calibrated against real measurements.
+    """
+    return IntraServerConfig(
+        model="nvlink_analytic",
+        nvlink_one_way_bw_GBps=450.0,
+        nvlink_latency_us=0.5,
         nvlink_efficiency=0.8,
     )
 
@@ -243,6 +262,28 @@ def scenario_profile_h800_rail(
     )
 
 
+def scenario_profile_h200_rail(
+    *,
+    servers: int,
+    collective: CollectiveConfig,
+    parallelism: ParallelismConfig,
+    network: NetworkConfig | None = None,
+    runner: RunnerConfig | None = None,
+) -> Scenario:
+    """Scenario profile: H200 8-GPU servers + rail-optimized topology + H200 NVLink."""
+    cluster = cluster_h200_8gpu(servers)
+    topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
+    return scenario_template(
+        cluster=cluster,
+        topology=topology,
+        collective=collective,
+        parallelism=parallelism,
+        network=network,
+        runner=runner,
+        intra_server=intra_h200_nvlink(),
+    )
+
+
 def scenario_profile_h100_fattree(
     *,
     servers: int,
@@ -373,6 +414,7 @@ _SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = {
     "h100_fattree": scenario_profile_h100_fattree,
     "h800_rail":    scenario_profile_h800_rail,
     "h800_fattree": scenario_profile_h800_fattree,
+    "h200_rail":    scenario_profile_h200_rail,
     "a100_rail":    scenario_profile_a100_rail,
     "a100_fattree": scenario_profile_a100_fattree,
     "a800_rail":    scenario_profile_a800_rail,

@@ -334,11 +334,33 @@ class Scenario:
             raise ValueError("collective.placement_order is required")
         cluster = ClusterConfig(**data["cluster"])
         parallelism = ParallelismConfig(**data.get("parallelism", {}))
-        topology = TopologyConfig(**data.get("topology", {}))
         collective = CollectiveConfig(**collective_raw)
-        network = NetworkConfig(**data.get("network", {}))
+        topology_raw = dict(data.get("topology", {}))
+        network_raw = dict(data.get("network", {}))
+        intra_server_raw = dict(data.get("intra_server", {}))
+        profile_name = data.get("scenario_profile")
+        if profile_name is not None:
+            # A named profile supplies the hardware sections; an explicit field overrides it.
+            from .scenario_profiles import get_scenario_profile_builder
+
+            profile = get_scenario_profile_builder(profile_name)(
+                servers=cluster.servers, collective=collective, parallelism=parallelism
+            )
+            if profile.cluster.gpus_per_server != cluster.gpus_per_server:
+                raise ValueError(
+                    f"scenario profile {profile_name!r} describes servers with "
+                    f"{profile.cluster.gpus_per_server} GPUs; the cluster has {cluster.gpus_per_server}"
+                )
+            if "linkspeed_mbps" in network_raw and "cwnd" not in network_raw:
+                # The profile's window belongs to its own link speed.
+                network_raw["cwnd"] = None
+            topology_raw = {**asdict(profile.topology), **topology_raw}
+            network_raw = {**asdict(profile.network), **network_raw}
+            intra_server_raw = {**asdict(profile.intra_server), **intra_server_raw}
+        topology = TopologyConfig(**topology_raw)
+        network = NetworkConfig(**network_raw)
         runner = RunnerConfig(**data.get("runner", {}))
-        intra_server = IntraServerConfig(**data.get("intra_server", {}))
+        intra_server = IntraServerConfig(**intra_server_raw)
         return Scenario(
             cluster=cluster,
             parallelism=parallelism,
