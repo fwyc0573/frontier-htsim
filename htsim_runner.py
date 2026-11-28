@@ -523,7 +523,7 @@ def _emit_ring_steps(
 
 def _emit_ring_chain(
     rings: list[list[int]],
-    chunk_size: int,
+    stripes: list[int],
     *,
     node_to_server: dict[int, int],
     exclude_intra_server: bool,
@@ -535,18 +535,22 @@ def _emit_ring_chain(
 
     A rank forwards step s once it has received step s-1 from its predecessor: the
     receive completion of each flow fires a oneshot trigger that starts the successor's
-    next flow, and step 0 starts at time 0. With exclude_intra_server, a hop inside one
-    server is a timed local transfer. Every channel whose next hop from that sender stays
-    in the server shares the sender's NVLink egress, so the hop takes
-    latency + chunk * shared_channels / bandwidth.
+    next flow, and step 0 starts at time 0. Ring c carries stripes[c] bytes per step. With
+    exclude_intra_server, a hop inside one server is a timed local transfer. Every channel
+    whose next hop from that sender stays in the server shares the sender's NVLink egress,
+    so the hop takes latency + the stripe bytes of those channels / bandwidth.
     """
     n = len(rings[0])
 
     def is_local(ring: list[int], i: int) -> bool:
         return node_to_server[ring[i]] == node_to_server[ring[(i + 1) % n]]
 
-    shared_channels = Counter(ring[i] for ring in rings for i in range(n) if is_local(ring, i))
-    for ring in rings:
+    egress_bytes: Counter = Counter()
+    for ring, stripe in zip(rings, stripes):
+        for i in range(n):
+            if is_local(ring, i):
+                egress_bytes[ring[i]] += stripe
+    for ring, stripe in zip(rings, stripes):
         release: list[Optional[int]] = [None] * n
         for step in range(n - 1):
             done: list[Optional[int]] = [None] * n
@@ -558,12 +562,12 @@ def _emit_ring_chain(
                 intra_server_ps = None
                 if exclude_intra_server and is_local(ring, i):
                     hop_us = 0.0 if nvlink_hop is None else (
-                        nvlink_hop[0] + chunk_size * shared_channels[src] / (nvlink_hop[1] * 1e3))
+                        nvlink_hop[0] + egress_bytes[src] / (nvlink_hop[1] * 1e3))
                     intra_server_ps = round(hop_us * 1e6)
                 # The predecessor of position 0 is position n-1.
                 start_trigger = release[i - 1]
                 flows.append(FlowDef(
-                    src=src, dst=dst, size=chunk_size,
+                    src=src, dst=dst, size=stripe,
                     start=0 if start_trigger is None else None, trigger=start_trigger,
                     recv_done_trigger=done[i], intra_server_ps=intra_server_ps,
                 ))
@@ -998,22 +1002,23 @@ def generate_tm_from_spec(
                                             step_barriers=step_barriers, flows=flows)
                 continue
 
-            # --- nccl_ring: multi-channel ring, chunk = tensor_bytes / nchannels ---
+            # --- nccl_ring: multi-channel ring, exact byte stripes over the nonempty channels ---
             if model == "nccl_ring":
                 nch = spec.nchannels
-                chunk_per_ch = (tensor_bytes + nch - 1) // nch
-                rings = _build_channel_rings(by_server, server_ids, nch)
+                stripes = [b for b in (tensor_bytes // nch + (c < tensor_bytes % nch)
+                                       for c in range(nch)) if b]
+                rings = _build_channel_rings(by_server, server_ids, nch)[:len(stripes)]
                 if len(server_ids) > 1:
-                    _emit_ring_chain(rings, chunk_per_ch, node_to_server=node_to_server,
+                    _emit_ring_chain(rings, stripes, node_to_server=node_to_server,
                                      exclude_intra_server=spec.exclude_intra_server,
                                      nvlink_hop=spec.nvlink_hop, flows=flows, triggers=triggers)
                     continue
                 # One server: (n-1) barrier-chained steps per channel.
                 n_steps = n - 1
-                for ring in rings:
+                for ring, stripe in zip(rings, stripes):
                     # Each channel gets its own independent barrier chain (use_triggers always True).
                     step_barriers = _make_step_barriers(n_steps, n, triggers, use_triggers=True)
-                    _emit_ring_steps(ring, chunk_per_ch, n_steps, step_barriers=step_barriers,
+                    _emit_ring_steps(ring, stripe, n_steps, step_barriers=step_barriers,
                                      node_to_server=node_to_server,
                                      exclude_intra_server=spec.exclude_intra_server, flows=flows)
                 continue

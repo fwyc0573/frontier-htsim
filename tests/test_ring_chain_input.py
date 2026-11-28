@@ -3,12 +3,14 @@
 A rank forwards step s once it has received step s-1 from its predecessor, and a
 hop inside one server is a timed local transfer that htsim runs for the NVLink hop
 time. Every channel whose next hop from a sender stays in its server shares that
-sender's NVLink egress. The traffic-matrix cases run without the simulator; the
+sender's NVLink egress. The channels split the payload into exact byte stripes, and a
+channel left without bytes emits no flow. The traffic-matrix cases run without the simulator; the
 timing case skips unless it has been built (`cd sim && make -j"$(nproc)"`).
 """
 
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -47,7 +49,8 @@ def read_matrix(path):
 
 
 def matrix(tmp_path, *, kind="allgather", servers=2, gpus=2, nchannels=1,
-           nvlink_hop=(NVLINK_LATENCY_US, NVLINK_BW_GBPS), exclude_intra_server=True):
+           nvlink_hop=(NVLINK_LATENCY_US, NVLINK_BW_GBPS), exclude_intra_server=True,
+           tensor_bytes=None):
     nodes = servers * gpus
     spec = CollectiveSpec(
         collective_type=kind, domain_dims=("EP",), placement_order=("TP", "CP", "DP", "EP"),
@@ -57,7 +60,8 @@ def matrix(tmp_path, *, kind="allgather", servers=2, gpus=2, nchannels=1,
     )
     path, count = generate_tm_from_spec(
         tmp_path, spec=spec, nodes=nodes, servers=servers, gpus_per_server=gpus,
-        tp=1, cp=1, dp=1, ep=nodes, tensor_bytes=CHUNK * nchannels, seed=0)
+        tp=1, cp=1, dp=1, ep=nodes,
+        tensor_bytes=CHUNK * nchannels if tensor_bytes is None else tensor_bytes, seed=0)
     flows, triggers = read_matrix(path)
     assert count == len(flows)
     return flows, triggers
@@ -90,6 +94,31 @@ def test_channels_share_the_sender_nvlink_egress(tmp_path, nchannels, shared):
     local = [f for f in flows if is_local(f, 8)]
     assert len(local) == nchannels * 14 * 15 and {f["intra_server_ps"] for f in local} == {hop_ps(shared)}
     assert all("intra_server_ps" not in f for f in flows if not is_local(f, 8))
+
+
+def bytes_sent_per_step(flows, n):
+    sent = Counter()
+    for flow in flows:
+        sent[(flow["id"] - 1) % (n * (n - 1)) // n, flow["src"]] += flow["size"]
+    return sent
+
+
+@pytest.mark.parametrize("servers", [2, 1])
+@pytest.mark.parametrize("tensor_bytes", [1, 5, 8264, 16 * CHUNK + 3])
+def test_channel_stripes_carry_exactly_the_payload(tmp_path, servers, tensor_bytes):
+    n = servers * 8
+    flows, _ = matrix(tmp_path, servers=servers, gpus=8, nchannels=16,
+                      tensor_bytes=tensor_bytes, exclude_intra_server=False)
+    assert len(flows) == min(16, tensor_bytes) * n * (n - 1) and all(f["size"] > 0 for f in flows)
+    assert set(bytes_sent_per_step(flows, n).values()) == {tensor_bytes}
+
+
+def test_local_hop_time_uses_the_stripe_bytes_of_the_sharing_channels(tmp_path):
+    # 8264 bytes on 16 channels give 8 stripes of 517 and 8 of 516. Each sender leaves its
+    # server on two channels, one of each size, so its NVLink egress carries 8264 - 1033 bytes.
+    flows, _ = matrix(tmp_path, gpus=8, nchannels=16, tensor_bytes=8264)
+    hop = round((NVLINK_LATENCY_US + 7231 / (NVLINK_BW_GBPS * 1e3)) * 1e6)
+    assert {f["intra_server_ps"] for f in flows if is_local(f, 8)} == {hop}
 
 
 def test_without_an_nvlink_model_local_hops_take_no_time(tmp_path):
