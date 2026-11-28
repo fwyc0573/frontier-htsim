@@ -41,5 +41,6 @@ tests/*
 !tests/test_ndp_receive_trigger.py
 !tests/test_ring_chain_input.py
 !tests/test_completed_pricing.py
+!tests/test_rail_latency_flags.py
 nccl/
 nccl_analysis/

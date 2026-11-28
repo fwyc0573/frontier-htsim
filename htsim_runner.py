@@ -1989,6 +1989,11 @@ def run_htsim(
     topo_args: list[str] = []
     if topology == "rail":
         topo_args = ["-rail", str(servers), str(spines), str(gpus_per_server), str(servers_per_tor)]
+        # -rail takes its link delays from the command line; a microsecond field overrides.
+        if hop_latency_us is None:
+            hop_latency_us = latency_ns / 1000
+        if switch_latency_us is None:
+            switch_latency_us = switch_latency_ns / 1000
     elif topology == "rail3":
         if not rail3_topo_file:
             raise ValueError("topology=rail3 requires --rail3-topo-file (Rail3 .topo file)")
