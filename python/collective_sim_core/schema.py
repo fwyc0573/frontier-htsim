@@ -312,6 +312,12 @@ class Scenario:
                 "participant_ranks": list(self.collective.participant_ranks or ()),
             },
             "network": asdict(self.network),
+            # htsim_runner times the intra-server hops of cross-server nccl_ring
+            # allgather/reducescatter from this NVLink model.
+            **({"intra_server": {
+                "nvlink_latency_us": self.intra_server.nvlink_latency_us,
+                "nvlink_bw_GBps": self.intra_server.nvlink_one_way_bw_GBps * self.intra_server.nvlink_efficiency,
+            }} if self.intra_server.model == "nvlink_analytic" else {}),
             "sim": {"end_us": self.runner.end_us},
             "runner": {
                 "build": self.runner.build,

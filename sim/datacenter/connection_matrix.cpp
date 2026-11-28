@@ -744,6 +744,8 @@ bool ConnectionMatrix::load(istream& file){
             c->send_done_trigger = 0;
             c->recv_done_trigger = 0;
             c->trigger = 0;
+            c->intra_server = false;
+            c->intra_server_ps = 0;
             c->src = stoi(tokens[0]);
             c->dst = stoi(tokens[0].substr(dstix));
             c->priority = 2000000;
@@ -791,6 +793,10 @@ bool ConnectionMatrix::load(istream& file){
                 } else if (tokens[i] == "prio") {
                     i++;
                     c->priority = stoi(tokens[i]);
+                } else if (tokens[i] == "intra_server_ps") {
+                    i++;
+                    c->intra_server = true;
+                    c->intra_server_ps = stoull(tokens[i]);
                 } else {
                     cerr << "Error: unknown token: " << tokens[i] << " at line "
                          << linecount << endl;

@@ -83,6 +83,12 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
             "note": "domain group has ≤1 GPU per server; no intra-server NVLink transfer",
         }
 
+    if _ring_chain_times_intra_server_hops(scenario):
+        return 0.0, {
+            "intra_server_model": cfg.model,
+            "note": "htsim times the intra-server hops inside the cross-server nccl_ring chain",
+        }
+
     steps = _estimate_steps(scenario)
     bytes_per_rank = _estimate_intra_bytes_per_rank(scenario)
     bw_Bps = (cfg.nvlink_one_way_bw_GBps * 1e9) * max(cfg.nvlink_efficiency, 1e-6)
@@ -201,6 +207,15 @@ def plan_memory_service_ms(plan, copies, reductions):
             value+=copy["b_ms_per_byte"]*sum(plan["sizes"])*row_bytes/2
         per_rank.append(value)
     return tuple(per_rank)
+
+
+def _ring_chain_times_intra_server_hops(scenario: Scenario) -> bool:
+    """Whether htsim_runner prices this collective's NVLink hops itself."""
+    kind = scenario.collective.kind
+    if kind not in ("allgather", "reducescatter"):
+        return False
+    model = scenario.collective.allgather_model if kind == "allgather" else scenario.collective.reducescatter_model
+    return model == "nccl_ring" and _compute_n_group(scenario) > _compute_g_in_group(scenario)
 
 
 def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:

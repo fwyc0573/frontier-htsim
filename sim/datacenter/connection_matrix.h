@@ -21,6 +21,10 @@ struct connection{
     triggerid_t trigger;
     simtime_picosec start;
     int priority;
+    // An intra-server transfer sends no network packet and completes
+    // intra_server_ps after it starts.
+    bool intra_server;
+    simtime_picosec intra_server_ps;
 };
 
 typedef enum {UNSPECIFIED, SINGLE_SHOT, MULTI_SHOT, BARRIER} trigger_type;

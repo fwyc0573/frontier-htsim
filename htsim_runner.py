@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import random
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -59,7 +60,8 @@ class CollectiveSpec:
     # - "hierarchical": NIC-focused: inter-server full-mesh striped across GPUs.
     # - "hierarchical_ring": inter-server ring with S-1 step-by-step barriers.
     # - "nccl_ring": NCCL-accurate multi-channel ring. nchannels independent rings, each rotated
-    #   by channel index. Each channel has its own independent barrier chain (n-1 steps).
+    #   by channel index. A group that spans servers runs each channel as a per-hop chain
+    #   (see _emit_ring_chain); a one-server group keeps per-channel step barriers (n-1 steps).
     #   Per channel chunk = tensor_bytes / nchannels.
     allgather_model: str = "ring_steps"
     # For collective_type == "reducescatter":
@@ -67,7 +69,8 @@ class CollectiveSpec:
     # - "hierarchical": NIC-focused inter-server full-mesh.
     # - "hierarchical_ring": inter-server ring with S-1 step-by-step barriers.
     # - "nccl_ring": NCCL-accurate multi-channel ring. nchannels independent rings, each rotated
-    #   by channel index. Each channel has its own independent barrier chain (n-1 steps).
+    #   by channel index. A group that spans servers runs each channel as a per-hop chain
+    #   (see _emit_ring_chain); a one-server group keeps per-channel step barriers (n-1 steps).
     #   Per channel chunk = tensor_bytes / nchannels.
     reducescatter_model: str = "ring_steps"
     # For collective_type == "alltoall":
@@ -100,6 +103,11 @@ class CollectiveSpec:
     # Only applies to nccl_ring; ring_steps always uses a single ring regardless of this value.
     # Default 1 = backward compatible. NCCL H800 8-NIC rail typical: 8 (or 16 w/ DupChannels).
     nchannels: int = 1
+    # NVLink hop model for the cross-server nccl_ring allgather/reducescatter chain:
+    # (latency_us, effective one-way bandwidth in GB/s). With exclude_intra_server, a hop
+    # inside one server takes the latency plus its chunk over the sender's share of its
+    # NVLink egress; None makes those hops take no time.
+    nvlink_hop: Optional[Tuple[float, float]] = None
     # For collective_type == "p2p":
     # Within each domain group g, connect exactly one pair chosen by indices.
     # This makes it easy to express “1024 pairs” by using an outer dimension
@@ -335,6 +343,9 @@ class FlowDef:
     send_done_trigger: Optional[int] = None
     recv_done_trigger: Optional[int] = None
     prio: Optional[int] = None
+    # Set for an intra-server hop that htsim runs as a timed local transfer of this many
+    # picoseconds instead of a network flow.
+    intra_server_ps: Optional[int] = None
 
 
 def _write_tm(cm_path: Path, *, nodes: int, flows: list[FlowDef], triggers: list[TriggerDef]) -> None:
@@ -362,6 +373,8 @@ def _write_tm(cm_path: Path, *, nodes: int, flows: list[FlowDef], triggers: list
             parts += ["recv_done_trigger", str(int(f.recv_done_trigger))]
         if f.prio:
             parts += ["prio", str(int(f.prio))]
+        if f.intra_server_ps is not None:
+            parts += ["intra_server_ps", str(int(f.intra_server_ps))]
         lines.append(" ".join(parts))
 
     for t in triggers:
@@ -394,7 +407,8 @@ def _read_connections(cm_path: Path) -> Optional[int]:
 def _sum_tm_bytes(cm_path: Path) -> int:
     total = 0
     for ln in cm_path.read_text(errors="ignore").splitlines():
-        if " size " in ln:
+        # Timed intra-server transfers do not cross the network.
+        if " size " in ln and " intra_server_ps " not in ln:
             try:
                 # Robust parsing: allow trailing fields after size (e.g., send_done_trigger/recv_done_trigger/prio).
                 total += int(ln.rsplit(" size ", 1)[1].split()[0])
@@ -505,6 +519,55 @@ def _emit_ring_steps(
                 src=src, dst=dst, start=start_time_r, trigger=start_trig,
                 size=size, send_done_trigger=done_trig,
             ))
+
+
+def _emit_ring_chain(
+    rings: list[list[int]],
+    chunk_size: int,
+    *,
+    node_to_server: dict[int, int],
+    exclude_intra_server: bool,
+    nvlink_hop: Optional[Tuple[float, float]],
+    flows: list[FlowDef],
+    triggers: list[TriggerDef],
+) -> None:
+    """Emit ring allgather/reducescatter channels as per-hop chains.
+
+    A rank forwards step s once it has received step s-1 from its predecessor: the
+    receive completion of each flow fires a oneshot trigger that starts the successor's
+    next flow, and step 0 starts at time 0. With exclude_intra_server, a hop inside one
+    server is a timed local transfer. Every channel whose next hop from that sender stays
+    in the server shares the sender's NVLink egress, so the hop takes
+    latency + chunk * shared_channels / bandwidth.
+    """
+    n = len(rings[0])
+
+    def is_local(ring: list[int], i: int) -> bool:
+        return node_to_server[ring[i]] == node_to_server[ring[(i + 1) % n]]
+
+    shared_channels = Counter(ring[i] for ring in rings for i in range(n) if is_local(ring, i))
+    for ring in rings:
+        release: list[Optional[int]] = [None] * n
+        for step in range(n - 1):
+            done: list[Optional[int]] = [None] * n
+            for i in range(n):
+                src, dst = ring[i], ring[(i + 1) % n]
+                if step + 1 < n - 1:
+                    done[i] = len(triggers) + 1
+                    triggers.append(TriggerDef(id=done[i], type="oneshot"))
+                intra_server_ps = None
+                if exclude_intra_server and is_local(ring, i):
+                    hop_us = 0.0 if nvlink_hop is None else (
+                        nvlink_hop[0] + chunk_size * shared_channels[src] / (nvlink_hop[1] * 1e3))
+                    intra_server_ps = round(hop_us * 1e6)
+                # The predecessor of position 0 is position n-1.
+                start_trigger = release[i - 1]
+                flows.append(FlowDef(
+                    src=src, dst=dst, size=chunk_size,
+                    start=0 if start_trigger is None else None, trigger=start_trigger,
+                    recv_done_trigger=done[i], intra_server_ps=intra_server_ps,
+                ))
+            release = done
 
 
 def _emit_server_ring_steps(
@@ -935,13 +998,19 @@ def generate_tm_from_spec(
                                             step_barriers=step_barriers, flows=flows)
                 continue
 
-            # --- nccl_ring: multi-channel ring with per-channel step barriers ---
+            # --- nccl_ring: multi-channel ring, chunk = tensor_bytes / nchannels ---
             if model == "nccl_ring":
-                # Each channel: (n-1) barrier-chained steps, chunk = tensor_bytes / nchannels.
                 nch = spec.nchannels
                 chunk_per_ch = (tensor_bytes + nch - 1) // nch
+                rings = _build_channel_rings(by_server, server_ids, nch)
+                if len(server_ids) > 1:
+                    _emit_ring_chain(rings, chunk_per_ch, node_to_server=node_to_server,
+                                     exclude_intra_server=spec.exclude_intra_server,
+                                     nvlink_hop=spec.nvlink_hop, flows=flows, triggers=triggers)
+                    continue
+                # One server: (n-1) barrier-chained steps per channel.
                 n_steps = n - 1
-                for ring in _build_channel_rings(by_server, server_ids, nch):
+                for ring in rings:
                     # Each channel gets its own independent barrier chain (use_triggers always True).
                     step_barriers = _make_step_barriers(n_steps, n, triggers, use_triggers=True)
                     _emit_ring_steps(ring, chunk_per_ch, n_steps, step_barriers=step_barriers,
@@ -1489,6 +1558,8 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_empty("reducescatter_model", _spec_get(spec, "collective.reducescatter_model", _spec_get(spec, "reducescatter_model", "")))
     # nchannels (optional)
     set_if_none_or_zero("nchannels", _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None)))
+    set_if_none("nvlink_latency_us", _spec_get(spec, "intra_server.nvlink_latency_us", None))
+    set_if_none("nvlink_bw_GBps", _spec_get(spec, "intra_server.nvlink_bw_GBps", None))
     # p2p (optional)
     set_if_none("p2p_src_index", _spec_get(spec, "collective.src_index", _spec_get(spec, "p2p_src_index", None)))
     set_if_none("p2p_dst_index", _spec_get(spec, "collective.dst_index", _spec_get(spec, "p2p_dst_index", None)))
@@ -2193,6 +2264,17 @@ def main(argv: list[str]) -> int:
             "Default 1. NCCL H800 rail typical: 8 (or 16 w/ DupChannels)."
         ),
     )
+    ap.add_argument(
+        "--nvlink_latency_us", type=float, default=None,
+        help="NVLink hop latency for intra-server hops of the cross-server nccl_ring allgather/reducescatter chain.",
+    )
+    ap.add_argument(
+        "--nvlink_bw_GBps", type=float, default=None,
+        help=(
+            "Effective one-way NVLink bandwidth for those hops. Set together with --nvlink_latency_us; "
+            "without both, intra-server hops take no time."
+        ),
+    )
     ap.add_argument("--topology", default=None, choices=["rail", "rail3", "rail_ocs", "rail_ocs3", "mixnet", "fattree", "fattree3"])
     ap.add_argument("--p2p-src-index", type=int, default=None, help="For collective=p2p: src index within each domain group (default: 0)")
     ap.add_argument("--p2p-dst-index", type=int, default=None, help="For collective=p2p: dst index within each domain group (default: 1)")
@@ -2487,6 +2569,12 @@ def main(argv: list[str]) -> int:
             print("Error: topology=fattree3 requires podsize. Provide via spec(topology.podsize) or --podsize.", file=sys.stderr)
             return 2
 
+    if (args.nvlink_latency_us is None) != (args.nvlink_bw_GBps is None) or (
+        args.nvlink_bw_GBps is not None and args.nvlink_bw_GBps <= 0
+    ):
+        print("Error: set nvlink_latency_us and a positive nvlink_bw_GBps together, or neither.", file=sys.stderr)
+        return 2
+
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
         plan=getattr(args, "plan", None),
@@ -2500,6 +2588,8 @@ def main(argv: list[str]) -> int:
         alltoall_chunk_bytes=int(getattr(args, "alltoall_chunk_bytes", 0) or 0),
         alltoall_chunk_inflight_per_peer=int(getattr(args, "alltoall_chunk_inflight_per_peer", 0) or 0),
         nchannels=int(getattr(args, "nchannels", None) or 1),
+        nvlink_hop=(None if args.nvlink_bw_GBps is None
+                    else (float(args.nvlink_latency_us), float(args.nvlink_bw_GBps))),
         allgather_model=str(getattr(args, "allgather_model", "ring_steps") or "ring_steps"),
         reducescatter_model=str(getattr(args, "reducescatter_model", "ring_steps") or "ring_steps"),
         p2p_src_index=int(args.p2p_src_index),

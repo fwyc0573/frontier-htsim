@@ -38,6 +38,7 @@
 #include "mixnet_config.h"
 #include "mixnet_topology.h"
 #include "ep_group_ocs_topology.h"
+#include "intra_server_transfer.h"
 
 #include <list>
 
@@ -1013,6 +1014,9 @@ int main(int argc, char **argv) {
 
     for (size_t c = 0; c < all_conns->size(); c++){
         connection* crt = all_conns->at(c);
+        if (crt->intra_server) {
+            continue;
+        }
         int src = crt->src;
         int dest = crt->dst;
         path_refcounts[src][dest]++;
@@ -1062,6 +1066,26 @@ int main(int argc, char **argv) {
         connection* crt = all_conns->at(c);
         int src = crt->src;
         int dest = crt->dst;
+        if (crt->intra_server) {
+            IntraServerTransfer* transfer = new IntraServerTransfer(
+                eventlist, "intra_" + ntoa(src) + "_" + ntoa(dest), crt->flowid, crt->size, crt->intra_server_ps);
+            if (crt->flowid) {
+                assert(flowmap.find(crt->flowid) == flowmap.end());
+                flowmap[crt->flowid] = transfer;
+            }
+            if (crt->trigger) {
+                conns->getTrigger(crt->trigger, eventlist)->add_target(*transfer);
+            } else {
+                transfer->start_at(crt->start);
+            }
+            if (crt->send_done_trigger) {
+                transfer->add_done_trigger(*conns->getTrigger(crt->send_done_trigger, eventlist));
+            }
+            if (crt->recv_done_trigger) {
+                transfer->add_done_trigger(*conns->getTrigger(crt->recv_done_trigger, eventlist));
+            }
+            continue;
+        }
         //cout << "Connection " << crt->src << "->" <<crt->dst << " starting at " << crt->start << " size " << crt->size << endl;
 
         ndpSrc = new NdpSrc(NULL, NULL, eventlist,rts);

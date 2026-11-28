@@ -1,0 +1,149 @@
+"""Cross-server nccl_ring all-gather and reduce-scatter run as per-hop chains.
+
+A rank forwards step s once it has received step s-1 from its predecessor, and a
+hop inside one server is a timed local transfer that htsim runs for the NVLink hop
+time. Every channel whose next hop from a sender stays in its server shares that
+sender's NVLink egress. The traffic-matrix cases run without the simulator; the
+timing case skips unless it has been built (`cd sim && make -j"$(nproc)"`).
+"""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+
+REPO = Path(__file__).resolve().parents[1]
+SIMULATOR = REPO / "sim/datacenter/htsim_ndp"
+sys.path.insert(0, str(REPO / "python"))
+sys.path.insert(0, str(REPO))
+
+from htsim_runner import CollectiveSpec, generate_tm_from_spec  # noqa: E402
+from collective_sim_core.intra_server_model import estimate_intra_server_ms  # noqa: E402
+from collective_sim_core.predictor import predict_collective_time  # noqa: E402
+from collective_sim_core.schema import Scenario  # noqa: E402
+
+
+CHUNK = 1_000_000
+NVLINK_LATENCY_US = 1.0
+NVLINK_BW_GBPS = 100.0
+FINISHED = re.compile(r"^Flow (\S+) flow_id (\d+) finished at (\S+) ")
+
+
+def hop_ps(shared_channels):
+    return round((NVLINK_LATENCY_US + CHUNK * shared_channels / (NVLINK_BW_GBPS * 1e3)) * 1e6)
+
+
+def read_matrix(path):
+    flows, triggers = [], {}
+    for tokens in (line.split() for line in path.read_text().splitlines()):
+        if tokens and "->" in tokens[0]:
+            src, dst = map(int, tokens[0].split("->"))
+            flows.append({"src": src, "dst": dst, **dict(zip(tokens[1::2], map(int, tokens[2::2])))})
+        elif tokens[:1] == ["trigger"]:
+            triggers[int(tokens[2])] = tokens[3]
+    return flows, triggers
+
+
+def matrix(tmp_path, *, kind="allgather", servers=2, gpus=2, nchannels=1,
+           nvlink_hop=(NVLINK_LATENCY_US, NVLINK_BW_GBPS), exclude_intra_server=True):
+    nodes = servers * gpus
+    spec = CollectiveSpec(
+        collective_type=kind, domain_dims=("EP",), placement_order=("TP", "CP", "DP", "EP"),
+        exclude_intra_server=exclude_intra_server, use_triggers=True,
+        allgather_model="nccl_ring", reducescatter_model="nccl_ring",
+        nchannels=nchannels, nvlink_hop=nvlink_hop,
+    )
+    path, count = generate_tm_from_spec(
+        tmp_path, spec=spec, nodes=nodes, servers=servers, gpus_per_server=gpus,
+        tp=1, cp=1, dp=1, ep=nodes, tensor_bytes=CHUNK * nchannels, seed=0)
+    flows, triggers = read_matrix(path)
+    assert count == len(flows)
+    return flows, triggers
+
+
+def is_local(flow, gpus):
+    return flow["src"] // gpus == flow["dst"] // gpus
+
+
+@pytest.mark.parametrize("kind", ["allgather", "reducescatter"])
+def test_each_hop_waits_for_its_predecessor(tmp_path, kind):
+    flows, triggers = matrix(tmp_path, kind=kind)
+    n = 4
+    assert len(flows) == n * (n - 1) and set(triggers.values()) == {"oneshot"}
+    assert [f.get("start") for f in flows[:n]] == [0] * n
+    assert all("send_done_trigger" not in f for f in flows)
+    for trigger in triggers:
+        [producer] = [f for f in flows if f.get("recv_done_trigger") == trigger]
+        [consumer] = [f for f in flows if f.get("trigger") == trigger]
+        step, position = divmod(producer["id"] - 1, n)
+        assert producer["dst"] == consumer["src"] and consumer["id"] == (step + 1) * n + (position + 1) % n + 1
+    for flow in flows:
+        assert flow["size"] == CHUNK
+        assert flow.get("intra_server_ps") == (hop_ps(1) if is_local(flow, 2) else None)
+
+
+@pytest.mark.parametrize(("nchannels", "shared"), [(8, 7), (16, 14)])
+def test_channels_share_the_sender_nvlink_egress(tmp_path, nchannels, shared):
+    flows, _ = matrix(tmp_path, gpus=8, nchannels=nchannels)
+    local = [f for f in flows if is_local(f, 8)]
+    assert len(local) == nchannels * 14 * 15 and {f["intra_server_ps"] for f in local} == {hop_ps(shared)}
+    assert all("intra_server_ps" not in f for f in flows if not is_local(f, 8))
+
+
+def test_without_an_nvlink_model_local_hops_take_no_time(tmp_path):
+    flows, _ = matrix(tmp_path, nvlink_hop=None)
+    assert [f["intra_server_ps"] for f in flows if is_local(f, 2)] == [0] * 6
+
+
+def test_network_local_hops_stay_chained_flows(tmp_path):
+    flows, triggers = matrix(tmp_path, nvlink_hop=None, exclude_intra_server=False)
+    assert all("intra_server_ps" not in f and f["size"] == CHUNK for f in flows)
+    assert len(triggers) == 8 and set(triggers.values()) == {"oneshot"}
+
+
+def test_one_server_group_keeps_step_barriers(tmp_path):
+    flows, triggers = matrix(tmp_path, servers=1, gpus=4)
+    assert set(triggers.values()) == {"barrier"} and all("intra_server_ps" not in f for f in flows)
+
+
+def scenario(out_dir, *, servers, gpus):
+    return Scenario.from_dict({
+        "cluster": {"servers": servers, "gpus_per_server": gpus},
+        "parallelism": {"tp": 1, "cp": 1, "dp": 1, "ep": servers * gpus},
+        "collective": {
+            "kind": "allgather", "tensor_bytes": CHUNK, "domain_dims": ["EP"],
+            "placement_order": ["TP", "CP", "DP", "EP"], "exclude_intra_server": True,
+            "use_triggers": True, "allgather_model": "nccl_ring", "nchannels": 1,
+        },
+        "intra_server": {
+            "model": "nvlink_analytic", "nvlink_one_way_bw_GBps": NVLINK_BW_GBPS / 0.5,
+            "nvlink_latency_us": NVLINK_LATENCY_US, "nvlink_efficiency": 0.5,
+        },
+        "topology": {"kind": "rail", "spines": gpus},
+        "runner": {"out_dir": str(out_dir)},
+    })
+
+
+def test_analytic_nvlink_time_is_not_added_twice(tmp_path):
+    spans_servers = scenario(tmp_path, servers=2, gpus=2)
+    assert spans_servers.to_runner_spec()["intra_server"] == {
+        "nvlink_latency_us": NVLINK_LATENCY_US, "nvlink_bw_GBps": NVLINK_BW_GBPS}
+    assert estimate_intra_server_ms(spans_servers)[0] == 0.0
+    assert estimate_intra_server_ms(scenario(tmp_path, servers=1, gpus=4))[0] > 0.0
+
+
+@pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
+def test_local_hops_run_for_their_hop_time(tmp_path):
+    result = predict_collective_time(scenario(tmp_path, servers=2, gpus=2), repo_root=REPO)
+    finished = {}
+    for line in (tmp_path / "run.out").read_text().splitlines():
+        match = FINISHED.match(line)
+        if match:
+            finished[int(match.group(2))] = (match.group(1), float(match.group(3)))
+    assert len(finished) == 12
+    assert finished[1] == ("intra_0_1", hop_ps(1) / 1e6) and finished[3] == ("intra_2_3", hop_ps(1) / 1e6)
+    makespan_ms = max(t for _, t in finished.values()) / 1000.0
+    assert result["breakdown"]["intra_server_ms"] == 0.0
+    assert result["predicted_time_ms"] == pytest.approx(makespan_ms)
