@@ -51,7 +51,7 @@ def latency_flags(tmp_path, monkeypatch, *, latency_ns, switch_latency_ns, **ove
     return {flag: float(cmd[cmd.index(flag) + 1]) for flag in ("-hop_latency", "-switch_latency")}
 
 
-@pytest.mark.parametrize(("latency_ns", "switch_latency_ns"), [(800, 800), (1300, 2100)])
+@pytest.mark.parametrize(("latency_ns", "switch_latency_ns"), [(800, 800), (1300, 2100), (0, 0)])
 def test_the_scenario_delays_reach_the_rail_command(tmp_path, monkeypatch, latency_ns, switch_latency_ns):
     flags = latency_flags(tmp_path, monkeypatch, latency_ns=latency_ns, switch_latency_ns=switch_latency_ns)
     assert flags == {"-hop_latency": latency_ns / 1000, "-switch_latency": switch_latency_ns / 1000}

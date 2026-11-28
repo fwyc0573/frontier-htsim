@@ -1623,8 +1623,9 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_zero("tor_down", _spec_get(spec, "topology.tor_down", _spec_get(spec, "tor_down", None)))
     set_if_none_or_zero("tor_up", _spec_get(spec, "topology.tor_up", _spec_get(spec, "tor_up", None)))
     set_if_none_or_zero("fattree_oversub", _spec_get(spec, "topology.oversub", _spec_get(spec, "fattree_oversub", None)))
-    set_if_none_or_zero("latency_ns", _spec_get(spec, "topology.latency_ns", _spec_get(spec, "latency_ns", None)))
-    set_if_none_or_zero("switch_latency_ns", _spec_get(spec, "topology.switch_latency_ns", _spec_get(spec, "switch_latency_ns", None)))
+    # A zero delay is a real value: the rail topology passes it to the binary.
+    set_if_none("latency_ns", _spec_get(spec, "topology.latency_ns", _spec_get(spec, "latency_ns", None)))
+    set_if_none("switch_latency_ns", _spec_get(spec, "topology.switch_latency_ns", _spec_get(spec, "switch_latency_ns", None)))
     set_if_none("hop_latency_us", _spec_get(spec, "topology.hop_latency_us", _spec_get(spec, "hop_latency_us", None)))
     set_if_none("switch_latency_us", _spec_get(spec, "topology.switch_latency_us", _spec_get(spec, "switch_latency_us", None)))
 
