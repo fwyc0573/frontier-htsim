@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -2585,9 +2586,12 @@ def main(argv: list[str]) -> int:
             return 2
 
     if (args.nvlink_latency_us is None) != (args.nvlink_bw_GBps is None) or (
-        args.nvlink_bw_GBps is not None and args.nvlink_bw_GBps <= 0
+        args.nvlink_bw_GBps is not None
+        and not (math.isfinite(args.nvlink_latency_us) and args.nvlink_latency_us >= 0
+                 and math.isfinite(args.nvlink_bw_GBps) and args.nvlink_bw_GBps > 0)
     ):
-        print("Error: set nvlink_latency_us and a positive nvlink_bw_GBps together, or neither.", file=sys.stderr)
+        print("Error: set a finite nvlink_latency_us >= 0 and a finite nvlink_bw_GBps > 0 together, or neither.",
+              file=sys.stderr)
         return 2
 
     collective_spec = CollectiveSpec(

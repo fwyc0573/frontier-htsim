@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -244,10 +245,12 @@ class Scenario:
                 raise ValueError(
                     "when intra_server.model='nvlink_analytic', collective.exclude_intra_server must be True"
                 )
-            if self.intra_server.nvlink_one_way_bw_GBps <= 0:
-                raise ValueError("intra_server.nvlink_one_way_bw_GBps must be > 0 (one-way bandwidth, GB/s)")
-            if self.intra_server.nvlink_latency_us < 0:
-                raise ValueError("intra_server.nvlink_latency_us must be >= 0")
+            if not (math.isfinite(self.intra_server.nvlink_one_way_bw_GBps)
+                    and self.intra_server.nvlink_one_way_bw_GBps > 0):
+                raise ValueError(
+                    "intra_server.nvlink_one_way_bw_GBps must be finite and > 0 (one-way bandwidth, GB/s)")
+            if not (math.isfinite(self.intra_server.nvlink_latency_us) and self.intra_server.nvlink_latency_us >= 0):
+                raise ValueError("intra_server.nvlink_latency_us must be finite and >= 0")
             if not (0 < self.intra_server.nvlink_efficiency <= 1):
                 raise ValueError("intra_server.nvlink_efficiency must be in (0, 1]")
             if self.intra_server.nvlink_allreduce_launch_overhead_us < 0:

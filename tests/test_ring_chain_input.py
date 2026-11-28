@@ -8,9 +8,12 @@ channel left without bytes emits no flow. The traffic-matrix cases run without t
 timing case skips unless it has been built (`cd sim && make -j"$(nproc)"`).
 """
 
+import json
+import math
 import re
 import sys
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,6 +24,7 @@ SIMULATOR = REPO / "sim/datacenter/htsim_ndp"
 sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
+import htsim_runner  # noqa: E402
 from htsim_runner import CollectiveSpec, generate_tm_from_spec  # noqa: E402
 from collective_sim_core.intra_server_model import estimate_intra_server_ms  # noqa: E402
 from collective_sim_core.predictor import predict_collective_time  # noqa: E402
@@ -161,6 +165,35 @@ def test_analytic_nvlink_time_is_not_added_twice(tmp_path):
         "nvlink_latency_us": NVLINK_LATENCY_US, "nvlink_bw_GBps": NVLINK_BW_GBPS}
     assert estimate_intra_server_ms(spans_servers)[0] == 0.0
     assert estimate_intra_server_ms(scenario(tmp_path, servers=1, gpus=4))[0] > 0.0
+
+
+@pytest.mark.parametrize("hop", [
+    {"nvlink_latency_us": -1.0}, {"nvlink_latency_us": math.nan}, {"nvlink_latency_us": math.inf},
+    {"nvlink_one_way_bw_GBps": 0.0}, {"nvlink_one_way_bw_GBps": math.nan}, {"nvlink_one_way_bw_GBps": math.inf},
+])
+def test_the_scenario_rejects_an_invalid_local_hop(tmp_path, hop):
+    sc = scenario(tmp_path, servers=2, gpus=2)
+    with pytest.raises(ValueError, match="intra_server.nvlink"):
+        replace(sc, intra_server=replace(sc.intra_server, **hop)).validate()
+
+
+def test_the_scenario_accepts_a_zero_hop_latency(tmp_path):
+    sc = scenario(tmp_path, servers=2, gpus=2)
+    replace(sc, intra_server=replace(sc.intra_server, nvlink_latency_us=0.0)).validate()
+
+
+@pytest.mark.parametrize(("latency_us", "bw_GBps"), [
+    (-1.0, NVLINK_BW_GBPS), (math.nan, NVLINK_BW_GBPS), (math.inf, NVLINK_BW_GBPS),
+    (NVLINK_LATENCY_US, 0.0), (NVLINK_LATENCY_US, math.nan), (NVLINK_LATENCY_US, math.inf),
+    (NVLINK_LATENCY_US, None),
+])
+def test_the_runner_rejects_an_invalid_local_hop_before_writing_a_matrix(tmp_path, latency_us, bw_GBps):
+    spec = scenario(tmp_path, servers=2, gpus=2).to_runner_spec()
+    spec["intra_server"] = {"nvlink_latency_us": latency_us, "nvlink_bw_GBps": bw_GBps}
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+    assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 2
+    assert not list(tmp_path.rglob("*.cm"))
 
 
 @pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
