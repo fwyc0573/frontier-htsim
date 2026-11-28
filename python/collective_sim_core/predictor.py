@@ -14,13 +14,14 @@ from .runner import run_htsim_runner
 from .schema import Scenario
 
 
-def completed_plan_network_ms(payload):
-    """Require the nonempty joint workload to finish before using its makespan."""
+def completed_network_ms(payload):
+    """Require a nonempty workload to finish every flow before using its makespan."""
     expected,finished=payload.get("expected_flows"),payload.get("finished_flows")
     makespan=float(payload.get("makespan_us",float("nan")))
     if (type(expected) is not int or expected <= 0 or type(finished) is not int or
             finished != expected or not math.isfinite(makespan) or makespan <= 0):
-        raise ValueError("Joint Step HTSIM requires all flows and a positive finite completed makespan")
+        raise ValueError(f"HTSIM pricing requires all flows and a positive finite completed makespan; "
+                         f"finished {finished} of {expected} flows, makespan {makespan} us")
     return makespan/1000
 
 
@@ -38,7 +39,7 @@ def predict_collective_time(
         tp_only = sc.collective.plan["phase"] in ("shared_tp", "routed_tp")
         payload = {} if tp_only else run_htsim_runner(
             repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
-        network_ms = 0.0 if tp_only else completed_plan_network_ms(payload)
+        network_ms = 0.0 if tp_only else completed_network_ms(payload)
         total = network_ms + max(local_rank_ms) + remainder_ms
         return {
             "predicted_time_ms": total,
@@ -53,7 +54,8 @@ def predict_collective_time(
         }
     payload = run_htsim_runner(repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
 
-    raw_network_ms = float(payload.get("makespan_us", 0.0)) / 1000.0
+    # A workload without flows is an explicit no-op; any other prices only once every flow finished.
+    raw_network_ms = 0.0 if payload.get("expected_flows") == 0 else completed_network_ms(payload)
     intra_ms, intra_assumptions = estimate_intra_server_ms(sc)
     network_ms = _effective_network_ms(
         raw_network_ms=raw_network_ms,

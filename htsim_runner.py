@@ -1218,7 +1218,7 @@ def generate_tm_from_spec(
 
 
 # Match both decimal and scientific notation timestamps, e.g. "26232.8" or "1.03015e+06".
-FINISHED_RE = re.compile(r" finished at ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?) ")
+FINISHED_RE = re.compile(r" flow_id ([0-9]+) finished at ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?) ")
 
 
 def _eprint(msg: str) -> None:
@@ -1731,20 +1731,21 @@ def _build_htsim_if_needed(build: bool) -> None:
 
 
 def _parse_finished_times(out_path: Path) -> Tuple[int, float]:
-    finished = 0
+    """Return the number of distinct flows that finished and the last finish time in us."""
+    finished_ids = set()
     makespan_us = 0.0
     for line in out_path.read_text(errors="ignore").splitlines():
         m = FINISHED_RE.search(line)
         if not m:
             continue
-        finished += 1
+        finished_ids.add(int(m.group(1)))
         try:
-            t = float(m.group(1))
+            t = float(m.group(2))
             if t > makespan_us:
                 makespan_us = t
         except Exception:
             pass
-    return finished, makespan_us
+    return len(finished_ids), makespan_us
 
 
 def generate_leaf_spine_topo(
