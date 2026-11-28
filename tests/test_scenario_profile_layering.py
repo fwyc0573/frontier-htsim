@@ -57,6 +57,12 @@ def test_a_profile_supplies_the_hardware_sections_for_the_actual_server_count(se
     assert (sc.intra_server.nvlink_one_way_bw_GBps, sc.intra_server.nvlink_latency_us) == (200.0, 0.6)
 
 
+@pytest.mark.parametrize("profile", ["h800_rail", "h800_fattree"])
+def test_both_h800_profiles_carry_the_h800_nic(profile):
+    sc = Scenario.from_dict(data(profile=profile))
+    assert (sc.network.linkspeed_mbps, sc.network.cwnd) == (200_000, 32)
+
+
 def test_an_explicit_field_overrides_the_profile_and_the_rest_stays_from_the_profile():
     profiled = Scenario.from_dict(data(profile="h800_rail"))
     sc = Scenario.from_dict(data(profile="h800_rail", topology={"spines": 16},

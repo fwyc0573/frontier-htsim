@@ -244,7 +244,7 @@ def scenario_profile_h800_fattree(
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network,
+        network=network or network_h800_ib(),
         runner=runner,
         intra_server=intra_h800_nvlink(),
     )
