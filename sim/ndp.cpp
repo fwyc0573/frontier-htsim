@@ -1245,6 +1245,7 @@ NdpSink::NdpSink(EventList& event, linkspeed_bps linkspeed, double pull_rate_mod
     _priority = 1000000; // lower is better
     _buffer_logger = NULL;
     _pull_no = 0;
+    _end_trigger = 0;
     _last_packet_seqno = 0;
     _highest_seqno = 0;
     _log_me = false;
@@ -1617,6 +1618,13 @@ void NdpSink::receivePacket(Packet& pkt) {
         _pacer->release_pulls(flow_id(), this);
         _parked_cwnd = 0;
         _parked_increase = 0;
+        // Retransmitted packets can arrive after the last byte; the receive
+        // completion fires its trigger only the first time.
+        if (_end_trigger) {
+            Trigger* end_trigger = _end_trigger;
+            _end_trigger = 0;
+            end_trigger->activate();
+        }
     }
 }
 

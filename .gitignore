@@ -38,5 +38,6 @@ idmap.txt
 tests/*
 !tests/test_zero_payload_input.py
 !tests/test_scenario_profile_layering.py
+!tests/test_ndp_receive_trigger.py
 nccl/
 nccl_analysis/
