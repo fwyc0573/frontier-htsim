@@ -38,6 +38,12 @@ def data(profile=None, **sections):
 
 ALLTOALL = {"kind": "alltoall", "tensor_bytes": 1 << 20, "exclude_intra_server": True,
             "domain_dims": ["EP"], "placement_order": ["TP", "CP", "DP", "EP"]}
+ALLREDUCE = {**ALLTOALL, "kind": "allreduce"}
+LAUNCH_TERMS = [(ALLREDUCE, "nvlink_allreduce_launch_overhead_us"), (ALLTOALL, "nvlink_alltoall_launch_overhead_us")]
+# One 8-GPU server all-reducing 65536 bytes moves 2 * 7/8 of them per rank over NVLink.
+LOCAL_ALLREDUCE = {"cluster": {"servers": 1, "gpus_per_server": 8}, "parallelism": {"tp": 1, "cp": 1, "dp": 1, "ep": 8},
+                   "collective": {**ALLREDUCE, "tensor_bytes": 65536}}
+LOCAL_BYTES_PER_RANK = 114688
 COUNT_FIELDS = [("topology", name) for name in ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
                                                  "tor_up", "fattree_oversub")] + [
     ("network", name) for name in ("linkspeed_mbps", "mtu", "q", "cwnd")]
@@ -112,3 +118,44 @@ def test_one_validated_value_gives_one_runner_spec_and_one_reported_term():
     assert (spec, estimate) == outputs(800, 1200, 2.0)
     assert '"latency_ns": 800, "switch_latency_ns": 1200' in spec
     assert '"nvlink_latency_us": 2.0,' in estimate
+
+
+@pytest.mark.parametrize(("collective", "name"), LAUNCH_TERMS)
+def test_an_integer_launch_overhead_gives_the_estimate_of_the_float_it_stands_for(collective, name):
+    def estimate(overhead):
+        scenario = Scenario.from_dict(data(collective=collective, intra_server={"model": "nvlink_analytic", name: overhead}))
+        return json.dumps(estimate_intra_server_ms(scenario))
+
+    assert estimate(3) == estimate(3.0)
+
+
+@pytest.mark.parametrize(("collective", "name"), LAUNCH_TERMS)
+@pytest.mark.parametrize("overhead", [int(1e308), 1e308], ids=["integer", "float"])
+def test_a_launch_term_beyond_float_range_is_rejected_whatever_the_overhead_type(collective, name, overhead):
+    scenario = Scenario.from_dict(data(collective=collective, intra_server={"model": "nvlink_analytic", name: overhead}))
+    with pytest.raises(ValueError, match="^the intra_server terms give a non-finite NVLink time, got inf ms$"):
+        estimate_intra_server_ms(scenario)
+
+
+def local_allreduce(bw_GBps, efficiency):
+    return Scenario.from_dict(data(**LOCAL_ALLREDUCE, intra_server={
+        "model": "nvlink_analytic", "nvlink_one_way_bw_GBps": bw_GBps, "nvlink_efficiency": efficiency,
+        "nvlink_latency_us": 0.0, "nvlink_allreduce_launch_overhead_us": 0.0}))
+
+
+@pytest.mark.parametrize(("bw_GBps", "efficiency", "bw_Bps"), [(450.0, 1e-7, 45e3), (1e303, 1e-303, 1e9)])
+def test_the_nvlink_transfer_runs_at_the_one_way_bandwidth_times_the_efficiency(bw_GBps, efficiency, bw_Bps):
+    ms, assumptions = estimate_intra_server_ms(local_allreduce(bw_GBps, efficiency))
+    assert assumptions["estimated_bytes_per_rank"] == LOCAL_BYTES_PER_RANK
+    assert ms == pytest.approx(LOCAL_BYTES_PER_RANK / bw_Bps * 1e3, rel=1e-12)
+
+
+@pytest.mark.parametrize(("bw_GBps", "efficiency", "bw_Bps"), [(1e308, 1.0, "inf"), (5e-324, 0.5, "0.0")])
+def test_an_effective_nvlink_bandwidth_outside_float_range_is_rejected(bw_GBps, efficiency, bw_Bps):
+    with pytest.raises(ValueError, match=f"^the intra_server terms give an effective NVLink bandwidth of {bw_Bps} B/s; "):
+        estimate_intra_server_ms(local_allreduce(bw_GBps, efficiency))
+
+
+def test_a_transfer_time_beyond_float_range_is_rejected():
+    with pytest.raises(ValueError, match="^the intra_server terms give a non-finite NVLink time, got inf ms$"):
+        estimate_intra_server_ms(local_allreduce(450.0, 1e-314))

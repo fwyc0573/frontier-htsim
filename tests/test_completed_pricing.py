@@ -3,10 +3,12 @@
 A run that stops at its time horizon with a flow outstanding must raise rather
 than return its partial makespan. A workload without flows is an explicit no-op.
 The runner counts distinct flow ids, both for the price and for stopping a run
-early, so a repeated finish line cannot stand in for a missing flow. These tests
-need no simulator binary.
+early, so a repeated finish line cannot stand in for a missing flow. The runner
+takes only an end time htsim_ndp reads as a horizon, since an end time of 0 runs
+without one. These tests need no simulator binary.
 """
 
+import json
 from pathlib import Path
 import sys
 import time
@@ -18,6 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
+import htsim_runner  # noqa: E402
 from htsim_runner import _parse_completion_times, _run_with_heartbeat  # noqa: E402
 from collective_sim_core import predictor  # noqa: E402
 from collective_sim_core.schema import Scenario  # noqa: E402
@@ -103,3 +106,44 @@ def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
                         stop_on_finished=True, expected_flows=2)
     assert time.monotonic() - start < 30
     assert _parse_completion_times(out, expected_flows=2) == (2, 3.0, 0.0)
+
+
+class Launched(Exception):
+    pass
+
+
+def run_with_end(tmp_path, monkeypatch, end_us, *cli):
+    """The runner's exit status, or the command it would launch, for a spec ending at `end_us`."""
+    spec = ep16_allgather(tmp_path / "out").to_runner_spec()
+    if end_us is None:
+        del spec["sim"]
+    else:
+        spec["sim"]["end_us"] = end_us
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+
+    def launch(cmd, **_):
+        raise Launched(cmd)
+
+    # The spec file stands in for the binary, which is never launched.
+    monkeypatch.setattr(htsim_runner, "HTSIM_BIN", path)
+    monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", launch)
+    try:
+        return htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out"), *cli])
+    except Launched as launched:
+        return launched.args[0]
+
+
+@pytest.mark.parametrize(("end_us", "cli"), [
+    (None, ("--end-us", "0")), (2**31, ()), (2**32, ()), (-1, ()), (True, ()), (7.0, ())])
+def test_the_runner_rejects_an_end_time_htsim_ndp_would_not_read_as_that_horizon(
+        tmp_path, monkeypatch, capsys, end_us, cli):
+    assert run_with_end(tmp_path, monkeypatch, end_us, *cli) == 2
+    assert "Error: end_us must be an integer in 1..2147483647 us" in capsys.readouterr().err
+    assert not list(tmp_path.rglob("*.cm"))
+
+
+@pytest.mark.parametrize("end_us", [1, 20_000_000, 2**31 - 1])
+def test_an_end_time_htsim_ndp_reads_reaches_it_as_given(tmp_path, monkeypatch, end_us):
+    command = run_with_end(tmp_path, monkeypatch, end_us)
+    assert command[command.index("-end") + 1] == str(end_us)

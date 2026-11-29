@@ -115,19 +115,24 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
 
     steps = _estimate_steps(scenario)
     bytes_per_rank = _estimate_intra_bytes_per_rank(scenario)
-    bw_Bps = (cfg.nvlink_one_way_bw_GBps * 1e9) * max(cfg.nvlink_efficiency, 1e-6)
+    # Each validated term enters the arithmetic and the report as the float it stands for, and
+    # the effective bandwidth is the one-way bandwidth times the efficiency, as the runner spec
+    # writes it.
+    terms = {name: float(getattr(cfg, name)) for name in (
+        "nvlink_one_way_bw_GBps", "nvlink_efficiency", "nvlink_latency_us",
+        "nvlink_allreduce_launch_overhead_us", "nvlink_alltoall_launch_overhead_us")}
+    bw_Bps = terms["nvlink_one_way_bw_GBps"] * terms["nvlink_efficiency"] * 1e9
+    if not (bw_Bps > 0 and math.isfinite(bw_Bps)):
+        raise ValueError(f"the intra_server terms give an effective NVLink bandwidth of {bw_Bps} B/s; "
+                         "it must be finite and > 0")
     transfer_us = (bytes_per_rank / bw_Bps) * 1e6
-    latency_us = steps * cfg.nvlink_latency_us
+    latency_us = steps * terms["nvlink_latency_us"]
     allreduce_launch_overhead_us = 0.0
     alltoall_launch_overhead_us = 0.0
     if scenario.collective.kind == "allreduce":
-        allreduce_launch_overhead_us = (
-            steps * cfg.nvlink_allreduce_launch_overhead_us
-        )
+        allreduce_launch_overhead_us = steps * terms["nvlink_allreduce_launch_overhead_us"]
     if scenario.collective.kind == "alltoall":
-        alltoall_launch_overhead_us = (
-            steps * cfg.nvlink_alltoall_launch_overhead_us
-        )
+        alltoall_launch_overhead_us = steps * terms["nvlink_alltoall_launch_overhead_us"]
     total_ms = (
         transfer_us
         + latency_us
@@ -136,15 +141,10 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
     ) / 1000.0
     if not math.isfinite(total_ms):
         raise ValueError(f"the intra_server terms give a non-finite NVLink time, got {total_ms} ms")
-    # Each term is reported as the float it stands for, as the runner spec writes it.
     return total_ms, {
         "intra_server_model": cfg.model,
         "nvlink_bw_direction": "one_way",
-        "nvlink_one_way_bw_GBps": float(cfg.nvlink_one_way_bw_GBps),
-        "nvlink_efficiency": float(cfg.nvlink_efficiency),
-        "nvlink_latency_us": float(cfg.nvlink_latency_us),
-        "nvlink_allreduce_launch_overhead_us": float(cfg.nvlink_allreduce_launch_overhead_us),
-        "nvlink_alltoall_launch_overhead_us": float(cfg.nvlink_alltoall_launch_overhead_us),
+        **terms,
         "effective_nvlink_bw_Bps": bw_Bps,
         "estimated_bytes_per_rank": bytes_per_rank,
         "estimated_steps": steps,

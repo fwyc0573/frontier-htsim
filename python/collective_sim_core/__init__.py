@@ -1,5 +1,6 @@
 """Public API for collective-sim."""
 
+from .intra_server_model import estimate_intra_server_ms
 from .predictor import predict_collective_time
 from .scenario_profiles import (
     cluster_a100_8gpu,
@@ -32,6 +33,7 @@ from .schema import Scenario
 
 __all__ = [
     "predict_collective_time",
+    "estimate_intra_server_ms",
     "Scenario",
     "cluster_a100_8gpu",
     "cluster_a800_8gpu",

@@ -2641,6 +2641,11 @@ def main(argv: list[str]) -> int:
         print("Error: set a finite nvlink_latency_us >= 0 and a finite nvlink_bw_GBps > 0 together, or neither.",
               file=sys.stderr)
         return 2
+    # htsim_ndp reads -end with atoi into an int, and an end time of 0 runs without a horizon.
+    if not (type(args.end_us) is int and 1 <= args.end_us <= 2**31 - 1):
+        print(f"Error: end_us must be an integer in 1..{2**31 - 1} us, the horizons htsim_ndp reads as given; "
+              f"got {args.end_us!r}.", file=sys.stderr)
+        return 2
 
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
