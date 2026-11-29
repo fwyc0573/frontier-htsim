@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-import math
+import sys
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -173,6 +173,14 @@ class Scenario:
             )
         validate_link_delays(self.topology.kind, latency_ns=self.topology.latency_ns,
                              switch_latency_ns=self.topology.switch_latency_ns)
+        # Callers pass these as given, and htsim_ndp reads them as integer text: `True` as 0, 2.5 as 2.
+        for section, names in (("topology", ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
+                                              "tor_up", "fattree_oversub")),
+                               ("network", ("linkspeed_mbps", "mtu", "q", "cwnd"))):
+            for name in names:
+                value = getattr(getattr(self, section), name)
+                if type(value) is not int:
+                    raise ValueError(f"{section}.{name} must be an integer, got {value!r}")
         if self.intra_server.model not in ("legacy_fabric", "ignore", "nvlink_analytic"):
             raise ValueError("intra_server.model must be one of legacy_fabric|ignore|nvlink_analytic")
         if self.collective.tensor_bytes < 0:
@@ -247,11 +255,16 @@ class Scenario:
                 raise ValueError(
                     "when intra_server.model='nvlink_analytic', collective.exclude_intra_server must be True"
                 )
-            if not (math.isfinite(self.intra_server.nvlink_one_way_bw_GBps)
-                    and self.intra_server.nvlink_one_way_bw_GBps > 0):
+            for name in ("nvlink_one_way_bw_GBps", "nvlink_latency_us", "nvlink_efficiency",
+                         "nvlink_allreduce_launch_overhead_us", "nvlink_alltoall_launch_overhead_us"):
+                value = getattr(self.intra_server, name)
+                # The bound also rejects NaN, infinity and an integer beyond float range.
+                if not (type(value) in (int, float) and abs(value) <= sys.float_info.max):
+                    raise ValueError(f"intra_server.{name} must be a finite number, got {value!r}")
+            if not self.intra_server.nvlink_one_way_bw_GBps > 0:
                 raise ValueError(
                     "intra_server.nvlink_one_way_bw_GBps must be finite and > 0 (one-way bandwidth, GB/s)")
-            if not (math.isfinite(self.intra_server.nvlink_latency_us) and self.intra_server.nvlink_latency_us >= 0):
+            if not self.intra_server.nvlink_latency_us >= 0:
                 raise ValueError("intra_server.nvlink_latency_us must be finite and >= 0")
             if not (0 < self.intra_server.nvlink_efficiency <= 1):
                 raise ValueError("intra_server.nvlink_efficiency must be in (0, 1]")
@@ -318,10 +331,11 @@ class Scenario:
             },
             "network": asdict(self.network),
             # htsim_runner times the intra-server hops of cross-server nccl_ring
-            # allgather/reducescatter from this NVLink model.
+            # allgather/reducescatter from this NVLink model. An integer term is written
+            # as the float it stands for, so one value gives one runner spec.
             **({"intra_server": {
-                "nvlink_latency_us": self.intra_server.nvlink_latency_us,
-                "nvlink_bw_GBps": self.intra_server.nvlink_one_way_bw_GBps * self.intra_server.nvlink_efficiency,
+                "nvlink_latency_us": float(self.intra_server.nvlink_latency_us),
+                "nvlink_bw_GBps": float(self.intra_server.nvlink_one_way_bw_GBps * self.intra_server.nvlink_efficiency),
             }} if self.intra_server.model == "nvlink_analytic" else {}),
             "sim": {"end_us": self.runner.end_us},
             "runner": {
