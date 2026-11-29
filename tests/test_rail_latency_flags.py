@@ -147,6 +147,19 @@ def test_a_raw_delay_left_out_takes_the_runner_default(tmp_path, monkeypatch, le
         "-hop_latency": 0.8, "-switch_latency": 0.8}
 
 
+@pytest.mark.parametrize(("nested", "hop_latency_us"), [("omitted", 1.3), ("null", 1.3), (0, 0.0)])
+def test_a_raw_delay_left_out_takes_its_top_level_alias(tmp_path, monkeypatch, nested, hop_latency_us):
+    """A null nested delay falls back to the legacy top-level field as an omitted one does; a set one wins."""
+    spec = scenario({"kind": "rail"}).to_runner_spec()
+    spec["latency_ns"] = 1300
+    if nested == "omitted":
+        del spec["topology"]["latency_ns"]
+    else:
+        spec["topology"]["latency_ns"] = None if nested == "null" else nested
+    cmd = run_runner(tmp_path, monkeypatch, spec, tmp_path / "out")
+    assert float(cmd[cmd.index("-hop_latency") + 1]) == hop_latency_us
+
+
 @pytest.mark.parametrize("kind", ["fattree", "fattree3"])
 def test_a_fat_tree_rejects_a_zero_raw_link_delay_before_launch(tmp_path, monkeypatch, kind):
     topology = {"kind": kind, **FAT_TREE, "latency_ns": 800, "switch_latency_ns": 0}

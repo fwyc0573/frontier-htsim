@@ -1257,9 +1257,10 @@ def _red(s: str) -> str:
 
 
 def _spec_get(spec: Dict[str, Any], path: str, default: Any = None) -> Any:
+    """The value at `path`; a null value gives `default`, as an omitted one does."""
     cur: Any = spec
     for k in path.split("."):
-        if not isinstance(cur, dict) or k not in cur:
+        if not isinstance(cur, dict) or cur.get(k) is None:
             return default
         cur = cur[k]
     return cur
