@@ -1753,13 +1753,14 @@ def _build_htsim_if_needed(build: bool) -> None:
     subprocess.run(["make", "-C", str(MAKE_DIR), "-j", str(os.cpu_count() or 8)], check=True, env=_clean_env())
 
 
-def _parse_completion_times(out_path: Path) -> Tuple[int, float, float]:
+def _parse_completion_times(out_path: Path, expected_flows: int) -> Tuple[int, float, Optional[float]]:
     """Return the number of distinct finished flows, the last data arrival and the sender drain after it.
 
     Times are in us. A flow prints a received line when its last byte arrives and a finished
     line when its sender is done: a network sender when the last ACK returns, a local hop at
     the arrival itself. The workload is complete at the last arrival. The drain is the time
-    the last sender needs after it, and is meaningful once every flow finished.
+    the last sender needs after it. It is None until every expected flow has finished: the two
+    maxima of an incomplete run come from different sets of flows.
     """
     received: Dict[int, float] = {}
     finished: Dict[int, float] = {}
@@ -1777,6 +1778,8 @@ def _parse_completion_times(out_path: Path) -> Tuple[int, float, float]:
             f"{len(unreported)} finished flows have no received line in {out_path}; "
             "rebuild htsim_ndp from this source tree")
     data_ready_us = max(received.values(), default=0.0)
+    if len(finished) != expected_flows:
+        return len(finished), data_ready_us, None
     sender_done_us = max(finished.values(), default=data_ready_us)
     return len(finished), data_ready_us, sender_done_us - data_ready_us
 
@@ -1929,7 +1932,7 @@ class RunResult:
     expected_flows: Optional[int]
     makespan_us: float
     makespan_s: float
-    sender_drain_us: float
+    sender_drain_us: Optional[float]
     tm_total_bytes: int
     metrics: Dict[str, float]
     out_dir: str
@@ -2200,7 +2203,7 @@ def run_htsim(
 
     if progress:
         _eprint("[htsim_runner] parsing results...")
-    finished, makespan_us, sender_drain_us = _parse_completion_times(out_log)
+    finished, makespan_us, sender_drain_us = _parse_completion_times(out_log, expected_flows)
     makespan_s = makespan_us / 1e6 if makespan_us else 0.0
 
     metrics: Dict[str, float] = {}

@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
 from collective_sim_core.predictor import predict_collective_time  # noqa: E402
+from collective_sim_core.runner import run_htsim_runner  # noqa: E402
 from collective_sim_core.schema import Scenario  # noqa: E402
 
 SIMULATOR = REPO / "sim/datacenter/htsim_ndp"
@@ -164,3 +165,18 @@ def test_a_finished_sender_retransmits_nothing(tmp_path):
     ).stdout
     assert sorted(int(m.group(1)) for m in FINISHED.finditer(out)) == list(range(1, 9))
     assert "Rtx: 0 " in out and "RTO" not in out
+
+
+@needs_simulator
+def test_a_truncated_run_reports_no_sender_drain(tmp_path):
+    spec = Scenario.from_dict({
+        "cluster": {"servers": 2, "gpus_per_server": 2},
+        "parallelism": {"tp": 1, "cp": 1, "dp": 1, "ep": 4},
+        "collective": {"kind": "allgather", "tensor_bytes": 1024, "nchannels": 1, "use_triggers": True,
+                       "domain_dims": ["EP"], "placement_order": ["TP", "CP", "DP", "EP"]},
+        "topology": {"kind": "rail", "spines": 2},
+        "runner": {"end_us": 7},
+    }).to_runner_spec()
+    payload = run_htsim_runner(repo_root=REPO, spec=spec, out_dir=str(tmp_path))
+    assert 0 < payload["finished_flows"] < payload["expected_flows"]
+    assert payload["sender_drain_us"] is None
