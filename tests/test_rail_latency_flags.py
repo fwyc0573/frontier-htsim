@@ -185,6 +185,46 @@ def test_a_rejected_delay_leaves_generated_rail_ocs_inputs_untouched(
     assert [path.read_text() for path in inputs] == ["kept\n", "kept\n"]
 
 
+def mixnet_spec(**mixnet):
+    spec = scenario({"kind": "rail"}).to_runner_spec()
+    spec["topology"].update({"type": "mixnet", "mixnet": {
+        "eps_topo_file": "eps.topo", "ocs_schedule_file": "ocs.schedule", "ocs_planes": 1, **mixnet}})
+    return spec
+
+
+MIXNET_INPUTS = ("tm.cm", "ep_group.map", "mixnet.topo")
+
+
+@pytest.mark.parametrize(("mixnet", "message"), [
+    ({"ocs_link_latency_ns": 0.5}, f"mixnet.ocs_link_latency_ns {WHOLE_NS}, got 0.5"),
+    ({"ocs_switch_latency_ns": -1}, f"mixnet.ocs_switch_latency_ns {WHOLE_NS}, got -1"),
+    ({"ocs_link_latency_ns": True}, f"mixnet.ocs_link_latency_ns {WHOLE_NS}, got True"),
+    ({"ocs_switch_latency_ns": 2**31}, f"mixnet.ocs_switch_latency_ns {WHOLE_NS}, got 2147483648"),
+])
+def test_a_rejected_mixnet_delay_leaves_its_inputs_untouched(tmp_path, monkeypatch, mixnet, message):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in MIXNET_INPUTS:
+        (out / name).write_text("kept\n")
+    with pytest.raises(ValueError, match=message):
+        run_runner(tmp_path, monkeypatch, mixnet_spec(**mixnet), out)
+    assert [(out / name).read_text() for name in MIXNET_INPUTS] == ["kept\n"] * len(MIXNET_INPUTS)
+
+
+@pytest.mark.parametrize(("mixnet", "written"), [
+    ({}, ("0", "0")),
+    ({"ocs_link_latency_ns": None, "ocs_switch_latency_ns": 0}, ("0", "0")),
+    ({"ocs_link_latency_ns": 77, "ocs_switch_latency_ns": 800.0}, ("77", "800")),
+])
+def test_the_mixnet_topology_takes_its_ocs_delays_or_zero_to_reuse_the_hop_delays(
+    tmp_path, monkeypatch, mixnet, written,
+):
+    out = tmp_path / "out"
+    run_runner(tmp_path, monkeypatch, mixnet_spec(**mixnet), out)
+    fields = dict(line.split() for line in (out / "mixnet.topo").read_text().splitlines() if len(line.split()) == 2)
+    assert (fields["OcsLinkLatencyNs"], fields["OcsSwitchLatencyNs"]) == written
+
+
 def test_the_generated_rail_ocs_topology_takes_the_resolved_delays(tmp_path, monkeypatch):
     """An unset or null RailOCS link delay takes the scenario's; a set one, zero included, is written as given."""
     out = tmp_path / "out"

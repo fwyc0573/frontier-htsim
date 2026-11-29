@@ -2559,6 +2559,11 @@ def main(argv: list[str]) -> int:
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
     # Every topology file holds these as integers.
     args.latency_ns, args.switch_latency_ns = int(args.latency_ns), int(args.switch_latency_ns)
+    if args.topology == "mixnet":
+        # An unset or zero OCS delay reuses the hop or switch delay.
+        mixnet_delays_ns = {"mixnet.ocs_link_latency_ns": args.mixnet_ocs_link_latency_ns,
+                            "mixnet.ocs_switch_latency_ns": args.mixnet_ocs_switch_latency_ns}
+        validate_ns_delays({name: delay for name, delay in mixnet_delays_ns.items() if delay is not None})
     # Only an all-to-all defines an empty payload: every pair still exchanges one
     # byte. The other kinds size their cross-server flows from the payload, and
     # htsim never finishes a zero-size flow.
