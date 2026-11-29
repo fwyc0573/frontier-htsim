@@ -34,9 +34,11 @@ def data(profile=None, **sections):
     return scenario
 
 
-COUNTS = [("network", "q", True), ("network", "q", 2.5), ("network", "mtu", "9216"),
-          ("network", "linkspeed_mbps", 400000.0), ("topology", "spines", False),
-          ("topology", "servers_per_tor", 1.5)]
+COUNT_FIELDS = [("topology", name) for name in ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
+                                                 "tor_up", "fattree_oversub")] + [
+    ("network", name) for name in ("linkspeed_mbps", "mtu", "q", "cwnd")]
+COUNTS = [(section, name, value) for section, name in COUNT_FIELDS for value in (True, 2.5)] + [
+    ("network", "mtu", "9216"), ("network", "linkspeed_mbps", "400000"), ("network", "linkspeed_mbps", 400000.0)]
 
 
 @pytest.mark.parametrize("profile", [None, "h800_rail"])
@@ -44,6 +46,18 @@ COUNTS = [("network", "q", True), ("network", "q", 2.5), ("network", "mtu", "921
 def test_a_count_must_be_an_integer(profile, section, name, value):
     with pytest.raises(ValueError, match=f"^{section}.{name} must be an integer, got {re.escape(repr(value))}$"):
         Scenario.from_dict(data(profile, **{section: {name: value}})).validate()
+
+
+# The window is derived from the speed only when no window is given; the speed is checked either way.
+@pytest.mark.parametrize("profile", [None, "h800_rail"])
+def test_a_speed_given_with_a_window_must_be_an_integer(profile):
+    with pytest.raises(ValueError, match="^network.linkspeed_mbps must be an integer, got '400000'$"):
+        Scenario.from_dict(data(profile, network={"linkspeed_mbps": "400000", "cwnd": 64})).validate()
+
+
+@pytest.mark.parametrize("profile", [None, "h800_rail"])
+def test_an_integer_speed_without_a_window_derives_the_window(profile):
+    assert Scenario.from_dict(data(profile, network={"linkspeed_mbps": 800000})).network.cwnd == 128
 
 
 @pytest.mark.parametrize(("name", "value"), [

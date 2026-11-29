@@ -100,6 +100,9 @@ class NetworkConfig:
     cwnd: Optional[int] = None   # congestion window in packets; None = auto-derive from linkspeed
 
     def __post_init__(self) -> None:
+        # The window below is derived from the speed, so the speed is checked first.
+        if type(self.linkspeed_mbps) is not int:
+            raise ValueError(f"network.linkspeed_mbps must be an integer, got {self.linkspeed_mbps!r}")
         if self.cwnd is None:
             # BDP-based: cwnd ≈ linkspeed × RTT / (packet_size × 8), calibrated to
             # mtu=9216, RTT≈9.6μs (2-hop rail).  Gives 100G→16, 200G→32, 400G→64, 800G→128.
@@ -176,7 +179,7 @@ class Scenario:
         # Callers pass these as given, and htsim_ndp reads them as integer text: `True` as 0, 2.5 as 2.
         for section, names in (("topology", ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
                                               "tor_up", "fattree_oversub")),
-                               ("network", ("linkspeed_mbps", "mtu", "q", "cwnd"))):
+                               ("network", ("mtu", "q", "cwnd"))):
             for name in names:
                 value = getattr(getattr(self, section), name)
                 if type(value) is not int:
