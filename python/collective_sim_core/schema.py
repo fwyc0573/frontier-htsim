@@ -171,6 +171,8 @@ class Scenario:
                 f"unsupported topology.kind={self.topology.kind!r}; "
                 f"supported={SUPPORTED_TOPOLOGY_KINDS}"
             )
+        validate_link_delays(self.topology.kind, latency_ns=self.topology.latency_ns,
+                             switch_latency_ns=self.topology.switch_latency_ns)
         if self.intra_server.model not in ("legacy_fabric", "ignore", "nvlink_analytic"):
             raise ValueError("intra_server.model must be one of legacy_fabric|ignore|nvlink_analytic")
         if self.collective.tensor_bytes < 0:
@@ -378,6 +380,21 @@ class Scenario:
             network=network,
             runner=runner,
             intra_server=intra_server,
+        )
+
+
+def validate_link_delays(topology: str, **delays: Optional[float]) -> None:
+    """Reject a link or switch delay the simulator cannot represent.
+
+    The simulator keeps time unsigned, so each delay must be finite and >= 0; zero is a real
+    value. The fat-tree topology file reads a zero link delay as missing.
+    """
+    for name, delay in delays.items():
+        if delay is not None and not (math.isfinite(delay) and delay >= 0):
+            raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
+    if topology in ("fattree", "fattree3") and delays.get("latency_ns") == 0:
+        raise ValueError(
+            f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
         )
 
 

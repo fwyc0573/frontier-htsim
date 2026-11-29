@@ -1991,16 +1991,6 @@ def run_htsim(
 ) -> RunResult:
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # The simulator keeps time unsigned: a negative or non-finite delay has no meaning there.
-    for name, delay in (("latency_ns", latency_ns), ("switch_latency_ns", switch_latency_ns),
-                        ("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
-        if delay is not None and not (math.isfinite(delay) and delay >= 0):
-            raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
-    if topology in ("fattree", "fattree3") and latency_ns == 0:
-        raise ValueError(
-            f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
-        )
-
     if progress:
         _eprint("[htsim_runner] generating traffic matrix...")
     cm_path, expected_flows_int = generate_tm_from_spec(
@@ -2562,6 +2552,11 @@ def main(argv: list[str]) -> int:
     if args.tensor_bytes < 0:
         print("Error: tensor_bytes must be >= 0.", file=sys.stderr)
         return 2
+    # Before any input is generated, so a rejected run leaves the output directory as it was.
+    sys.path.insert(0, str(REPO_ROOT / "python"))
+    from collective_sim_core.schema import validate_link_delays
+    validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
+                         hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
     # Only an all-to-all defines an empty payload: every pair still exchanges one
     # byte. The other kinds size their cross-server flows from the payload, and
     # htsim never finishes a zero-size flow.
