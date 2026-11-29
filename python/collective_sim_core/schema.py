@@ -391,11 +391,11 @@ def validate_ns_delays(delays: Dict[str, Any]) -> None:
     """Each delay is a whole number of nanoseconds in 0..MAX_NS_DELAY, the form the topology files hold.
 
     The simulator keeps time unsigned, and its readers take whole nanoseconds, so a fraction
-    would be cut off. Zero is a real value.
+    would be cut off. Zero is a real value. The range comparison comes first: NaN, infinity
+    and an integer beyond float range fail it before any conversion.
     """
     for name, delay in delays.items():
-        if not (type(delay) in (int, float) and math.isfinite(delay) and 0 <= delay <= MAX_NS_DELAY
-                and float(delay).is_integer()):
+        if not (type(delay) in (int, float) and 0 <= delay <= MAX_NS_DELAY and float(delay).is_integer()):
             raise ValueError(
                 f"topology {name} must be a whole number of nanoseconds in 0..{MAX_NS_DELAY}, got {delay!r}")
 
@@ -405,13 +405,15 @@ def validate_link_delays(topology: str, *, latency_ns: Any, switch_latency_ns: A
                          switch_latency_us: Optional[float] = None) -> None:
     """Reject a link or switch delay the simulator cannot represent.
 
-    The microsecond fields are optional overrides of the nanosecond ones; when set, each must be
-    finite and >= 0. The fat-tree topology file reads a zero link delay as missing.
+    The microsecond fields are optional overrides of the nanosecond ones; when set, each takes the
+    same range, 0..MAX_NS_DELAY nanoseconds written in microseconds, so a delay is valid in either
+    unit. The fat-tree topology file reads a zero link delay as missing.
     """
     validate_ns_delays({"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns})
     for name, delay in (("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
-        if delay is not None and not (type(delay) in (int, float) and math.isfinite(delay) and delay >= 0):
-            raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
+        if delay is not None and not (type(delay) in (int, float) and 0 <= delay <= MAX_NS_DELAY / 1000):
+            raise ValueError(
+                f"topology {name} must be a number of microseconds in 0..{MAX_NS_DELAY / 1000}, got {delay!r}")
     if topology in ("fattree", "fattree3") and latency_ns == 0:
         raise ValueError(
             f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
