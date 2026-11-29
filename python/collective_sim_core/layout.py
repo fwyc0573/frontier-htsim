@@ -12,6 +12,36 @@ from itertools import product
 from typing import Dict, List, Set, Tuple
 
 
+def _strides(placement_order: Tuple[str, ...], dim_sizes: Dict[str, int]) -> Dict[str, int]:
+    """Linear rank step of each dim; the first dim of *placement_order* varies fastest."""
+    strides: Dict[str, int] = {}
+    stride = 1
+    for dim in placement_order:
+        strides[dim] = stride
+        stride *= int(dim_sizes.get(dim, 1))
+    return strides
+
+
+def first_domain_group(
+    *,
+    placement_order: Tuple[str, ...],
+    domain_dims: Tuple[str, ...],
+    dim_sizes: Dict[str, int],
+) -> Tuple[int, ...]:
+    """Linear rank ids of the domain group whose non-domain dims are all 0.
+
+    It is the first group of `domain_groups`, built without enumerating the others.
+    """
+    domain_set: Set[str] = set(domain_dims)
+    inner = [d for d in placement_order if d in domain_set]
+    if not inner:
+        return ()
+    strides = _strides(placement_order, dim_sizes)
+    return tuple(
+        sum(v * strides[d] for d, v in zip(inner, vals))
+        for vals in product(*(range(int(dim_sizes[d])) for d in inner)))
+
+
 def domain_groups(
     *,
     placement_order: Tuple[str, ...],
@@ -20,27 +50,20 @@ def domain_groups(
 ) -> List[Tuple[int, ...]]:
     """Linear rank ids of every domain group, one group per setting of the other dims.
 
-    The first dim of *placement_order* is the fastest-varying one. The first
-    group fixes all non-domain dims to 0.
+    Each group is `first_domain_group` shifted by the rank offset of its
+    non-domain coordinates.
     """
-    domain_set: Set[str] = set(domain_dims)
-    inner = [d for d in placement_order if d in domain_set]
-    if not inner:
+    first = first_domain_group(placement_order=placement_order, domain_dims=domain_dims, dim_sizes=dim_sizes)
+    if not first:
         return []
+    domain_set: Set[str] = set(domain_dims)
     outer = [d for d in placement_order if d not in domain_set]
-
-    strides: Dict[str, int] = {}
-    stride = 1
-    for dim in placement_order:
-        strides[dim] = stride
-        stride *= int(dim_sizes.get(dim, 1))
+    strides = _strides(placement_order, dim_sizes)
 
     groups: List[Tuple[int, ...]] = []
     for fixed in product(*(range(int(dim_sizes.get(d, 1))) for d in outer)):
         base = sum(v * strides[d] for d, v in zip(outer, fixed))
-        groups.append(tuple(
-            base + sum(v * strides[d] for d, v in zip(inner, vals))
-            for vals in product(*(range(int(dim_sizes[d])) for d in inner))))
+        groups.append(tuple(base + rank for rank in first))
     return groups
 
 
@@ -53,13 +76,12 @@ def domain_group_server_counts(
 ) -> Dict[int, int]:
     """Count how many ranks from one domain group land on each server.
 
-    The representative domain group is the first one of `domain_groups`, with
-    all non-domain dims fixed to 0.
+    The representative domain group is `first_domain_group`, with all
+    non-domain dims fixed to 0.
     """
-    groups = domain_groups(placement_order=placement_order, domain_dims=domain_dims, dim_sizes=dim_sizes)
     counts: Dict[int, int] = {}
     gps = max(int(gpus_per_server), 1)
-    for rank in groups[0] if groups else ():
+    for rank in first_domain_group(placement_order=placement_order, domain_dims=domain_dims, dim_sizes=dim_sizes):
         counts[rank // gps] = counts.get(rank // gps, 0) + 1
     return counts
 

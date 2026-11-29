@@ -9,6 +9,7 @@ scenario before it runs the simulator. These tests need no simulator binary.
 
 from pathlib import Path
 import sys
+import tracemalloc
 
 import pytest
 
@@ -18,6 +19,8 @@ sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
 from collective_sim_core import predictor  # noqa: E402
+from collective_sim_core.layout import (  # noqa: E402
+    domain_group_server_counts, domain_groups, first_domain_group)
 from collective_sim_core.schema import Scenario  # noqa: E402
 
 
@@ -62,3 +65,25 @@ def test_other_placements_run(monkeypatch, tmp_path, layout):
     result = predictor.predict_collective_time(ep_allgather(tmp_path, **layout), repo_root=REPO)
     assert len(calls) == 1
     assert result["breakdown"]["raw_network_ms"] == pytest.approx(1.0)
+
+
+def test_the_representative_group_is_built_without_the_others():
+    order = ("TP", "EP", "CP", "DP")
+    sizes = {"TP": 2, "CP": 3, "DP": 2, "EP": 2}
+    assert first_domain_group(placement_order=order, domain_dims=("EP", "DP"), dim_sizes=sizes) == \
+        domain_groups(placement_order=order, domain_dims=("EP", "DP"), dim_sizes=sizes)[0]
+
+    def representative(dp):
+        tracemalloc.start()
+        counts = domain_group_server_counts(
+            placement_order=("TP", "CP", "EP", "DP"), domain_dims=("EP",),
+            dim_sizes={"TP": 1, "CP": 1, "DP": dp, "EP": 2}, gpus_per_server=8)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        return counts, peak
+
+    small_counts, small_peak = representative(2)
+    large_counts, large_peak = representative(1 << 16)
+    assert small_counts == large_counts == {0: 2}
+    # Building all 65536 EP groups takes megabytes; the first group alone does not grow with DP.
+    assert large_peak <= 2 * small_peak
