@@ -79,3 +79,11 @@ def test_a_negative_or_non_finite_delay_is_rejected_before_launch(tmp_path, monk
     with pytest.raises(ValueError, match="must be finite and >= 0"):
         latency_flags(tmp_path, monkeypatch,
                       **{"latency_ns": 800, "switch_latency_ns": 800, **delays_ns}, **overrides_us)
+
+
+@pytest.mark.parametrize("kind", ["fattree", "fattree3"])
+def test_a_fat_tree_rejects_a_zero_link_delay_before_launch(tmp_path, monkeypatch, kind):
+    topology = {"kind": kind, "podsize": 16, "tor_down": 8, "tor_up": 8}
+    with pytest.raises(ValueError, match="needs latency_ns > 0"):
+        launched_command(tmp_path, monkeypatch, {**topology, "latency_ns": 0, "switch_latency_ns": 0})
+    assert launched_command(tmp_path, monkeypatch, {**topology, "latency_ns": 800, "switch_latency_ns": 0})

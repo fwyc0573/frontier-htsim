@@ -1996,6 +1996,10 @@ def run_htsim(
                         ("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
         if delay is not None and not (math.isfinite(delay) and delay >= 0):
             raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
+    if topology in ("fattree", "fattree3") and latency_ns == 0:
+        raise ValueError(
+            f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
+        )
 
     if progress:
         _eprint("[htsim_runner] generating traffic matrix...")
