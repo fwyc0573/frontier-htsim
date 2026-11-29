@@ -117,6 +117,32 @@ def test_a_raw_delay_the_simulator_cannot_represent_is_rejected_before_launch(
         launched_command(tmp_path, monkeypatch, {"kind": "rail"}, **raw_topology)
 
 
+@pytest.mark.parametrize("left_out", ["omitted", "null"])
+def test_a_topology_section_without_a_type_is_reported_missing_before_any_input_is_written(
+    tmp_path, capsys, left_out,
+):
+    spec = scenario({"kind": "rail"}).to_runner_spec()
+    if left_out == "omitted":
+        del spec["topology"]["type"]
+    else:
+        spec["topology"]["type"] = None
+    spec_path, out = tmp_path / "scenario.json", tmp_path / "out"
+    spec_path.write_text(json.dumps(spec))
+    out.mkdir()
+    (out / "tm.cm").write_text("kept\n")
+    assert htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(out)]) == 2
+    assert "missing required fields: ['topology']" in capsys.readouterr().err
+    assert (out / "tm.cm").read_text() == "kept\n"
+
+
+def test_a_scalar_topology_still_names_the_topology(tmp_path, monkeypatch):
+    spec = scenario({"kind": "rail", "latency_ns": 1300}).to_runner_spec()
+    section = spec.pop("topology")
+    spec.update({key: value for key, value in section.items() if key != "type"}, topology=section["type"])
+    cmd = run_runner(tmp_path, monkeypatch, spec, tmp_path / "out")
+    assert float(cmd[cmd.index("-hop_latency") + 1]) == 1.3
+
+
 def test_the_largest_delay_every_reader_holds_reaches_the_command(tmp_path, monkeypatch):
     flags = latency_flags(tmp_path, monkeypatch, latency_ns=2**31 - 1, switch_latency_ns=800)
     assert flags == {"-hop_latency": (2**31 - 1) / 1000, "-switch_latency": 0.8}

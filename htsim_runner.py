@@ -1617,7 +1617,9 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_empty("tensor_bytes", _spec_get(spec, "collective.tensor_bytes", _spec_get(spec, "tensor_bytes", None)))
     set_if_none_or_zero("seed", _spec_get(spec, "seed", _spec_get(spec, "runner.seed", None)))
 
-    set_if_none_or_empty("topology", _spec_get(spec, "topology.type", _spec_get(spec, "topology", "")))
+    # A scalar `topology` is the legacy spelling of `topology.type`; a section without a type names none.
+    legacy_topology = _spec_get(spec, "topology", "")
+    set_if_none_or_empty("topology", _spec_get(spec, "topology.type", legacy_topology if isinstance(legacy_topology, str) else ""))
     set_if_none_or_zero("spines", _spec_get(spec, "topology.spines", _spec_get(spec, "spines", None)))
     set_if_none_or_zero("servers_per_tor", _spec_get(spec, "topology.servers_per_tor", _spec_get(spec, "servers_per_tor", None)))
     set_if_none_or_empty("ocs_topo_file", _spec_get(spec, "topology.ocs_topo_file", _spec_get(spec, "ocs_topo_file", "")))
