@@ -1632,8 +1632,9 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("mixnet_ocs_link_speed_gbps", _spec_get(spec, "topology.mixnet.ocs_link_speed_gbps", _spec_get(spec, "mixnet_ocs_link_speed_gbps", None)))
     set_if_none_or_zero("mixnet_ocs_queue_pkts", _spec_get(spec, "topology.mixnet.ocs_queue_pkts", _spec_get(spec, "mixnet_ocs_queue_pkts", None)))
     set_if_none("mixnet_ocs_no_drop", _spec_get(spec, "topology.mixnet.ocs_no_drop", _spec_get(spec, "mixnet_ocs_no_drop", None)))
-    set_if_none_or_zero("mixnet_ocs_link_latency_ns", _spec_get(spec, "topology.mixnet.ocs_link_latency_ns", _spec_get(spec, "mixnet_ocs_link_latency_ns", None)))
-    set_if_none_or_zero("mixnet_ocs_switch_latency_ns", _spec_get(spec, "topology.mixnet.ocs_switch_latency_ns", _spec_get(spec, "mixnet_ocs_switch_latency_ns", None)))
+    # Zero means reuse the hop or switch delay, so an explicit CLI zero stands over the spec.
+    set_if_none("mixnet_ocs_link_latency_ns", _spec_get(spec, "topology.mixnet.ocs_link_latency_ns", _spec_get(spec, "mixnet_ocs_link_latency_ns", None)))
+    set_if_none("mixnet_ocs_switch_latency_ns", _spec_get(spec, "topology.mixnet.ocs_switch_latency_ns", _spec_get(spec, "mixnet_ocs_switch_latency_ns", None)))
     set_if_none_or_zero("podsize", _spec_get(spec, "topology.podsize", _spec_get(spec, "podsize", None)))
     set_if_none_or_zero("tor_down", _spec_get(spec, "topology.tor_down", _spec_get(spec, "tor_down", None)))
     set_if_none_or_zero("tor_up", _spec_get(spec, "topology.tor_up", _spec_get(spec, "tor_up", None)))

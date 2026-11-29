@@ -39,8 +39,8 @@ def scenario(topology, *, servers=2, gpus_per_server=8, tensor_bytes=1 << 20):
     })
 
 
-def run_runner(tmp_path, monkeypatch, spec, out):
-    """The simulator command the runner would launch for `spec`."""
+def run_runner(tmp_path, monkeypatch, spec, out, *cli):
+    """The simulator command the runner would launch for `spec` and the CLI arguments `cli`."""
     spec_path = tmp_path / "scenario.json"
     spec_path.write_text(json.dumps(spec))
 
@@ -49,7 +49,7 @@ def run_runner(tmp_path, monkeypatch, spec, out):
 
     monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", launch)
     with pytest.raises(Launched) as launched:
-        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(out)])
+        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(out), *cli])
     return launched.value.args[0]
 
 
@@ -213,6 +213,8 @@ MIXNET_INPUTS = ("tm.cm", "ep_group.map", "mixnet.topo")
     ({"ocs_switch_latency_ns": -1}, f"mixnet.ocs_switch_latency_ns {WHOLE_NS}, got -1"),
     ({"ocs_link_latency_ns": True}, f"mixnet.ocs_link_latency_ns {WHOLE_NS}, got True"),
     ({"ocs_switch_latency_ns": 2**31}, f"mixnet.ocs_switch_latency_ns {WHOLE_NS}, got 2147483648"),
+    ({"ocs_link_latency_ns": False}, f"mixnet.ocs_link_latency_ns {WHOLE_NS}, got False"),
+    ({"ocs_switch_latency_ns": ""}, f"mixnet.ocs_switch_latency_ns {WHOLE_NS}, got ''"),
 ])
 def test_a_rejected_mixnet_delay_leaves_its_inputs_untouched(tmp_path, monkeypatch, mixnet, message):
     out = tmp_path / "out"
@@ -236,6 +238,14 @@ def test_the_mixnet_topology_takes_its_ocs_delays_or_zero_to_reuse_the_hop_delay
     run_runner(tmp_path, monkeypatch, mixnet_spec(**mixnet), out)
     fields = dict(line.split() for line in (out / "mixnet.topo").read_text().splitlines() if len(line.split()) == 2)
     assert (fields["OcsLinkLatencyNs"], fields["OcsSwitchLatencyNs"]) == written
+
+
+def test_an_explicit_cli_zero_ocs_delay_reuses_the_hop_delays_over_a_spec_delay(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    run_runner(tmp_path, monkeypatch, mixnet_spec(ocs_link_latency_ns=77, ocs_switch_latency_ns=77), out,
+               "--mixnet-ocs-link-latency-ns", "0", "--mixnet-ocs-switch-latency-ns", "0")
+    fields = dict(line.split() for line in (out / "mixnet.topo").read_text().splitlines() if len(line.split()) == 2)
+    assert (fields["OcsLinkLatencyNs"], fields["OcsSwitchLatencyNs"]) == ("0", "0")
 
 
 def test_the_generated_rail_ocs_topology_takes_the_resolved_delays(tmp_path, monkeypatch):
