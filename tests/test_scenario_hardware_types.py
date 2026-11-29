@@ -36,6 +36,8 @@ def data(profile=None, **sections):
     return scenario
 
 
+ALLTOALL = {"kind": "alltoall", "tensor_bytes": 1 << 20, "exclude_intra_server": True,
+            "domain_dims": ["EP"], "placement_order": ["TP", "CP", "DP", "EP"]}
 COUNT_FIELDS = [("topology", name) for name in ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
                                                  "tor_up", "fattree_oversub")] + [
     ("network", name) for name in ("linkspeed_mbps", "mtu", "q", "cwnd")]
@@ -80,6 +82,16 @@ def test_a_rejected_value_stops_the_prediction_before_any_input_is_written(tmp_p
     assert (out / "tm.cm").read_text() == "kept\n"
 
 
+def test_an_nvlink_time_beyond_float_range_stops_the_prediction_before_any_input_is_written(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "tm.cm").write_text("kept\n")
+    terms = {"model": "nvlink_analytic", "nvlink_latency_us": 1e308, "nvlink_alltoall_launch_overhead_us": 1e308}
+    with pytest.raises(ValueError, match="^the intra_server terms give a non-finite NVLink time, got inf ms$"):
+        predict_collective_time(data(collective=ALLTOALL, intra_server=terms, runner={"out_dir": str(out)}))
+    assert (out / "tm.cm").read_text() == "kept\n"
+
+
 def test_the_runner_spec_writes_an_integer_nvlink_term_as_the_float_it_stands_for():
     def runner_spec(**terms):
         return json.dumps(Scenario.from_dict(data(intra_server={"model": "nvlink_analytic", **terms})).to_runner_spec())
@@ -90,12 +102,9 @@ def test_the_runner_spec_writes_an_integer_nvlink_term_as_the_float_it_stands_fo
 
 
 def test_one_validated_value_gives_one_runner_spec_and_one_reported_term():
-    alltoall = {"kind": "alltoall", "tensor_bytes": 1 << 20, "exclude_intra_server": True,
-                "domain_dims": ["EP"], "placement_order": ["TP", "CP", "DP", "EP"]}
-
     def outputs(latency_ns, switch_latency_ns, nvlink_latency_us):
         scenario = Scenario.from_dict(data(
-            collective=alltoall, topology={"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns},
+            collective=ALLTOALL, topology={"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns},
             intra_server={"model": "nvlink_analytic", "nvlink_latency_us": nvlink_latency_us}))
         return json.dumps(scenario.to_runner_spec()), json.dumps(estimate_intra_server_ms(scenario))
 

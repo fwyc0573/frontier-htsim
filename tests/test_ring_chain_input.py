@@ -211,6 +211,22 @@ def test_the_runner_rejects_an_invalid_local_hop_before_writing_a_matrix(tmp_pat
     assert not list(tmp_path.rglob("*.cm"))
 
 
+def test_the_runner_rejects_a_local_hop_beyond_the_picosecond_count_before_writing_a_matrix(tmp_path):
+    spec = scenario(tmp_path, servers=2, gpus=2).to_runner_spec()
+    spec["intra_server"] = {"nvlink_latency_us": 1e20, "nvlink_bw_GBps": NVLINK_BW_GBPS}
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="^a local hop of 1e\\+20 us exceeds the 64-bit picosecond count"):
+        htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
+    assert not list(tmp_path.rglob("*.cm"))
+
+
+def test_a_local_hop_inside_the_picosecond_count_is_written_as_it_is(tmp_path):
+    flows, _ = matrix(tmp_path, nvlink_hop=(1.8e13, NVLINK_BW_GBPS))
+    hops = {f["intra_server_ps"] for f in flows if "intra_server_ps" in f}
+    assert hops == {round((1.8e13 + CHUNK / (NVLINK_BW_GBPS * 1e3)) * 1e6)}
+
+
 @pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
 def test_local_hops_run_for_their_hop_time(tmp_path):
     result = predict_collective_time(scenario(tmp_path, servers=2, gpus=2), repo_root=REPO)

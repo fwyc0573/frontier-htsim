@@ -134,6 +134,8 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
         + allreduce_launch_overhead_us
         + alltoall_launch_overhead_us
     ) / 1000.0
+    if not math.isfinite(total_ms):
+        raise ValueError(f"the intra_server terms give a non-finite NVLink time, got {total_ms} ms")
     # Each term is reported as the float it stands for, as the runner spec writes it.
     return total_ms, {
         "intra_server_model": cfg.model,

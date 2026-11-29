@@ -575,6 +575,10 @@ def _emit_ring_chain(
                 if timed[i]:
                     hop_us = 0.0 if nvlink_hop is None else (
                         nvlink_hop[0] + egress_bytes[src] / (nvlink_hop[1] * 1e3))
+                    # htsim_ndp reads a hop into a 64-bit picosecond count.
+                    if not hop_us * 1e6 < 2**64:
+                        raise ValueError(f"a local hop of {hop_us} us exceeds the 64-bit picosecond count "
+                                         "htsim_ndp reads")
                     intra_server_ps = round(hop_us * 1e6)
                 flows.append(FlowDef(
                     src=src, dst=dst, size=stripe,
