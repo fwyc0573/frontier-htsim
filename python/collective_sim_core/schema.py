@@ -383,15 +383,21 @@ class Scenario:
         )
 
 
+# The fat-tree reader parses a delay with std::stoi, the narrowest of the topology readers.
+MAX_NS_DELAY = 2**31 - 1
+
+
 def validate_ns_delays(delays: Dict[str, Any]) -> None:
-    """Each delay is a whole number of nanoseconds >= 0, the form the topology files hold.
+    """Each delay is a whole number of nanoseconds in 0..MAX_NS_DELAY, the form the topology files hold.
 
     The simulator keeps time unsigned, and its readers take whole nanoseconds, so a fraction
     would be cut off. Zero is a real value.
     """
     for name, delay in delays.items():
-        if delay is None or not (math.isfinite(delay) and delay >= 0 and float(delay).is_integer()):
-            raise ValueError(f"topology {name} must be a whole number of nanoseconds >= 0, got {delay!r}")
+        if not (type(delay) in (int, float) and math.isfinite(delay) and 0 <= delay <= MAX_NS_DELAY
+                and float(delay).is_integer()):
+            raise ValueError(
+                f"topology {name} must be a whole number of nanoseconds in 0..{MAX_NS_DELAY}, got {delay!r}")
 
 
 def validate_link_delays(topology: str, *, latency_ns: Any, switch_latency_ns: Any,
@@ -404,7 +410,7 @@ def validate_link_delays(topology: str, *, latency_ns: Any, switch_latency_ns: A
     """
     validate_ns_delays({"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns})
     for name, delay in (("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
-        if delay is not None and not (math.isfinite(delay) and delay >= 0):
+        if delay is not None and not (type(delay) in (int, float) and math.isfinite(delay) and delay >= 0):
             raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
     if topology in ("fattree", "fattree3") and latency_ns == 0:
         raise ValueError(

@@ -79,13 +79,16 @@ def test_a_microsecond_field_overrides_the_scenario_delay(tmp_path, monkeypatch)
 
 
 FAT_TREE = {"podsize": 16, "tor_down": 8, "tor_up": 8}
-WHOLE_NS = "must be a whole number of nanoseconds >= 0"
+WHOLE_NS = "must be a whole number of nanoseconds in 0..2147483647"
 
 
 @pytest.mark.parametrize(("topology", "message"), [
     ({"kind": "rail", "latency_ns": -1000}, f"latency_ns {WHOLE_NS}"),
     ({"kind": "rail", "switch_latency_ns": float("nan")}, f"switch_latency_ns {WHOLE_NS}"),
     ({"kind": "rail", "switch_latency_ns": 2.5}, f"switch_latency_ns {WHOLE_NS}, got 2.5"),
+    ({"kind": "rail", "latency_ns": True}, f"latency_ns {WHOLE_NS}, got True"),
+    ({"kind": "rail", "latency_ns": "800"}, f"latency_ns {WHOLE_NS}, got '800'"),
+    ({"kind": "rail", "switch_latency_ns": 2**31}, f"switch_latency_ns {WHOLE_NS}, got 2147483648"),
     ({"kind": "fattree", **FAT_TREE, "latency_ns": 0.5}, f"latency_ns {WHOLE_NS}, got 0.5"),
     ({"kind": "fattree", **FAT_TREE, "latency_ns": None}, f"latency_ns {WHOLE_NS}, got None"),
     ({"kind": "fattree", **FAT_TREE, "latency_ns": 0}, "needs latency_ns > 0"),
@@ -100,7 +103,10 @@ def test_the_scenario_rejects_a_delay_the_simulator_cannot_represent(topology, m
     ({"latency_ns": -1000}, f"latency_ns {WHOLE_NS}"),
     ({"switch_latency_ns": -1}, f"switch_latency_ns {WHOLE_NS}"),
     ({"latency_ns": 0.5}, f"latency_ns {WHOLE_NS}, got 0.5"),
+    ({"latency_ns": True}, f"latency_ns {WHOLE_NS}, got True"),
+    ({"switch_latency_ns": 2**31}, f"switch_latency_ns {WHOLE_NS}, got 2147483648"),
     ({"hop_latency_us": -1.0}, "hop_latency_us must be finite and >= 0"),
+    ({"hop_latency_us": True}, "hop_latency_us must be finite and >= 0"),
     ({"hop_latency_us": float("nan")}, "hop_latency_us must be finite and >= 0"),
     ({"switch_latency_us": float("inf")}, "switch_latency_us must be finite and >= 0"),
 ])
@@ -109,6 +115,22 @@ def test_a_raw_delay_the_simulator_cannot_represent_is_rejected_before_launch(
 ):
     with pytest.raises(ValueError, match=message):
         launched_command(tmp_path, monkeypatch, {"kind": "rail"}, **raw_topology)
+
+
+def test_the_largest_delay_every_reader_holds_reaches_the_command(tmp_path, monkeypatch):
+    flags = latency_flags(tmp_path, monkeypatch, latency_ns=2**31 - 1, switch_latency_ns=800)
+    assert flags == {"-hop_latency": (2**31 - 1) / 1000, "-switch_latency": 0.8}
+
+
+@pytest.mark.parametrize("kind", ["fattree", "fattree3"])
+def test_a_fat_tree_file_holds_a_whole_float_delay_as_an_integer(tmp_path, monkeypatch, kind):
+    out = tmp_path / "out"
+    spec = scenario({"kind": kind, **FAT_TREE}).to_runner_spec()
+    spec["topology"].update(latency_ns=800.0, switch_latency_ns=1200.0)
+    run_runner(tmp_path, monkeypatch, spec, out)
+    [topo] = sorted(out.glob("*.topo"))
+    delays = {line for line in topo.read_text().splitlines() if "Latency_ns" in line}
+    assert delays == {"Downlink_Latency_ns 800", "Switch_Latency_ns 1200"}
 
 
 @pytest.mark.parametrize("left_out", ["omitted", "null"])

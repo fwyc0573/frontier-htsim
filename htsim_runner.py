@@ -2557,6 +2557,8 @@ def main(argv: list[str]) -> int:
     from collective_sim_core.schema import validate_link_delays, validate_ns_delays
     validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
+    # Every topology file holds these as integers.
+    args.latency_ns, args.switch_latency_ns = int(args.latency_ns), int(args.switch_latency_ns)
     # Only an all-to-all defines an empty payload: every pair still exchanges one
     # byte. The other kinds size their cross-server flows from the payload, and
     # htsim never finishes a zero-size flow.
