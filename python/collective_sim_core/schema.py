@@ -294,8 +294,9 @@ class Scenario:
                 "tor_down": self.topology.tor_down,
                 "tor_up": self.topology.tor_up,
                 "oversub": self.topology.fattree_oversub,
-                "latency_ns": self.topology.latency_ns,
-                "switch_latency_ns": self.topology.switch_latency_ns,
+                # A validated delay is a whole number of nanoseconds, written as that integer.
+                "latency_ns": int(self.topology.latency_ns),
+                "switch_latency_ns": int(self.topology.switch_latency_ns),
             },
             # htsim_runner reads nodes/servers/gpus_per_server from job.* (primary path).
             "job": {

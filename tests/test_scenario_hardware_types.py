@@ -2,8 +2,9 @@
 
 Callers such as Frontier pass the topology, network and NVLink values as given. The
 runner hands the counts to htsim_ndp as integer text, so `Scenario.validate` takes only
-an integer there, and only a finite number for an NVLink term. The runner spec writes
-each NVLink term as a float. These tests need no simulator binary.
+an integer there, and only a finite number for an NVLink term. The runner spec writes each
+delay as whole nanoseconds and each NVLink term as a float, and the prediction reports the
+terms as those floats. These tests need no simulator binary.
 """
 
 import json
@@ -17,6 +18,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 
+from collective_sim_core.intra_server_model import estimate_intra_server_ms  # noqa: E402
 from collective_sim_core.predictor import predict_collective_time  # noqa: E402
 from collective_sim_core.schema import Scenario  # noqa: E402
 
@@ -85,3 +87,19 @@ def test_the_runner_spec_writes_an_integer_nvlink_term_as_the_float_it_stands_fo
     as_integers = runner_spec(nvlink_latency_us=2, nvlink_one_way_bw_GBps=450, nvlink_efficiency=1)
     assert as_integers == runner_spec(nvlink_latency_us=2.0, nvlink_one_way_bw_GBps=450.0, nvlink_efficiency=1.0)
     assert '"intra_server": {"nvlink_latency_us": 2.0, "nvlink_bw_GBps": 450.0}' in as_integers
+
+
+def test_one_validated_value_gives_one_runner_spec_and_one_reported_term():
+    alltoall = {"kind": "alltoall", "tensor_bytes": 1 << 20, "exclude_intra_server": True,
+                "domain_dims": ["EP"], "placement_order": ["TP", "CP", "DP", "EP"]}
+
+    def outputs(latency_ns, switch_latency_ns, nvlink_latency_us):
+        scenario = Scenario.from_dict(data(
+            collective=alltoall, topology={"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns},
+            intra_server={"model": "nvlink_analytic", "nvlink_latency_us": nvlink_latency_us}))
+        return json.dumps(scenario.to_runner_spec()), json.dumps(estimate_intra_server_ms(scenario))
+
+    spec, estimate = outputs(800.0, 1200.0, 2)
+    assert (spec, estimate) == outputs(800, 1200, 2.0)
+    assert '"latency_ns": 800, "switch_latency_ns": 1200' in spec
+    assert '"nvlink_latency_us": 2.0,' in estimate

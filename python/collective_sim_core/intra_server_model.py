@@ -134,18 +134,15 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
         + allreduce_launch_overhead_us
         + alltoall_launch_overhead_us
     ) / 1000.0
+    # Each term is reported as the float it stands for, as the runner spec writes it.
     return total_ms, {
         "intra_server_model": cfg.model,
         "nvlink_bw_direction": "one_way",
-        "nvlink_one_way_bw_GBps": cfg.nvlink_one_way_bw_GBps,
-        "nvlink_efficiency": cfg.nvlink_efficiency,
-        "nvlink_latency_us": cfg.nvlink_latency_us,
-        "nvlink_allreduce_launch_overhead_us": (
-            cfg.nvlink_allreduce_launch_overhead_us
-        ),
-        "nvlink_alltoall_launch_overhead_us": (
-            cfg.nvlink_alltoall_launch_overhead_us
-        ),
+        "nvlink_one_way_bw_GBps": float(cfg.nvlink_one_way_bw_GBps),
+        "nvlink_efficiency": float(cfg.nvlink_efficiency),
+        "nvlink_latency_us": float(cfg.nvlink_latency_us),
+        "nvlink_allreduce_launch_overhead_us": float(cfg.nvlink_allreduce_launch_overhead_us),
+        "nvlink_alltoall_launch_overhead_us": float(cfg.nvlink_alltoall_launch_overhead_us),
         "effective_nvlink_bw_Bps": bw_Bps,
         "estimated_bytes_per_rank": bytes_per_rank,
         "estimated_steps": steps,
