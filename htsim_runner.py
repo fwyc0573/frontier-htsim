@@ -1991,6 +1991,12 @@ def run_htsim(
 ) -> RunResult:
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # The simulator keeps time unsigned: a negative or non-finite delay has no meaning there.
+    for name, delay in (("latency_ns", latency_ns), ("switch_latency_ns", switch_latency_ns),
+                        ("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
+        if delay is not None and not (math.isfinite(delay) and delay >= 0):
+            raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
+
     if progress:
         _eprint("[htsim_runner] generating traffic matrix...")
     cm_path, expected_flows_int = generate_tm_from_spec(
