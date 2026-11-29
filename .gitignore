@@ -43,5 +43,6 @@ tests/*
 !tests/test_completed_pricing.py
 !tests/test_rail_latency_flags.py
 !tests/test_group_placement.py
+!tests/test_scenario_hardware_types.py
 nccl/
 nccl_analysis/
