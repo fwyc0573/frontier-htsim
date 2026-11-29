@@ -383,16 +383,30 @@ class Scenario:
         )
 
 
-def validate_link_delays(topology: str, **delays: Optional[float]) -> None:
-    """Reject a link or switch delay the simulator cannot represent.
+def validate_ns_delays(delays: Dict[str, Any]) -> None:
+    """Each delay is a whole number of nanoseconds >= 0, the form the topology files hold.
 
-    The simulator keeps time unsigned, so each delay must be finite and >= 0; zero is a real
-    value. The fat-tree topology file reads a zero link delay as missing.
+    The simulator keeps time unsigned, and its readers take whole nanoseconds, so a fraction
+    would be cut off. Zero is a real value.
     """
     for name, delay in delays.items():
+        if delay is None or not (math.isfinite(delay) and delay >= 0 and float(delay).is_integer()):
+            raise ValueError(f"topology {name} must be a whole number of nanoseconds >= 0, got {delay!r}")
+
+
+def validate_link_delays(topology: str, *, latency_ns: Any, switch_latency_ns: Any,
+                         hop_latency_us: Optional[float] = None,
+                         switch_latency_us: Optional[float] = None) -> None:
+    """Reject a link or switch delay the simulator cannot represent.
+
+    The microsecond fields are optional overrides of the nanosecond ones; when set, each must be
+    finite and >= 0. The fat-tree topology file reads a zero link delay as missing.
+    """
+    validate_ns_delays({"latency_ns": latency_ns, "switch_latency_ns": switch_latency_ns})
+    for name, delay in (("hop_latency_us", hop_latency_us), ("switch_latency_us", switch_latency_us)):
         if delay is not None and not (math.isfinite(delay) and delay >= 0):
             raise ValueError(f"topology {name} must be finite and >= 0, got {delay}")
-    if topology in ("fattree", "fattree3") and delays.get("latency_ns") == 0:
+    if topology in ("fattree", "fattree3") and latency_ns == 0:
         raise ValueError(
             f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
         )

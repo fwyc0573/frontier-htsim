@@ -39,10 +39,8 @@ def scenario(topology, *, servers=2, gpus_per_server=8, tensor_bytes=1 << 20):
     })
 
 
-def launched_command(tmp_path, monkeypatch, topology, **raw_topology):
-    """The simulator command for a valid scenario whose runner spec then takes `raw_topology`."""
-    spec = scenario(topology).to_runner_spec()
-    spec["topology"].update(raw_topology)
+def run_runner(tmp_path, monkeypatch, spec, out):
+    """The simulator command the runner would launch for `spec`."""
     spec_path = tmp_path / "scenario.json"
     spec_path.write_text(json.dumps(spec))
 
@@ -51,8 +49,15 @@ def launched_command(tmp_path, monkeypatch, topology, **raw_topology):
 
     monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", launch)
     with pytest.raises(Launched) as launched:
-        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(tmp_path / "out")])
+        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(out)])
     return launched.value.args[0]
+
+
+def launched_command(tmp_path, monkeypatch, topology, **raw_topology):
+    """The simulator command for a valid scenario whose runner spec then takes `raw_topology`."""
+    spec = scenario(topology).to_runner_spec()
+    spec["topology"].update(raw_topology)
+    return run_runner(tmp_path, monkeypatch, spec, tmp_path / "out")
 
 
 def latency_flags(tmp_path, monkeypatch, *, latency_ns, switch_latency_ns, **raw_topology):
@@ -74,11 +79,15 @@ def test_a_microsecond_field_overrides_the_scenario_delay(tmp_path, monkeypatch)
 
 
 FAT_TREE = {"podsize": 16, "tor_down": 8, "tor_up": 8}
+WHOLE_NS = "must be a whole number of nanoseconds >= 0"
 
 
 @pytest.mark.parametrize(("topology", "message"), [
-    ({"kind": "rail", "latency_ns": -1000}, "latency_ns must be finite and >= 0"),
-    ({"kind": "rail", "switch_latency_ns": float("nan")}, "switch_latency_ns must be finite and >= 0"),
+    ({"kind": "rail", "latency_ns": -1000}, f"latency_ns {WHOLE_NS}"),
+    ({"kind": "rail", "switch_latency_ns": float("nan")}, f"switch_latency_ns {WHOLE_NS}"),
+    ({"kind": "rail", "switch_latency_ns": 2.5}, f"switch_latency_ns {WHOLE_NS}, got 2.5"),
+    ({"kind": "fattree", **FAT_TREE, "latency_ns": 0.5}, f"latency_ns {WHOLE_NS}, got 0.5"),
+    ({"kind": "fattree", **FAT_TREE, "latency_ns": None}, f"latency_ns {WHOLE_NS}, got None"),
     ({"kind": "fattree", **FAT_TREE, "latency_ns": 0}, "needs latency_ns > 0"),
     ({"kind": "fattree3", **FAT_TREE, "latency_ns": 0}, "needs latency_ns > 0"),
 ])
@@ -87,16 +96,33 @@ def test_the_scenario_rejects_a_delay_the_simulator_cannot_represent(topology, m
         scenario(topology).validate()
 
 
-@pytest.mark.parametrize("raw_topology", [
-    {"latency_ns": -1000},
-    {"switch_latency_ns": -1},
-    {"hop_latency_us": -1.0},
-    {"hop_latency_us": float("nan")},
-    {"switch_latency_us": float("inf")},
+@pytest.mark.parametrize(("raw_topology", "message"), [
+    ({"latency_ns": -1000}, f"latency_ns {WHOLE_NS}"),
+    ({"switch_latency_ns": -1}, f"switch_latency_ns {WHOLE_NS}"),
+    ({"latency_ns": 0.5}, f"latency_ns {WHOLE_NS}, got 0.5"),
+    ({"hop_latency_us": -1.0}, "hop_latency_us must be finite and >= 0"),
+    ({"hop_latency_us": float("nan")}, "hop_latency_us must be finite and >= 0"),
+    ({"switch_latency_us": float("inf")}, "switch_latency_us must be finite and >= 0"),
 ])
-def test_a_negative_or_non_finite_raw_delay_is_rejected_before_launch(tmp_path, monkeypatch, raw_topology):
-    with pytest.raises(ValueError, match="must be finite and >= 0"):
+def test_a_raw_delay_the_simulator_cannot_represent_is_rejected_before_launch(
+    tmp_path, monkeypatch, raw_topology, message,
+):
+    with pytest.raises(ValueError, match=message):
         launched_command(tmp_path, monkeypatch, {"kind": "rail"}, **raw_topology)
+
+
+@pytest.mark.parametrize("left_out", ["omitted", "null"])
+def test_a_raw_delay_left_out_takes_the_runner_default(tmp_path, monkeypatch, left_out):
+    """The runner spec reads a null field as an omitted one; both take the runner's 800 ns."""
+    spec = scenario({"kind": "rail", "latency_ns": 1300, "switch_latency_ns": 2100}).to_runner_spec()
+    for name in ("latency_ns", "switch_latency_ns"):
+        if left_out == "omitted":
+            del spec["topology"][name]
+        else:
+            spec["topology"][name] = None
+    cmd = run_runner(tmp_path, monkeypatch, spec, tmp_path / "out")
+    assert {flag: float(cmd[cmd.index(flag) + 1]) for flag in ("-hop_latency", "-switch_latency")} == {
+        "-hop_latency": 0.8, "-switch_latency": 0.8}
 
 
 @pytest.mark.parametrize("kind", ["fattree", "fattree3"])
@@ -107,17 +133,40 @@ def test_a_fat_tree_rejects_a_zero_raw_link_delay_before_launch(tmp_path, monkey
     assert launched_command(tmp_path, monkeypatch, topology)
 
 
-def test_a_rejected_delay_leaves_generated_rail_ocs_inputs_untouched(tmp_path):
-    spec = scenario({"kind": "rail"}, gpus_per_server=2, tensor_bytes=1024).to_runner_spec()
-    spec["topology"].update({"type": "rail_ocs", "spines": 2, "servers_per_tor": 2, "hop_latency_us": -1.0,
-                             "rail_ocs": {"generate": True, "schedule": {"pairs": [[0, 1]]}}})
-    spec_path = tmp_path / "scenario.json"
-    spec_path.write_text(json.dumps(spec))
+def rail_ocs_spec(rail_ocs, **raw_topology):
+    """A runner spec that generates its RailOCS schedule and topology files."""
+    spec = scenario({"kind": "rail", "latency_ns": 1300, "switch_latency_ns": 2100},
+                    gpus_per_server=2, tensor_bytes=1024).to_runner_spec()
+    spec["topology"].update({"type": "rail_ocs", "spines": 2, "servers_per_tor": 2, **raw_topology,
+                             "rail_ocs": {"generate": True, "schedule": {"pairs": [[0, 1]]}, **rail_ocs}})
+    return spec
+
+
+@pytest.mark.parametrize(("rail_ocs", "raw_topology", "message"), [
+    ({}, {"hop_latency_us": -1.0}, "hop_latency_us must be finite and >= 0"),
+    ({}, {"latency_ns": 0.5}, f"latency_ns {WHOLE_NS}, got 0.5"),
+    ({"link_latency_ns": -1}, {}, f"rail_ocs.link_latency_ns {WHOLE_NS}"),
+    ({"switch_latency_ns": -1}, {}, f"rail_ocs.switch_latency_ns {WHOLE_NS}"),
+    ({"switch_latency_ns": 0.5}, {}, f"rail_ocs.switch_latency_ns {WHOLE_NS}, got 0.5"),
+    ({"ocs_link_latency_ns": float("inf")}, {}, f"rail_ocs.ocs_link_latency_ns {WHOLE_NS}"),
+])
+def test_a_rejected_delay_leaves_generated_rail_ocs_inputs_untouched(
+    tmp_path, monkeypatch, rail_ocs, raw_topology, message,
+):
     out = tmp_path / "out"
     out.mkdir()
     inputs = [out / "rail_ocs.schedule", out / "rail_ocs.topo"]
     for path in inputs:
         path.write_text("kept\n")
-    with pytest.raises(ValueError, match="hop_latency_us must be finite and >= 0"):
-        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(out)])
+    with pytest.raises(ValueError, match=message):
+        run_runner(tmp_path, monkeypatch, rail_ocs_spec(rail_ocs, **raw_topology), out)
     assert [path.read_text() for path in inputs] == ["kept\n", "kept\n"]
+
+
+def test_the_generated_rail_ocs_topology_takes_the_resolved_delays(tmp_path, monkeypatch):
+    """An unset or null RailOCS link delay takes the scenario's; a set one, zero included, is written as given."""
+    out = tmp_path / "out"
+    run_runner(tmp_path, monkeypatch, rail_ocs_spec({"switch_latency_ns": None, "ocs_link_latency_ns": 77}), out)
+    fields = dict(line.split() for line in (out / "rail_ocs.topo").read_text().splitlines() if len(line.split()) == 2)
+    assert {name: fields[name] for name in ("LinkLatencyNs", "SwitchLatencyNs", "OcsLinkLatencyNs", "OcsSwitchLatencyNs")} == {
+        "LinkLatencyNs": "1300", "SwitchLatencyNs": "2100", "OcsLinkLatencyNs": "77", "OcsSwitchLatencyNs": "0"}

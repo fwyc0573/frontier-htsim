@@ -2554,7 +2554,7 @@ def main(argv: list[str]) -> int:
         return 2
     # Before any input is generated, so a rejected run leaves the output directory as it was.
     sys.path.insert(0, str(REPO_ROOT / "python"))
-    from collective_sim_core.schema import validate_link_delays
+    from collective_sim_core.schema import validate_link_delays, validate_ns_delays
     validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
     # Only an all-to-all defines an empty payload: every pair still exchanges one
@@ -2674,6 +2674,14 @@ def main(argv: list[str]) -> int:
             rail_ocs_cfg = {}
         gen_enabled = _as_bool(rail_ocs_cfg.get("generate", False), default=False)
         if gen_enabled:
+            # Checked before the schedule is written, so a rejected delay leaves both inputs as they were.
+            rail_ocs_defaults_ns = {"link_latency_ns": args.latency_ns, "switch_latency_ns": args.switch_latency_ns,
+                                    "ocs_link_latency_ns": 50, "ocs_switch_latency_ns": 0}
+            rail_ocs_delays_ns = {
+                name: default if rail_ocs_cfg.get(name) is None else rail_ocs_cfg[name]
+                for name, default in rail_ocs_defaults_ns.items()
+            }
+            validate_ns_delays({f"rail_ocs.{name}": delay for name, delay in rail_ocs_delays_ns.items()})
             planes = int(args.spines)
             servers_per_tor = int(args.servers_per_tor) if args.servers_per_tor not in (None, 0) else int(args.servers)
 
@@ -2728,14 +2736,14 @@ def main(argv: list[str]) -> int:
                 servers_per_tor=int(servers_per_tor),
                 planes=int(planes),
                 link_speed_gbps=float(link_speed_gbps),
-                link_latency_ns=_as_int(rail_ocs_cfg.get("link_latency_ns", args.latency_ns), default=int(args.latency_ns)),
-                switch_latency_ns=_as_int(rail_ocs_cfg.get("switch_latency_ns", args.switch_latency_ns), default=int(args.switch_latency_ns)),
+                link_latency_ns=int(rail_ocs_delays_ns["link_latency_ns"]),
+                switch_latency_ns=int(rail_ocs_delays_ns["switch_latency_ns"]),
                 ocs_queue_pkts=_as_int(rail_ocs_cfg.get("ocs_queue_pkts", 1), default=1),
                 ocs_no_drop=_as_bool(rail_ocs_cfg.get("ocs_no_drop", True), default=True),
                 ocs_queue_type=str(rail_ocs_cfg.get("ocs_queue_type", "fifo") or "fifo"),
                 ocs_cut_through=_as_bool(rail_ocs_cfg.get("ocs_cut_through", False), default=False),
-                ocs_link_latency_ns=_as_int(rail_ocs_cfg.get("ocs_link_latency_ns", 50), default=50),
-                ocs_switch_latency_ns=_as_int(rail_ocs_cfg.get("ocs_switch_latency_ns", 0), default=0),
+                ocs_link_latency_ns=int(rail_ocs_delays_ns["ocs_link_latency_ns"]),
+                ocs_switch_latency_ns=int(rail_ocs_delays_ns["ocs_switch_latency_ns"]),
                 slot_us=_as_float(rail_ocs_cfg.get("slot_us", 5), default=5.0),
                 reconfig_us=_as_float(rail_ocs_cfg.get("reconfig_us", 0), default=0.0),
                 schedule_file=schedule_path.resolve(),
