@@ -6,6 +6,7 @@ from typing import Any, Dict, Tuple
 from .layout import (
     compute_g_in_group as _layout_compute_g,
     compute_n_group as _layout_compute_n,
+    domain_groups,
 )
 from .schema import Scenario
 
@@ -52,6 +53,29 @@ def _compute_g_in_group(scenario: Scenario) -> int:
         dim_sizes=_dim_sizes(scenario),
         gpus_per_server=scenario.cluster.gpus_per_server,
     )
+
+
+def reject_mixed_group_placement(scenario: Scenario) -> None:
+    """Reject implicit domain groups of which some sit in one server and others span servers.
+
+    The NVLink model reads the placement of one representative group, so it
+    cannot price a workload whose groups differ in this respect.
+    """
+    if scenario.intra_server.model in ("legacy_fabric", "ignore") or scenario.collective.participant_ranks:
+        return
+    gpus_per_server = max(int(scenario.cluster.gpus_per_server), 1)
+    local, spanning = [], []
+    for group in domain_groups(
+        placement_order=tuple(scenario.collective.placement_order or ()),
+        domain_dims=tuple(scenario.collective.domain_dims or ()),
+        dim_sizes=_dim_sizes(scenario),
+    ):
+        one_server = len({rank // gpus_per_server for rank in group}) == 1
+        (local if one_server else spanning).append(list(group))
+    if local and spanning:
+        raise ValueError(
+            f"domain groups {local} sit in one server while {spanning} span servers; "
+            "price each group with collective.participant_ranks")
 
 
 def _compute_n_group(scenario: Scenario) -> int:

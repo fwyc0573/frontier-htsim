@@ -9,6 +9,7 @@ from .intra_server_model import (
     _compute_n_group,
     estimate_intra_server_ms,
     estimate_plan_local_ms,
+    reject_mixed_group_placement,
 )
 from .runner import run_htsim_runner
 from .schema import Scenario
@@ -52,6 +53,7 @@ def predict_collective_time(
                             "overlap": "none", "evidence_kind": sc.collective.local_parameters["evidence_kind"]},
             "raw_runner_payload": payload,
         }
+    reject_mixed_group_placement(sc)
     payload = run_htsim_runner(repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
 
     # A workload without flows is an explicit no-op; any other prices only once every flow finished.
