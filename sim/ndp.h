@@ -319,6 +319,7 @@ class NdpSink : public PacketSink, public DataReceiver {
     NdpPull::seq_t _pull_no; // pull sequence number (local to connection)
     NdpPacket::seq_t _last_packet_seqno; //sequence number of the last
                                          //packet in the connection (or 0 if not known)
+    bool _receive_complete; // the last byte has arrived and was reported
     uint64_t _total_received;
     NdpPacket::seq_t _highest_seqno;
     int _priority; // this receiver's priority relative to others on same pacer - low is best

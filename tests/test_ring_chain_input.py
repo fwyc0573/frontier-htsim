@@ -35,6 +35,7 @@ CHUNK = 1_000_000
 NVLINK_LATENCY_US = 1.0
 NVLINK_BW_GBPS = 100.0
 FINISHED = re.compile(r"^Flow (\S+) flow_id (\d+) finished at (\S+) ")
+RECEIVED = re.compile(r"^Flow \S+ flow_id (\d+) received at (\S+)$")
 
 
 def hop_ps(shared_channels):
@@ -199,13 +200,21 @@ def test_the_runner_rejects_an_invalid_local_hop_before_writing_a_matrix(tmp_pat
 @pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
 def test_local_hops_run_for_their_hop_time(tmp_path):
     result = predict_collective_time(scenario(tmp_path, servers=2, gpus=2), repo_root=REPO)
-    finished = {}
+    finished, received = {}, {}
     for line in (tmp_path / "run.out").read_text().splitlines():
         match = FINISHED.match(line)
         if match:
             finished[int(match.group(2))] = (match.group(1), float(match.group(3)))
-    assert len(finished) == 12
+        match = RECEIVED.match(line)
+        if match:
+            received[int(match.group(1))] = float(match.group(2))
+    assert len(finished) == len(received) == 12
     assert finished[1] == ("intra_0_1", hop_ps(1) / 1e6) and finished[3] == ("intra_2_3", hop_ps(1) / 1e6)
-    makespan_ms = max(t for _, t in finished.values()) / 1000.0
+    # A local hop arrives when it ends; a network flow arrives before its sender has the last ACK.
+    assert all((received[i] == t) == name.startswith("intra_") and received[i] <= t
+               for i, (name, t) in finished.items())
+    last_arrival_us = max(received.values())
     assert result["breakdown"]["intra_server_ms"] == 0.0
-    assert result["predicted_time_ms"] == pytest.approx(makespan_ms)
+    assert result["predicted_time_ms"] == pytest.approx(last_arrival_us / 1000.0)
+    drain_us = max(t for _, t in finished.values()) - last_arrival_us
+    assert result["raw_runner_payload"]["sender_drain_us"] == pytest.approx(drain_us)

@@ -1247,6 +1247,7 @@ NdpSink::NdpSink(EventList& event, linkspeed_bps linkspeed, double pull_rate_mod
     _pull_no = 0;
     _end_trigger = 0;
     _last_packet_seqno = 0;
+    _receive_complete = false;
     _highest_seqno = 0;
     _log_me = false;
     _total_received = 0;
@@ -1284,6 +1285,7 @@ NdpSink::NdpSink(NdpPullPacer* pacer) : DataReceiver("ndp_sink"),_cumulative_ack
     _buffer_logger = NULL;
     _pull_no = 0;
     _last_packet_seqno = 0;
+    _receive_complete = false;
     _log_me = false;
     _total_received = 0;
     _highest_seqno = 0;
@@ -1619,11 +1621,14 @@ void NdpSink::receivePacket(Packet& pkt) {
         _parked_cwnd = 0;
         _parked_increase = 0;
         // Retransmitted packets can arrive after the last byte; the receive
-        // completion fires its trigger only the first time.
-        if (_end_trigger) {
-            Trigger* end_trigger = _end_trigger;
-            _end_trigger = 0;
-            end_trigger->activate();
+        // completion is reported and fires its trigger only the first time.
+        if (!_receive_complete) {
+            _receive_complete = true;
+            cout << "Flow " << _src->str() << " flow_id " << flow_id() << " received at "
+                 << timeAsUs(_src->eventlist().now()) << endl;
+            if (_end_trigger) {
+                _end_trigger->activate();
+            }
         }
     }
 }

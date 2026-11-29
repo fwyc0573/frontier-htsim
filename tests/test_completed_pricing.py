@@ -18,7 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(REPO))
 
-from htsim_runner import _parse_finished_times, _run_with_heartbeat  # noqa: E402
+from htsim_runner import _parse_completion_times, _run_with_heartbeat  # noqa: E402
 from collective_sim_core import predictor  # noqa: E402
 from collective_sim_core.schema import Scenario  # noqa: E402
 
@@ -56,20 +56,43 @@ def test_a_workload_without_flows_takes_no_network_time(monkeypatch, tmp_path):
 def test_a_repeated_finish_line_counts_one_flow(tmp_path):
     out = tmp_path / "run.out"
     out.write_text(
+        "Flow ndp_0_8 flow_id 1 received at 9.0\n"
         "Flow ndp_0_8 flow_id 1 finished at 9.5 total bytes 9216\n"
         "Flow ndp_0_8 flow_id 1 finished at 11.0 total bytes 9216\n"
+        "Flow intra_8_9 flow_id 2 received at 10.0\n"
         "Flow intra_8_9 flow_id 2 finished at 10.0 total bytes 512\n"
     )
-    assert _parse_finished_times(out) == (2, 11.0)
+    assert _parse_completion_times(out) == (2, 10.0, 1.0)
+
+
+def test_the_workload_completes_at_the_last_arrival_not_at_the_last_ack(tmp_path):
+    out = tmp_path / "run.out"
+    out.write_text(
+        "Flow ndp_0_8 flow_id 1 received at 5.0\n"
+        "Flow intra_8_9 flow_id 2 received at 6.0\n"
+        "Flow intra_8_9 flow_id 2 finished at 6.0 total bytes 512\n"
+        "Flow ndp_0_8 flow_id 1 finished at 7.5 total bytes 9216\n"
+    )
+    assert _parse_completion_times(out) == (2, 6.0, 1.5)
+
+
+def test_an_output_without_received_lines_is_rejected(tmp_path):
+    # A simulator built before the received line existed would otherwise be priced at the last ACK.
+    out = tmp_path / "run.out"
+    out.write_text("Flow ndp_0_8 flow_id 1 finished at 9.5 total bytes 9216\n")
+    with pytest.raises(RuntimeError, match="1 finished flows have no received line"):
+        _parse_completion_times(out)
 
 
 def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
     # Flow 1 reports twice before flow 2 finishes; the run must go on until flow 2 has finished.
     script = (
         "import time\n"
+        "print('Flow a flow_id 1 received at 1.0', flush=True)\n"
         "print('Flow a flow_id 1 finished at 1.0 total bytes 1', flush=True)\n"
         "print('Flow a flow_id 1 finished at 2.0 total bytes 1', flush=True)\n"
         "time.sleep(1.0)\n"
+        "print('Flow b flow_id 2 received at 3.0', flush=True)\n"
         "print('Flow b flow_id 2 finished at 3.0 total bytes 1', flush=True)\n"
         "time.sleep(60)\n"
     )
@@ -79,4 +102,4 @@ def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
                         stderr_path=tmp_path / "run.err", heartbeat_s=0, progress=False,
                         stop_on_finished=True, expected_flows=2)
     assert time.monotonic() - start < 30
-    assert _parse_finished_times(out) == (2, 3.0)
+    assert _parse_completion_times(out) == (2, 3.0, 0.0)

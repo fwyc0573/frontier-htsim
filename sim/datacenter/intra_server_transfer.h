@@ -5,9 +5,10 @@
 /*
  * A transfer between two GPUs of one server. It sends no network packet:
  * it completes a fixed duration after it starts, which the traffic matrix
- * gives as the NVLink time of the transfer. On completion it reports the
- * same "finished at" line as a network flow and fires its done triggers,
- * so a ring step can wait on it like on a network hop.
+ * gives as the NVLink time of the transfer. Its data arrives and its sender
+ * is done at the same instant: it then reports the "received at" and
+ * "finished at" lines of a network flow and fires its done triggers, so a
+ * ring step can wait on it like on a network hop.
  */
 
 #include <iostream>
@@ -29,6 +30,8 @@ public:
     virtual void activate() { eventlist().sourceIsPendingRel(*this, _duration); }
 
     virtual void doNextEvent() {
+        std::cout << "Flow " << str() << " flow_id " << _flowid << " received at "
+                  << timeAsUs(eventlist().now()) << std::endl;
         std::cout << "Flow " << str() << " flow_id " << _flowid << " finished at "
                   << timeAsUs(eventlist().now()) << " total bytes " << _bytes << std::endl;
         for (Trigger* trigger : _done_triggers) {

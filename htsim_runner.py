@@ -1224,7 +1224,9 @@ def generate_tm_from_spec(
 
 
 # Match both decimal and scientific notation timestamps, e.g. "26232.8" or "1.03015e+06".
-FINISHED_RE = re.compile(r" flow_id ([0-9]+) finished at ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?) ")
+_TIME_US = r"([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+FINISHED_RE = re.compile(r" flow_id ([0-9]+) finished at " + _TIME_US + " ")
+RECEIVED_RE = re.compile(r" flow_id ([0-9]+) received at " + _TIME_US + "$")
 
 
 def _eprint(msg: str) -> None:
@@ -1740,22 +1742,32 @@ def _build_htsim_if_needed(build: bool) -> None:
     subprocess.run(["make", "-C", str(MAKE_DIR), "-j", str(os.cpu_count() or 8)], check=True, env=_clean_env())
 
 
-def _parse_finished_times(out_path: Path) -> Tuple[int, float]:
-    """Return the number of distinct flows that finished and the last finish time in us."""
-    finished_ids = set()
-    makespan_us = 0.0
+def _parse_completion_times(out_path: Path) -> Tuple[int, float, float]:
+    """Return the number of distinct finished flows, the last data arrival and the sender drain after it.
+
+    Times are in us. A flow prints a received line when its last byte arrives and a finished
+    line when its sender is done: a network sender when the last ACK returns, a local hop at
+    the arrival itself. The workload is complete at the last arrival. The drain is the time
+    the last sender needs after it, and is meaningful once every flow finished.
+    """
+    received: Dict[int, float] = {}
+    finished: Dict[int, float] = {}
     for line in out_path.read_text(errors="ignore").splitlines():
-        m = FINISHED_RE.search(line)
-        if not m:
+        m = RECEIVED_RE.search(line)
+        if m:
+            received[int(m.group(1))] = float(m.group(2))
             continue
-        finished_ids.add(int(m.group(1)))
-        try:
-            t = float(m.group(2))
-            if t > makespan_us:
-                makespan_us = t
-        except Exception:
-            pass
-    return len(finished_ids), makespan_us
+        m = FINISHED_RE.search(line)
+        if m:
+            finished[int(m.group(1))] = float(m.group(2))
+    unreported = finished.keys() - received.keys()
+    if unreported:
+        raise RuntimeError(
+            f"{len(unreported)} finished flows have no received line in {out_path}; "
+            "rebuild htsim_ndp from this source tree")
+    data_ready_us = max(received.values(), default=0.0)
+    sender_done_us = max(finished.values(), default=data_ready_us)
+    return len(finished), data_ready_us, sender_done_us - data_ready_us
 
 
 def generate_leaf_spine_topo(
@@ -1906,6 +1918,7 @@ class RunResult:
     expected_flows: Optional[int]
     makespan_us: float
     makespan_s: float
+    sender_drain_us: float
     tm_total_bytes: int
     metrics: Dict[str, float]
     out_dir: str
@@ -2176,7 +2189,7 @@ def run_htsim(
 
     if progress:
         _eprint("[htsim_runner] parsing results...")
-    finished, makespan_us = _parse_finished_times(out_log)
+    finished, makespan_us, sender_drain_us = _parse_completion_times(out_log)
     makespan_s = makespan_us / 1e6 if makespan_us else 0.0
 
     metrics: Dict[str, float] = {}
@@ -2197,6 +2210,7 @@ def run_htsim(
         expected_flows=expected_flows,
         makespan_us=makespan_us,
         makespan_s=makespan_s,
+        sender_drain_us=sender_drain_us,
         tm_total_bytes=tm_total_bytes,
         metrics=metrics,
         out_dir=str(out_dir),
@@ -2868,6 +2882,7 @@ def main(argv: list[str]) -> int:
         "expected_flows": res.expected_flows,
         "makespan_us": res.makespan_us,
         "makespan_s": res.makespan_s,
+        "sender_drain_us": res.sender_drain_us,
         "metrics": res.metrics,
         "out_dir": res.out_dir,
         "out_log": res.out_log,
