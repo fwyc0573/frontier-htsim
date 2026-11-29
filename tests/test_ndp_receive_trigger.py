@@ -29,13 +29,14 @@ STARTED = re.compile(r"^startflow (\S+) .* at ([0-9.eE+-]+)$", re.MULTILINE)
 needs_simulator = pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp is not built")
 
 
-def run(tmp_path, tm_lines):
+def run(tmp_path, tm_lines, *, end_us=2000, options=()):
     tm = tmp_path / "tm.cm"
     tm.write_text("\n".join(tm_lines) + "\n")
     out = subprocess.run(
         [str(SIMULATOR), "-rail", "2", "8", "8", "2", "-nodes", "16", "-tm", str(tm),
          "-o", str(tmp_path / "run"), "-linkspeed", "400000", "-mtu", "9216", "-q", "64",
-         "-cwnd", "64", "-queue_type", "composite", "-strat", "ecmp", "-paths", "8", "-end", "2000"],
+         "-cwnd", "64", "-queue_type", "composite", "-strat", "ecmp", "-paths", "8",
+         "-end", str(end_us), *options],
         cwd=tmp_path, capture_output=True, text=True, check=True,
     ).stdout
     return {int(m.group(1)): float(m.group(2)) for m in FINISHED.finditer(out)}, out
@@ -116,3 +117,50 @@ def test_a_step_waits_for_its_own_data_when_a_later_step_arrives_first(tmp_path)
     # step 2 needs step 1 to have started, not to have been acknowledged.
     assert started["ndp_8_1"] == started["ndp_8_2"] == pytest.approx(received[1])
     assert started["ndp_8_2"] < finished[4]
+
+
+# A wire hop of 6 ms puts the first ACK of flow 1 at 24 ms, after the 20 ms timeout has
+# retransmitted its only packet; the ACK of the copy returns at 44 ms. Flow 2 starts at
+# 30 ms and finishes at 54 ms. Flow 3 waits for both senders.
+DELAYED_ACK = [
+    "Nodes 16", "Connections 3", "Triggers 1",
+    "0->8 id 1 start 0 size 1000 send_done_trigger 1",
+    "1->9 id 2 start 30000000000 size 1000 send_done_trigger 1",
+    "8->0 id 3 trigger 1 size 1000",
+    "trigger id 1 barrier count 2",
+]
+
+
+@needs_simulator
+def test_a_retransmitted_last_packet_finishes_its_sender_once(tmp_path):
+    finished, out = run(tmp_path, DELAYED_ACK, end_us=200000,
+                        options=("-hop_latency", "6000", "-switch_latency", "0"))
+    started = {m.group(1): float(m.group(2)) for m in STARTED.finditer(out)}
+    assert out.count("flow_id 1 finished at") == 1 and finished[1] == pytest.approx(24000, rel=1e-3)
+    assert finished[2] == pytest.approx(54000, rel=1e-3)
+    assert started["ndp_8_0"] == pytest.approx(finished[2])
+
+
+# Four large and four two-packet flows share a lossless rail fabric. The cumulative ACK of a
+# small flow's last packet can overtake the individual ACK of its first packet.
+ACK_OVERTAKEN = [
+    "Nodes 16", "Connections 8",
+    "1->4 id 1 start 0 size 400000", "5->8 id 2 start 0 size 400000",
+    "9->12 id 3 start 0 size 400000", "13->0 id 4 start 0 size 400000",
+    "0->5 id 5 start 0 size 18432", "4->9 id 6 start 0 size 18432",
+    "8->13 id 7 start 0 size 18432", "12->1 id 8 start 0 size 18432",
+]
+
+
+@needs_simulator
+def test_a_finished_sender_retransmits_nothing(tmp_path):
+    tm = tmp_path / "tm.cm"
+    tm.write_text("\n".join(ACK_OVERTAKEN) + "\n")
+    out = subprocess.run(
+        [str(SIMULATOR), "-rail", "4", "2", "4", "4", "-nodes", "16", "-tm", str(tm),
+         "-o", str(tmp_path / "run"), "-linkspeed", "400000", "-mtu", "9216", "-q", "512",
+         "-cwnd", "64", "-queue_type", "lossless", "-strat", "ecmp", "-paths", "2", "-end", "200000"],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    ).stdout
+    assert sorted(int(m.group(1)) for m in FINISHED.finditer(out)) == list(range(1, 9))
+    assert "Rtx: 0 " in out and "RTO" not in out

@@ -107,6 +107,7 @@ NdpSrc::NdpSrc(NdpLogger* logger, TrafficLogger* pktlogger, EventList &eventlist
     // by default, start and end silently
     _start_trigger = 0;
     _end_trigger = 0;
+    _send_complete = false;
 
     // debugging hack
     _log_me = false;
@@ -666,6 +667,10 @@ void NdpSrc::processAck(const NdpAck& ack) {
     assert(_flight_size>=0);
 
     if (cum_ackno >= _flow_size){
+        _send_complete = true;
+        // No packet is outstanding any more. An individual ACK still on its way would have
+        // removed its packet from the timeout scan; it is now ignored, so clear the scan here.
+        _sent_times.clear();
         cout << "Flow " << _name << " flow_id " << flow_id() << " finished at " << timeAsUs(eventlist().now()) << " total bytes " << cum_ackno << endl;
         if (_end_trigger) {
             _end_trigger->activate();
@@ -685,6 +690,13 @@ void NdpSrc::processAck(const NdpAck& ack) {
 void NdpSrc::receivePacket(Packet& pkt) 
 {
     pkt.flow().logTraffic(pkt,*this,TrafficLogger::PKT_RCVDESTROY);
+
+    if (_send_complete) {
+        // Every byte is acknowledged. A late ACK, NACK, PULL or bounced copy needs no action;
+        // acting on it would report the finish again or resend delivered data.
+        pkt.free();
+        return;
+    }
 
     if (_stop_time && eventlist().now() >= _stop_time) {
                 // stop sending new data, but allow us to finish any retransmissions

@@ -202,6 +202,7 @@ class NdpSrc : public PacketSink, public EventSource, public TriggerTarget {
     TrafficLogger* _pktlogger;
     Trigger* _start_trigger;
     Trigger* _end_trigger;
+    bool _send_complete; // every byte was acknowledged and the finish was reported
 
     // Connectivity
     PacketFlow _flow;
