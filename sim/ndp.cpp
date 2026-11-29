@@ -104,7 +104,8 @@ NdpSrc::NdpSrc(NdpLogger* logger, TrafficLogger* pktlogger, EventList &eventlist
     _node_num = _global_node_count++;
     _nodename = "ndpsrc " + to_string(_node_num);
 
-    // by default, end silently
+    // by default, start and end silently
+    _start_trigger = 0;
     _end_trigger = 0;
 
     // debugging hack
@@ -123,6 +124,10 @@ void NdpSrc::log_me() {
     _log_me = true;
     if (_sink)
         _sink->log_me();
+}
+
+void NdpSrc::set_start_trigger(Trigger& start_trigger) {
+    _start_trigger = &start_trigger;
 }
 
 void NdpSrc::set_end_trigger(Trigger& end_trigger) {
@@ -269,6 +274,9 @@ void NdpSrc::set_paths(vector<const Route*>* rt_list){
 
 void NdpSrc::startflow(){
     cout << "startflow " <<  _flow._name <<  " CWND " << _cwnd << " rts " << _rts << " at " << timeAsUs(eventlist().now()) << endl;
+    if (_start_trigger) {
+        _start_trigger->activate();
+    }
     _highest_sent = 0;
     _last_acked = 0;
     

@@ -340,7 +340,9 @@ class FlowDef:
     # Exactly one of (start, trigger) must be set.
     start: Optional[int] = None
     trigger: Optional[int] = None
-    # Optional “done” triggers:
+    # Optional triggers this flow activates: when it starts sending, when its sender has
+    # the last ACK, and when its receiver has the last byte.
+    send_start_trigger: Optional[int] = None
     send_done_trigger: Optional[int] = None
     recv_done_trigger: Optional[int] = None
     prio: Optional[int] = None
@@ -368,6 +370,8 @@ def _write_tm(cm_path: Path, *, nodes: int, flows: list[FlowDef], triggers: list
         else:
             parts += ["trigger", str(int(f.trigger))]
         parts += ["size", str(int(f.size))]
+        if f.send_start_trigger:
+            parts += ["send_start_trigger", str(int(f.send_start_trigger))]
         if f.send_done_trigger:
             parts += ["send_done_trigger", str(int(f.send_done_trigger))]
         if f.recv_done_trigger:
@@ -534,14 +538,18 @@ def _emit_ring_chain(
 ) -> None:
     """Emit ring allgather/reducescatter channels as per-hop chains.
 
-    A rank forwards step s once it has received step s-1 from its predecessor: the
-    receive completion of each flow fires a oneshot trigger that starts the successor's
-    next flow, and step 0 starts at time 0. Ring c carries stripes[c] bytes per step. With
-    exclude_intra_server, a hop inside one server is a timed local transfer. Every channel
-    whose next hop from that sender stays in the server shares the sender's NVLink egress,
-    so the hop takes latency + the stripe bytes of those channels / bandwidth.
+    A rank sends its steps on a channel in order, and step s carries the data its
+    predecessor sent in step s-1; step 0 starts at time 0. Ring c carries stripes[c] bytes
+    per step. A barrier starts step s of a sender once the predecessor's step s-1 has
+    arrived and the sender is through with its own step s-1. With exclude_intra_server, a
+    hop inside one server is a timed local transfer; the sender copies one step at a time,
+    so it is through when that copy has ended. A network hop is through once the step has
+    started, so it can still be sending earlier steps. Every channel whose next hop from
+    that sender stays in the server shares the sender's NVLink egress, so the hop takes
+    latency + the stripe bytes of those channels / bandwidth.
     """
     n = len(rings[0])
+    later_steps = range(1, n - 1)
 
     def is_local(ring: list[int], i: int) -> bool:
         return node_to_server[ring[i]] == node_to_server[ring[(i + 1) % n]]
@@ -552,27 +560,30 @@ def _emit_ring_chain(
             if is_local(ring, i):
                 egress_bytes[ring[i]] += stripe
     for ring, stripe in zip(rings, stripes):
-        release: list[Optional[int]] = [None] * n
+        timed = [exclude_intra_server and is_local(ring, i) for i in range(n)]
+        # release[i][step] starts the flow that position i sends in that step.
+        release: list[dict[int, int]] = []
+        for i in range(n):
+            first = len(triggers) + 1
+            ids = list(range(first, first + len(later_steps)))
+            triggers.extend(TriggerDef(id=t, type="barrier", count=2) for t in ids)
+            release.append(dict(zip(later_steps, ids)))
         for step in range(n - 1):
-            done: list[Optional[int]] = [None] * n
             for i in range(n):
                 src, dst = ring[i], ring[(i + 1) % n]
-                if step + 1 < n - 1:
-                    done[i] = len(triggers) + 1
-                    triggers.append(TriggerDef(id=done[i], type="oneshot"))
                 intra_server_ps = None
-                if exclude_intra_server and is_local(ring, i):
+                if timed[i]:
                     hop_us = 0.0 if nvlink_hop is None else (
                         nvlink_hop[0] + egress_bytes[src] / (nvlink_hop[1] * 1e3))
                     intra_server_ps = round(hop_us * 1e6)
-                # The predecessor of position 0 is position n-1.
-                start_trigger = release[i - 1]
                 flows.append(FlowDef(
                     src=src, dst=dst, size=stripe,
-                    start=0 if start_trigger is None else None, trigger=start_trigger,
-                    recv_done_trigger=done[i], intra_server_ps=intra_server_ps,
+                    start=0 if step == 0 else None, trigger=release[i].get(step),
+                    send_start_trigger=None if timed[i] else release[i].get(step + 1),
+                    send_done_trigger=release[i].get(step + 1) if timed[i] else None,
+                    recv_done_trigger=release[(i + 1) % n].get(step + 1),
+                    intra_server_ps=intra_server_ps,
                 ))
-            release = done
 
 
 def _emit_server_ring_steps(

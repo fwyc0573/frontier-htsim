@@ -24,6 +24,7 @@ from collective_sim_core.schema import Scenario  # noqa: E402
 SIMULATOR = REPO / "sim/datacenter/htsim_ndp"
 FINISHED = re.compile(r"flow_id (\d+) finished at ([0-9.eE+-]+) ")
 RECEIVED = re.compile(r"flow_id (\d+) received at ([0-9.eE+-]+)$", re.MULTILINE)
+STARTED = re.compile(r"^startflow (\S+) .* at ([0-9.eE+-]+)$", re.MULTILINE)
 
 needs_simulator = pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp is not built")
 
@@ -88,3 +89,30 @@ def test_a_collective_completes_at_its_last_data_arrival(tmp_path, collective):
     assert payload["makespan_us"] == pytest.approx(max(received.values()))
     assert payload["sender_drain_us"] == pytest.approx(max(finished.values()) - max(received.values()))
     assert payload["sender_drain_us"] > 0.0
+
+
+# Rank 8 forwards what rank 0 sends it. Rank 0's step 1 is one packet and arrives before
+# its step 0. Step s of rank 8 waits for step s-1 of rank 0 and for its own step s-1.
+OUT_OF_ORDER = [
+    "Nodes 16", "Connections 5", "Triggers 2",
+    "0->8 id 1 start 0 size 1000000 recv_done_trigger 1",
+    "0->8 id 2 start 0 size 1000 recv_done_trigger 2",
+    "8->0 id 3 start 0 size 1000000 send_start_trigger 1",
+    "8->1 id 4 trigger 1 size 1000000 send_start_trigger 2",
+    "8->2 id 5 trigger 2 size 1000000",
+    "trigger id 1 barrier count 2",
+    "trigger id 2 barrier count 2",
+]
+
+
+@needs_simulator
+def test_a_step_waits_for_its_own_data_when_a_later_step_arrives_first(tmp_path):
+    finished, out = run(tmp_path, OUT_OF_ORDER)
+    received = {int(m.group(1)): float(m.group(2)) for m in RECEIVED.finditer(out)}
+    started = {m.group(1): float(m.group(2)) for m in STARTED.finditer(out)}
+    assert set(finished) == {1, 2, 3, 4, 5}
+    assert received[2] < received[1]
+    # Neither later step starts on the early arrival. Both start when step 0 arrives:
+    # step 2 needs step 1 to have started, not to have been acknowledged.
+    assert started["ndp_8_1"] == started["ndp_8_2"] == pytest.approx(received[1])
+    assert started["ndp_8_2"] < finished[4]

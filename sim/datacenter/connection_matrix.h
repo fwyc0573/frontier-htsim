@@ -16,6 +16,7 @@
 struct connection{
     int src, dst, size;
     flowid_t flowid; 
+    triggerid_t send_start_trigger = 0;  // activated when the flow starts sending
     triggerid_t send_done_trigger;
     triggerid_t recv_done_trigger;
     triggerid_t trigger;

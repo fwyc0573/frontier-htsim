@@ -1,8 +1,9 @@
 """Cross-server nccl_ring all-gather and reduce-scatter run as per-hop chains.
 
-A rank forwards step s once it has received step s-1 from its predecessor, and a
-hop inside one server is a timed local transfer that htsim runs for the NVLink hop
-time. Every channel whose next hop from a sender stays in its server shares that
+A rank sends its steps on a channel in order, step s carries the data its predecessor
+sent in step s-1, and a hop inside one server is a timed local transfer that htsim runs
+for the NVLink hop time. A local copy waits for the sender's previous copy to end; a
+network send only waits for its turn. Every channel whose next hop from a sender stays in its server shares that
 sender's NVLink egress. The channels split the payload into exact byte stripes, and a
 channel left without bytes emits no flow. The traffic-matrix cases run without the simulator; the
 timing case skips unless it has been built (`cd sim && make -j"$(nproc)"`).
@@ -49,7 +50,7 @@ def read_matrix(path):
             src, dst = map(int, tokens[0].split("->"))
             flows.append({"src": src, "dst": dst, **dict(zip(tokens[1::2], map(int, tokens[2::2])))})
         elif tokens[:1] == ["trigger"]:
-            triggers[int(tokens[2])] = tokens[3]
+            triggers[int(tokens[2])] = " ".join(tokens[3:])
     return flows, triggers
 
 
@@ -77,20 +78,32 @@ def is_local(flow, gpus):
 
 
 @pytest.mark.parametrize("kind", ["allgather", "reducescatter"])
-def test_each_hop_waits_for_its_predecessor(tmp_path, kind):
-    flows, triggers = matrix(tmp_path, kind=kind)
+@pytest.mark.parametrize(("servers", "gpus"), [(2, 2), (4, 1)])
+def test_each_step_waits_for_its_data_and_for_the_senders_previous_step(tmp_path, kind, servers, gpus):
+    # With one GPU per server every predecessor is a network flow, whose steps can arrive
+    # out of order; each gate still names the one step that carries its data.
+    flows, triggers = matrix(tmp_path, kind=kind, servers=servers, gpus=gpus)
     n = 4
-    assert len(flows) == n * (n - 1) and set(triggers.values()) == {"oneshot"}
+
+    def step(flow):
+        return (flow["id"] - 1) // n
+
+    assert len(flows) == n * (n - 1) and len(triggers) == n * (n - 2)
+    assert set(triggers.values()) == {"barrier count 2"}
     assert [f.get("start") for f in flows[:n]] == [0] * n
-    assert all("send_done_trigger" not in f for f in flows)
-    for trigger in triggers:
-        [producer] = [f for f in flows if f.get("recv_done_trigger") == trigger]
-        [consumer] = [f for f in flows if f.get("trigger") == trigger]
-        step, position = divmod(producer["id"] - 1, n)
-        assert producer["dst"] == consumer["src"] and consumer["id"] == (step + 1) * n + (position + 1) % n + 1
+    for flow in flows[n:]:
+        # A local copy has to end before the sender's next one; a network send only has to start.
+        through = "send_done_trigger" if is_local(flow, gpus) else "send_start_trigger"
+        [arrival] = [f for f in flows if f.get("recv_done_trigger") == flow["trigger"]]
+        [previous] = [f for f in flows if f.get(through) == flow["trigger"]]
+        assert arrival["dst"] == flow["src"]
+        assert step(arrival) == step(previous) == step(flow) - 1
+        assert (previous["src"], previous["dst"]) == (flow["src"], flow["dst"])
+    assert all("send_done_trigger" not in f for f in flows if not is_local(f, gpus))
+    assert all("send_start_trigger" not in f for f in flows if is_local(f, gpus))
     for flow in flows:
         assert flow["size"] == CHUNK
-        assert flow.get("intra_server_ps") == (hop_ps(1) if is_local(flow, 2) else None)
+        assert flow.get("intra_server_ps") == (hop_ps(1) if is_local(flow, gpus) else None)
 
 
 @pytest.mark.parametrize(("nchannels", "shared"), [(8, 7), (16, 14)])
@@ -134,12 +147,13 @@ def test_without_an_nvlink_model_local_hops_take_no_time(tmp_path):
 def test_network_local_hops_stay_chained_flows(tmp_path):
     flows, triggers = matrix(tmp_path, nvlink_hop=None, exclude_intra_server=False)
     assert all("intra_server_ps" not in f and f["size"] == CHUNK for f in flows)
-    assert len(triggers) == 8 and set(triggers.values()) == {"oneshot"}
+    assert len(triggers) == 8 and set(triggers.values()) == {"barrier count 2"}
 
 
 def test_one_server_group_keeps_step_barriers(tmp_path):
     flows, triggers = matrix(tmp_path, servers=1, gpus=4)
-    assert set(triggers.values()) == {"barrier"} and all("intra_server_ps" not in f for f in flows)
+    assert {t.split()[0] for t in triggers.values()} == {"barrier"}
+    assert all("intra_server_ps" not in f for f in flows)
 
 
 def scenario(out_dir, *, servers, gpus):
@@ -218,3 +232,25 @@ def test_local_hops_run_for_their_hop_time(tmp_path):
     assert result["predicted_time_ms"] == pytest.approx(last_arrival_us / 1000.0)
     drain_us = max(t for _, t in finished.values()) - last_arrival_us
     assert result["raw_runner_payload"]["sender_drain_us"] == pytest.approx(drain_us)
+
+
+@pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
+def test_local_copies_of_one_sender_and_channel_never_overlap(tmp_path):
+    # Two servers of eight GPUs and a payload large enough that a network hop outlasts a
+    # local one, so several steps reach a sender while it is still copying.
+    spec = scenario(tmp_path, servers=2, gpus=8)
+    predict_collective_time(replace(spec, collective=replace(spec.collective, nchannels=16, tensor_bytes=4 * CHUNK)),
+                            repo_root=REPO)
+    n = 16
+    duration = {}
+    for tokens in (line.split() for line in (tmp_path / "tm.cm").read_text().splitlines()):
+        if tokens and "->" in tokens[0] and "intra_server_ps" in tokens:
+            fields = dict(zip(tokens[1::2], map(int, tokens[2::2])))
+            duration[fields["id"]] = fields["intra_server_ps"] / 1e6
+    end = {int(m.group(2)): float(m.group(3))
+           for m in map(FINISHED.match, (tmp_path / "run.out").read_text().splitlines()) if m}
+    assert len(end) == 16 * n * (n - 1) and len(duration) == 16 * 14 * (n - 1)
+    for flow, hop in duration.items():
+        if (flow - 1) % (n * (n - 1)) >= n:
+            # The same channel and position one step earlier. htsim prints six digits.
+            assert end[flow] - hop >= end[flow - n] - 2e-5 * end[flow]

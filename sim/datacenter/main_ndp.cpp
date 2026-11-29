@@ -1107,6 +1107,10 @@ int main(int argc, char **argv) {
             Trigger* trig = conns->getTrigger(crt->trigger, eventlist);
             trig->add_target(*ndpSrc);
         }
+        if (crt->send_start_trigger) {
+            Trigger* trig = conns->getTrigger(crt->send_start_trigger, eventlist);
+            ndpSrc->set_start_trigger(*trig);
+        }
         if (crt->send_done_trigger) {
             Trigger* trig = conns->getTrigger(crt->send_done_trigger, eventlist);
             ndpSrc->set_end_trigger(*trig);

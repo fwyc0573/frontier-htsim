@@ -86,6 +86,7 @@ class NdpSrc : public PacketSink, public EventSource, public TriggerTarget {
         startflow();
     }
 
+    void set_start_trigger(Trigger& trigger);
     void set_end_trigger(Trigger& trigger);
 
     virtual void doNextEvent();
@@ -199,6 +200,7 @@ class NdpSrc : public PacketSink, public EventSource, public TriggerTarget {
     // Housekeeping
     NdpLogger* _logger;
     TrafficLogger* _pktlogger;
+    Trigger* _start_trigger;
     Trigger* _end_trigger;
 
     // Connectivity

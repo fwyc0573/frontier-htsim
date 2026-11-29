@@ -784,6 +784,9 @@ bool ConnectionMatrix::load(istream& file){
                                 assert(c->flowid);
                                 t->flows.push_back(c->flowid);
                     }
+                } else if (tokens[i] == "send_start_trigger") {
+                    i++;
+                    c->send_start_trigger = stoi(tokens[i]);
                 } else if (tokens[i] == "send_done_trigger") {
                     i++;
                     c->send_done_trigger = stoi(tokens[i]);
