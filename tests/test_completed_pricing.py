@@ -62,7 +62,7 @@ def test_a_repeated_finish_line_counts_one_flow(tmp_path):
         "Flow intra_8_9 flow_id 2 received at 10.0\n"
         "Flow intra_8_9 flow_id 2 finished at 10.0 total bytes 512\n"
     )
-    assert _parse_completion_times(out) == (2, 10.0, 1.0)
+    assert _parse_completion_times(out, expected_flows=2) == (2, 10.0, 1.0)
 
 
 def test_the_workload_completes_at_the_last_arrival_not_at_the_last_ack(tmp_path):
@@ -73,7 +73,7 @@ def test_the_workload_completes_at_the_last_arrival_not_at_the_last_ack(tmp_path
         "Flow intra_8_9 flow_id 2 finished at 6.0 total bytes 512\n"
         "Flow ndp_0_8 flow_id 1 finished at 7.5 total bytes 9216\n"
     )
-    assert _parse_completion_times(out) == (2, 6.0, 1.5)
+    assert _parse_completion_times(out, expected_flows=2) == (2, 6.0, 1.5)
 
 
 def test_an_output_without_received_lines_is_rejected(tmp_path):
@@ -81,7 +81,7 @@ def test_an_output_without_received_lines_is_rejected(tmp_path):
     out = tmp_path / "run.out"
     out.write_text("Flow ndp_0_8 flow_id 1 finished at 9.5 total bytes 9216\n")
     with pytest.raises(RuntimeError, match="1 finished flows have no received line"):
-        _parse_completion_times(out)
+        _parse_completion_times(out, expected_flows=1)
 
 
 def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
@@ -102,4 +102,4 @@ def test_an_early_stop_waits_for_every_distinct_flow(tmp_path):
                         stderr_path=tmp_path / "run.err", heartbeat_s=0, progress=False,
                         stop_on_finished=True, expected_flows=2)
     assert time.monotonic() - start < 30
-    assert _parse_completion_times(out) == (2, 3.0, 0.0)
+    assert _parse_completion_times(out, expected_flows=2) == (2, 3.0, 0.0)
