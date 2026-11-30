@@ -1278,20 +1278,24 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     feed, split it at each single space, take a line whose first field is the key, and keep the
     last one, so an indented line is not a declaration there either.
     """
+    key = b"GpusPerServer"
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
     with open(fabric_file, "rb") as lines:
         for line in lines:
-            # An ignored line may hold many fields, and only the key and the next field matter.
-            if not line.startswith(b"GpusPerServer"):
+            # Only the value is sliced out: the rest of a long line is neither copied nor kept.
+            if not line.startswith(key):
                 continue
-            line = line.removesuffix(b"\n")
-            fields = line.split(b" ", 2)
-            if fields[0] != b"GpusPerServer":
+            line_end = len(line) - line.endswith(b"\n")
+            if line_end == len(key):
+                value = None
+            elif line[len(key)] == ord(" "):
+                value_end = line.find(b" ", len(key) + 1, line_end)
+                value = _stoul_as_uint32(line[len(key) + 1:line_end if value_end < 0 else value_end])
+            else:
                 continue
-            value = _stoul_as_uint32(fields[1]) if len(fields) > 1 else None
             if value is None:
                 raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line "
-                                 f"{line.decode(errors='backslashreplace')!r}")
+                                 f"{line[:line_end].decode(errors='backslashreplace')!r}")
             size = value
     return size
 

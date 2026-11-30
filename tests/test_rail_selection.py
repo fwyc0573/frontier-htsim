@@ -11,7 +11,9 @@ runner and timing cases skip unless it has been built (`cd sim && make -j"$(npro
 """
 
 import json
+import os
 import re
+import resource
 import subprocess
 import sys
 from dataclasses import replace
@@ -373,6 +375,55 @@ def test_the_runner_reads_a_fabric_file_one_line_at_a_time(tmp_path, ignored):
     size, peak = map(int, child.stdout.split())
     assert size == 8
     assert peak < fabric.stat().st_size
+
+
+def test_the_runner_keeps_only_the_value_of_a_declaration(tmp_path):
+    # The rest of a long declaration costs the reader no more than a comment of the same length.
+    tail = b"x" * 100_000
+    peaks = {}
+    for kind, line in [("declaration", b"GpusPerServer 4 " + tail), ("comment", b"# " + b"x" * 14 + tail)]:
+        fabric = tmp_path / f"{kind}.topo"
+        fabric.write_bytes((line + b"\n") * 2 + STATES_EIGHT)
+        child = subprocess.run([sys.executable, "-I", "-B", "-c", READ_PEAK, str(REPO), str(fabric)],
+                               capture_output=True, text=True, check=True)
+        size, peaks[kind] = map(int, child.stdout.split())
+        assert size == 8
+    assert peaks["declaration"] < peaks["comment"] + len(tail) // 10
+
+
+# Each fabric file kind's simulator flag and the name its reader gives in messages.
+SIMULATOR_FABRIC_FILE = {"rail3": ("-rail3_topo", "Rail3"), "rail_ocs": ("-ocs_topo", "RailOCS"),
+                         "rail_ocs3": ("-ocs3_topo", "RailOCS3")}
+# The simulator starts in about 48 MiB of address space, so it cannot hold a line this long.
+SIMULATOR_ADDRESS_SPACE = 96 << 20
+LINE_BEYOND_THE_ADDRESS_SPACE = 128 << 20
+
+
+def load_in_the_simulator(tmp_path, topology, fabric):
+    def limit_address_space():
+        resource.setrlimit(resource.RLIMIT_AS, (SIMULATOR_ADDRESS_SPACE, SIMULATOR_ADDRESS_SPACE))
+    flag = SIMULATOR_FABRIC_FILE[topology][0]
+    return subprocess.run([str(SIMULATOR), flag, str(fabric), "-strat", "ecmp", "-paths", "1", "-nodes", str(NODES)],
+                          cwd=tmp_path, capture_output=True, text=True, preexec_fn=limit_address_space, timeout=60)
+
+
+@needs_simulator
+@pytest.mark.parametrize("topology", FABRIC_FILES)
+def test_the_simulator_rejects_a_fabric_file_it_stops_reading_before_the_end(tmp_path, topology):
+    # The runner checks the last declaration, so the simulator must not run with an earlier one.
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, b"GpusPerServer 4\n", 8, "sender_gpu")
+    stated_as_four = fabric.read_bytes()
+    fabric.write_bytes(stated_as_four + STATES_EIGHT)
+    assert re.search(r"topo loaded: .*\bgpus_per_server=8\b", load_in_the_simulator(tmp_path, topology, fabric).stdout)
+    with fabric.open("wb") as stream:
+        stream.write(stated_as_four + b"# ")
+        stream.seek(LINE_BEYOND_THE_ADDRESS_SPACE, os.SEEK_CUR)
+        stream.write(b"\n" + STATES_EIGHT)
+    stopped = load_in_the_simulator(tmp_path, topology, fabric)
+    assert stopped.returncode == 1
+    name = SIMULATOR_FABRIC_FILE[topology][1]
+    assert f"{name} config: reading stopped before the end of the input" in stopped.stderr.splitlines()
+    assert "topo loaded" not in stopped.stdout
 
 
 @needs_simulator

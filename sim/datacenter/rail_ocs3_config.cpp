@@ -92,6 +92,10 @@ bool load_rail_ocs3_config(std::istream& in, RailOcs3Config& out_cfg) {
             continue;
         }
     }
+    if (!in.eof()) {
+        std::cerr << "RailOCS3 config: reading stopped before the end of the input\n";
+        return false;
+    }
 
     if (cfg.pods == 0) {
         std::cerr << "RailOCS3 config: missing Pods\n";

@@ -174,8 +174,9 @@ feed and fields are split at each single space. The line's second field is read 
 (`(uint32_t)std::stoul`); a line without a second field, or with one that conversion cannot read, is
 rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a `rail3` file without one is
 rejected. A run rejected by the rail selection or server size check may create a missing `--out-dir`,
-writes no input, and leaves existing files there as they are. The simulator checks the rest of the file
-after the runner has written its input, so a file it rejects can still replace an earlier input.
+writes no input, and leaves existing files there as they are. The simulator checks the rest of the file,
+and rejects a file it cannot read to the end, such as one with a line longer than its memory can hold, after
+the runner has written its input, so a file it rejects can still replace an earlier input.
 
 To model 800G NICs, set `linkspeed_mbps=800000`.
 

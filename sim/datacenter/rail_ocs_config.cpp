@@ -81,6 +81,10 @@ bool load_rail_ocs_config(std::istream& in, RailOcsConfig& out_cfg) {
             continue;
         }
     }
+    if (!in.eof()) {
+        std::cerr << "RailOCS config: reading stopped before the end of the input\n";
+        return false;
+    }
 
     if (cfg.servers == 0) {
         std::cerr << "RailOCS config: missing Servers\n";

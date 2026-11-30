@@ -74,6 +74,10 @@ bool load_rail3_config(std::istream& in, Rail3Config& out_cfg) {
             continue;
         }
     }
+    if (!in.eof()) {
+        std::cerr << "Rail3 config: reading stopped before the end of the input\n";
+        return false;
+    }
 
     if (cfg.pods == 0) {
         std::cerr << "Rail3 config: missing Pods\n";
