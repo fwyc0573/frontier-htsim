@@ -110,6 +110,18 @@ def predict_collective_time(
     return result
 
 
+def estimate_intra_server_allreduce_launch_overhead_us(scenario: Union[Scenario, Dict[str, Any]]) -> float:
+    """Return the launch overhead the NVLink model adds to an all-reduce, after the checks of a priced run.
+
+    A scenario whose model or group placement adds no NVLink transfer reports zero.
+    """
+    sc = scenario if isinstance(scenario, Scenario) else Scenario.from_dict(scenario)
+    sc.validate()
+    reject_mixed_group_placement(sc)
+    _, assumptions = estimate_intra_server_ms(sc)
+    return assumptions.get("estimated_allreduce_launch_overhead_us", 0.0)
+
+
 def _effective_network_ms(*, raw_network_ms: float, scenario: Scenario) -> float:
     if _should_ignore_surrogate_network_ms(scenario):
         return 0.0

@@ -1,0 +1,67 @@
+"""The package's all-reduce launch-overhead estimate applies the checks of a priced run.
+
+Callers such as Frontier read this term without running the simulator. It rejects what
+`predict_collective_time` rejects before its run and reports the term that prediction adds.
+These tests need no simulator binary.
+"""
+
+from pathlib import Path
+import sys
+
+import pytest
+
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "python"))
+
+import collective_sim_core  # noqa: E402
+from collective_sim_core import predictor  # noqa: E402
+from collective_sim_core.schema import Scenario  # noqa: E402
+
+
+estimate = collective_sim_core.estimate_intra_server_allreduce_launch_overhead_us
+
+
+def allreduce(tmp_path, *, servers=1, gpus_per_server=8, ep=8, dp=1, **terms):
+    return {
+        "cluster": {"servers": servers, "gpus_per_server": gpus_per_server},
+        "parallelism": {"tp": 1, "cp": 1, "dp": dp, "ep": ep},
+        "collective": {"kind": "allreduce", "tensor_bytes": 65536, "exclude_intra_server": True,
+                       "domain_dims": ["EP"], "placement_order": ["TP", "CP", "EP", "DP"]},
+        "intra_server": {"model": "nvlink_analytic", **terms},
+        "runner": {"out_dir": str(tmp_path)},
+    }
+
+
+def test_a_ring_all_reduce_in_one_server_adds_the_launch_term_once_per_step(tmp_path):
+    # Eight GPUs in one server take 2 * (8 - 1) = 14 ring steps.
+    scenario = allreduce(tmp_path, nvlink_allreduce_launch_overhead_us=3.0)
+    assert estimate(scenario) == 42.0
+    assert estimate(Scenario.from_dict(scenario)) == 42.0
+
+
+def test_the_estimate_is_the_term_the_prediction_adds(monkeypatch, tmp_path):
+    monkeypatch.setattr(predictor, "run_htsim_runner", lambda **kwargs: {"expected_flows": 0})
+    scenario = allreduce(tmp_path, nvlink_allreduce_launch_overhead_us=3.0)
+    prediction = collective_sim_core.predict_collective_time(scenario, repo_root=REPO)
+    assert prediction["assumptions"]["estimated_allreduce_launch_overhead_us"] == estimate(scenario)
+
+
+def test_a_model_without_nvlink_time_reports_no_launch_term(tmp_path):
+    assert estimate(allreduce(tmp_path, nvlink_allreduce_launch_overhead_us=3.0) | {
+        "intra_server": {"model": "legacy_fabric"}}) == 0.0
+
+
+@pytest.mark.parametrize(("overhead", "message"), [
+    (-3.0, "^intra_server.nvlink_allreduce_launch_overhead_us must be >= 0$"),
+    ("3", "^intra_server.nvlink_allreduce_launch_overhead_us must be a finite number, got '3'$"),
+    (True, "^intra_server.nvlink_allreduce_launch_overhead_us must be a finite number, got True$"),
+])
+def test_a_launch_term_the_prediction_rejects_is_rejected(tmp_path, overhead, message):
+    with pytest.raises(ValueError, match=message):
+        estimate(allreduce(tmp_path, nvlink_allreduce_launch_overhead_us=overhead))
+
+
+def test_groups_that_differ_in_spanning_servers_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="sit in one server"):
+        estimate(allreduce(tmp_path, servers=3, gpus_per_server=4, ep=3, dp=4))
