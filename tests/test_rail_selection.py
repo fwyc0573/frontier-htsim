@@ -503,14 +503,16 @@ def test_the_simulator_reads_an_unsigned_value_longer_than_its_address_space(tmp
 @pytest.mark.parametrize("topology", ["rail_ocs", "rail_ocs3"])
 def test_the_simulator_names_why_it_rejects_a_long_queue_type(tmp_path, topology):
     # Whether a value this close to the address space fits is up to the allocator, so the run ends
-    # with the queue type rejected or with the reader's message, never with a signal.
+    # with the queue type rejected or with the reader's allocation failure, never with a signal.
     name = SIMULATOR_FABRIC_FILE[topology][1]
     for length in (8 << 20, 24 << 20, 32 << 20):
         declaration = STATES_EIGHT + b"OcsQueueType " + b"x" * length + b"\n"
         _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, 8, "sender_gpu")
         run = load_in_the_simulator(tmp_path, topology, fabric)
         assert run.returncode == 1 and "topo loaded" not in run.stdout
-        assert [line for line in run.stderr.splitlines() if line.startswith(f"{name} config: ")]
+        reasons = {f"{name} config: invalid OcsQueueType (supported: fifo|composite|random)",
+                   f"{name} config: std::bad_alloc"}
+        assert reasons & set(run.stderr.splitlines())
 
 
 @needs_simulator

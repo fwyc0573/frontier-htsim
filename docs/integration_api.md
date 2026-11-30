@@ -180,7 +180,8 @@ knows has no value, when conversion cannot read a value, when a text or decimal-
 its memory can hold, or when a read fails before the end of the file; a file it rejects can still replace an
 earlier input. A key has no value when nothing, or a single space, follows it on its line. Two spaces after a key
 give an empty value and leave the rest of the line unread: conversion cannot read an empty number, and an empty
-`OcsQueueType` replaces any earlier one and selects the default queue, `fifo`. The runner and the simulator keep
+`OcsQueueType` clears any earlier one: the ordinary `fifo` queue is used when `OcsNoDrop` is 0, and a nonzero
+`OcsNoDrop` selects the no-drop queue whatever the queue type. The runner and the simulator keep
 only a line's key, the whole value of a known key whose value is text or a decimal fraction, and the part of an
 unsigned value that decides the number; they read past the rest, so a comment, other text or an unsigned value
 of any length costs them no memory. Memory the run needs after the file is read, including for a value it
