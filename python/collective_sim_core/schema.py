@@ -167,6 +167,8 @@ class Scenario:
                     raise ValueError("Unsupported frozen Step collective algorithm")
             if type(self.collective.nchannels) is not int or self.collective.nchannels <= 0:
                 raise ValueError("Step channels must be positive")
+        elif self.collective.kind == "plan":
+            raise ValueError("collective.kind='plan' requires collective.plan")
         if self.cluster.gpus_per_server % self.parallelism.tp != 0:
             raise ValueError("gpus_per_server must be divisible by tp")
         if self.topology.kind not in SUPPORTED_TOPOLOGY_KINDS:

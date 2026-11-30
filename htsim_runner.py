@@ -1660,7 +1660,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
 
     set_if_none("progress", _spec_get(spec, "runner.progress", None))
     set_if_none("print_args", _spec_get(spec, "runner.print_args", _spec_get(spec, "print_args", None)))
-    set_if_none_or_zero("heartbeat_s", _spec_get(spec, "runner.heartbeat_s", 0))
+    set_if_none("heartbeat_s", _spec_get(spec, "runner.heartbeat_s", None))
     set_if_none("stop_on_finished", _spec_get(spec, "runner.stop_on_finished", None))
     set_if_none("build", _spec_get(spec, "runner.build", None))
     set_if_none_or_empty("out_dir", _spec_get(spec, "runner.out_dir", ""))

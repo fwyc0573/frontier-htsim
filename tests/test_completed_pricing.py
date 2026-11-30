@@ -5,7 +5,8 @@ than return its partial makespan. A workload without flows is an explicit no-op.
 The runner counts distinct flow ids, both for the price and for stopping a run
 early, so a repeated finish line cannot stand in for a missing flow. The runner
 takes only an end time htsim_ndp reads as a horizon, since an end time of 0 runs
-without one. These tests need no simulator binary.
+without one, and only a heartbeat interval of whole seconds, where 0 turns the
+progress heartbeat off. These tests need no simulator binary.
 """
 
 import json
@@ -123,12 +124,12 @@ def run_with_end(tmp_path, monkeypatch, end_us, *cli):
 
 
 def run_spec(tmp_path, monkeypatch, spec, *cli):
-    """The runner's exit status, or the command it would launch, for `spec`."""
+    """The runner's exit status, or the arguments of the launch it would make (its command as `cmd`), for `spec`."""
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(spec))
 
-    def launch(cmd, **_):
-        raise Launched(cmd)
+    def launch(cmd, **kwargs):
+        raise Launched(dict(kwargs, cmd=cmd))
 
     # The spec file stands in for the binary, which is never launched.
     monkeypatch.setattr(htsim_runner, "HTSIM_BIN", path)
@@ -151,16 +152,16 @@ def test_the_runner_rejects_an_end_time_htsim_ndp_would_not_read_as_that_horizon
 
 @pytest.mark.parametrize("end_us", [1, 20_000_000, 2**31 - 1])
 def test_an_end_time_htsim_ndp_reads_reaches_it_as_given(tmp_path, monkeypatch, end_us):
-    command = run_with_end(tmp_path, monkeypatch, end_us)
+    command = run_with_end(tmp_path, monkeypatch, end_us)["cmd"]
     assert command[command.index("-end") + 1] == str(end_us)
 
 
 def test_a_spec_without_an_end_time_runs_to_the_default_horizon(tmp_path, monkeypatch):
-    command = run_with_end(tmp_path, monkeypatch, None)
+    command = run_with_end(tmp_path, monkeypatch, None)["cmd"]
     assert command[command.index("-end") + 1] == "20000000"
 
 
-@pytest.mark.parametrize("heartbeat_s", ["5", 5.0, True, -1])
+@pytest.mark.parametrize("heartbeat_s", ["5", 5.0, True, -1, False, 0.0, ""])
 def test_the_runner_rejects_a_heartbeat_interval_that_is_not_whole_seconds(
         tmp_path, monkeypatch, capsys, heartbeat_s):
     spec = ep16_allgather(tmp_path / "out").to_runner_spec()
@@ -170,7 +171,11 @@ def test_the_runner_rejects_a_heartbeat_interval_that_is_not_whole_seconds(
     assert not list(tmp_path.rglob("*.cm"))
 
 
-def test_an_integer_heartbeat_interval_reaches_the_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("heartbeat_s", "resolved"), [("omitted", 5), (None, 5), (0, 0), (1, 1)])
+def test_the_run_takes_the_heartbeat_interval_as_given(tmp_path, monkeypatch, heartbeat_s, resolved):
     spec = ep16_allgather(tmp_path / "out").to_runner_spec()
-    spec["runner"]["heartbeat_s"] = 1
-    assert isinstance(run_spec(tmp_path, monkeypatch, spec, "--progress"), list)
+    if heartbeat_s == "omitted":
+        del spec["runner"]["heartbeat_s"]
+    else:
+        spec["runner"]["heartbeat_s"] = heartbeat_s
+    assert run_spec(tmp_path, monkeypatch, spec, "--progress")["heartbeat_s"] == resolved
