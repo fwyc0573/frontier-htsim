@@ -15,14 +15,11 @@ bool load_rail3_config(const char* filename, Rail3Config& out_cfg) {
 
 bool load_rail3_config(std::istream& in, Rail3Config& out_cfg) {
     Rail3Config cfg;
-    std::string line;
     try {
-        while (std::getline(in, line)) {
-            const ConfigLine entry(line);
-            if (!entry.states_a_setting()) continue;
-
-            if (entry.key_is("Type")) {
-                const std::string type = entry.value();
+        ConfigLines lines(in);
+        while (lines.next_setting()) {
+            if (lines.key_is("Type")) {
+                const std::string type = lines.value();
                 if (type == "Rail3") {
                     cfg.mode = Rail3Config::RAIL3;
                 } else if (type == "Rail3FT") {
@@ -31,28 +28,28 @@ bool load_rail3_config(std::istream& in, Rail3Config& out_cfg) {
                     std::cerr << "Rail3 config: unsupported Type (expected Rail3 or Rail3FT)\n";
                     return false;
                 }
-            } else if (entry.key_is("Pods")) {
-                cfg.pods = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("Podsize")) {
-                cfg.podsize = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("GpusPerServer")) {
-                cfg.gpus_per_server = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("ServersPerTor")) {
-                cfg.servers_per_tor = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("TorUp")) {
-                cfg.tor_up = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("AggCount")) {
-                cfg.agg_count = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("AggUp")) {
-                cfg.agg_up = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("UseSwitchNodes")) {
-                cfg.use_switch_nodes = (std::stoul(entry.value()) != 0);
-            } else if (entry.key_is("LinkSpeedGbps")) {
-                cfg.link_speed_gbps = std::stod(entry.value());
-            } else if (entry.key_is("LinkLatencyNs")) {
-                cfg.link_latency_ns = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("SwitchLatencyNs")) {
-                cfg.switch_latency_ns = (uint32_t)std::stoul(entry.value());
+            } else if (lines.key_is("Pods")) {
+                cfg.pods = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("Podsize")) {
+                cfg.podsize = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("GpusPerServer")) {
+                cfg.gpus_per_server = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("ServersPerTor")) {
+                cfg.servers_per_tor = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("TorUp")) {
+                cfg.tor_up = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("AggCount")) {
+                cfg.agg_count = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("AggUp")) {
+                cfg.agg_up = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("UseSwitchNodes")) {
+                cfg.use_switch_nodes = (std::stoul(lines.value()) != 0);
+            } else if (lines.key_is("LinkSpeedGbps")) {
+                cfg.link_speed_gbps = std::stod(lines.value());
+            } else if (lines.key_is("LinkLatencyNs")) {
+                cfg.link_latency_ns = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("SwitchLatencyNs")) {
+                cfg.switch_latency_ns = (uint32_t)std::stoul(lines.value());
             } else {
                 // Unknown keys are ignored to keep the format extensible.
                 continue;

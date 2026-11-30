@@ -19,49 +19,46 @@ bool load_rail_ocs_config(const char* filename, RailOcsConfig& out_cfg) {
 
 bool load_rail_ocs_config(std::istream& in, RailOcsConfig& out_cfg) {
     RailOcsConfig cfg;
-    std::string line;
     try {
-        while (std::getline(in, line)) {
-            const ConfigLine entry(line);
-            if (!entry.states_a_setting()) continue;
-
-            if (entry.key_is("Type")) {
-                if (entry.value() != "RailOCS") {
+        ConfigLines lines(in);
+        while (lines.next_setting()) {
+            if (lines.key_is("Type")) {
+                if (lines.value() != "RailOCS") {
                     std::cerr << "RailOCS config: unsupported Type\n";
                     return false;
                 }
-            } else if (entry.key_is("Servers")) {
-                cfg.servers = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("GpusPerServer")) {
-                cfg.gpus_per_server = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("Planes")) {
-                cfg.planes = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("ServersPerTor")) {
-                cfg.servers_per_tor = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("LinkSpeedGbps")) {
-                cfg.link_speed_gbps = std::stod(entry.value());
-            } else if (entry.key_is("OcsQueuePkts")) {
-                cfg.ocs_queue_pkts = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("OcsNoDrop")) {
-                cfg.ocs_no_drop = (std::stoul(entry.value()) != 0);
-            } else if (entry.key_is("OcsQueueType")) {
-                cfg.ocs_queue_type = to_lower_local(entry.value());
-            } else if (entry.key_is("OcsCutThrough")) {
-                cfg.ocs_cut_through = (std::stoul(entry.value()) != 0);
-            } else if (entry.key_is("LinkLatencyNs")) {
-                cfg.link_latency_ns = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("SwitchLatencyNs")) {
-                cfg.switch_latency_ns = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("OcsLinkLatencyNs")) {
-                cfg.ocs_link_latency_ns = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("OcsSwitchLatencyNs")) {
-                cfg.ocs_switch_latency_ns = (uint32_t)std::stoul(entry.value());
-            } else if (entry.key_is("SlotUs")) {
-                cfg.slot_us = std::stod(entry.value());
-            } else if (entry.key_is("ReconfigUs")) {
-                cfg.reconfig_us = std::stod(entry.value());
-            } else if (entry.key_is("ScheduleFile")) {
-                cfg.schedule_file = entry.value();
+            } else if (lines.key_is("Servers")) {
+                cfg.servers = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("GpusPerServer")) {
+                cfg.gpus_per_server = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("Planes")) {
+                cfg.planes = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("ServersPerTor")) {
+                cfg.servers_per_tor = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("LinkSpeedGbps")) {
+                cfg.link_speed_gbps = std::stod(lines.value());
+            } else if (lines.key_is("OcsQueuePkts")) {
+                cfg.ocs_queue_pkts = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("OcsNoDrop")) {
+                cfg.ocs_no_drop = (std::stoul(lines.value()) != 0);
+            } else if (lines.key_is("OcsQueueType")) {
+                cfg.ocs_queue_type = to_lower_local(lines.value());
+            } else if (lines.key_is("OcsCutThrough")) {
+                cfg.ocs_cut_through = (std::stoul(lines.value()) != 0);
+            } else if (lines.key_is("LinkLatencyNs")) {
+                cfg.link_latency_ns = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("SwitchLatencyNs")) {
+                cfg.switch_latency_ns = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("OcsLinkLatencyNs")) {
+                cfg.ocs_link_latency_ns = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("OcsSwitchLatencyNs")) {
+                cfg.ocs_switch_latency_ns = (uint32_t)std::stoul(lines.value());
+            } else if (lines.key_is("SlotUs")) {
+                cfg.slot_us = std::stod(lines.value());
+            } else if (lines.key_is("ReconfigUs")) {
+                cfg.reconfig_us = std::stod(lines.value());
+            } else if (lines.key_is("ScheduleFile")) {
+                cfg.schedule_file = lines.value();
             } else {
                 // Unknown keys are ignored to keep the format extensible.
                 continue;

@@ -372,45 +372,30 @@ def read_peak(fabric):
     return size, peak
 
 
-@pytest.mark.parametrize("ignored", [b"#\n" * 1_000_000, (b"# " + b"xy " * 250_000 + b"\n") * 8],
-                         ids=["many_short_lines", "lines_of_many_fields"])
-def test_the_runner_reads_a_fabric_file_one_line_at_a_time(tmp_path, ignored):
-    # The simulator's readers hold one line at a time, so long ignored text is a valid file.
+# Lines the readers read past: they keep no more of a line than its key and the value of a key
+# they know, so text of any length around those is a valid file.
+IGNORED_LINES = {
+    "comment": lambda length: b"# " + b"x" * length,
+    "other_key": lambda length: b"GpusPerServerX " + b"x" * length,
+    "declaration_tail": lambda length: b"GpusPerServer 4 " + b"x" * length,
+    "declaration_of_many_fields": lambda length: b"GpusPerServer 4" + b" xy" * (length // 3),
+}
+
+
+@pytest.mark.parametrize("kind", IGNORED_LINES)
+def test_the_runner_keeps_only_the_key_and_value_of_a_line(tmp_path, kind):
+    line = IGNORED_LINES[kind](8 << 20)
     fabric = tmp_path / "fabric.topo"
-    fabric.write_bytes(STATES_EIGHT + ignored)
+    fabric.write_bytes(b"GpusPerServer 4\n" + (line + b"\n") * 2 + STATES_EIGHT)
     size, peak = read_peak(fabric)
     assert size == 8
-    assert peak < fabric.stat().st_size
-
-
-@pytest.mark.parametrize("line", [b"# " + b"x" * (4 << 20), b"GpusPerServer " + b"0" * (4 << 20) + b"4"],
-                         ids=["comment", "zero_padded_declaration"])
-def test_the_runner_releases_a_long_line_before_reading_the_next(tmp_path, line):
-    peaks = {}
-    for count in (1, 3):
-        fabric = tmp_path / f"{count}.topo"
-        fabric.write_bytes((line + b"\n") * count + STATES_EIGHT)
-        size, peaks[count] = read_peak(fabric)
-        assert size == 8
-    assert peaks[3] < peaks[1] + len(line) // 10
-
-
-def test_the_runner_keeps_only_the_value_of_a_declaration(tmp_path):
-    # The rest of a long declaration costs the reader no more than a comment of the same length.
-    tail = b"x" * 100_000
-    peaks = {}
-    for kind, line in [("declaration", b"GpusPerServer 4 " + tail), ("comment", b"# " + b"x" * 14 + tail)]:
-        fabric = tmp_path / f"{kind}.topo"
-        fabric.write_bytes((line + b"\n") * 2 + STATES_EIGHT)
-        size, peaks[kind] = read_peak(fabric)
-        assert size == 8
-    assert peaks["declaration"] < peaks["comment"] + len(tail) // 10
+    assert peak < len(line) // 10
 
 
 # Each fabric file kind's simulator flag and the name its reader gives in messages.
 SIMULATOR_FABRIC_FILE = {"rail3": ("-rail3_topo", "Rail3"), "rail_ocs": ("-ocs_topo", "RailOCS"),
                          "rail_ocs3": ("-ocs3_topo", "RailOCS3")}
-# The simulator starts in about 48 MiB of address space, so it cannot hold a line this long.
+# The simulator starts in about 48 MiB of address space, so it cannot hold a value this long.
 SIMULATOR_ADDRESS_SPACE = 96 << 20
 LINE_BEYOND_THE_ADDRESS_SPACE = 128 << 20
 
@@ -423,22 +408,48 @@ def load_in_the_simulator(tmp_path, topology, fabric):
                           cwd=tmp_path, capture_output=True, text=True, preexec_fn=limit_address_space, timeout=60)
 
 
+def append_line(fabric, start, length, end):
+    """Appends `start`, `length` zero bytes left as a hole in the file, and `end`."""
+    with fabric.open("r+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.write(start)
+        stream.seek(length, os.SEEK_CUR)
+        stream.write(end)
+
+
+@needs_simulator
+@pytest.mark.parametrize("start", [b"# ", b"GpusPerServerX ", b"GpusPerServer 4 "],
+                         ids=["comment", "other_key", "declaration_tail"])
+@pytest.mark.parametrize("topology", FABRIC_FILES)
+def test_the_simulator_reads_past_ignored_text_longer_than_its_address_space(tmp_path, topology, start):
+    # The runner checks the last declaration, so the simulator must reach it.
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, b"GpusPerServer 4\n", 8, "sender_gpu")
+    append_line(fabric, start, LINE_BEYOND_THE_ADDRESS_SPACE, b"\n" + STATES_EIGHT)
+    run = load_in_the_simulator(tmp_path, topology, fabric)
+    assert re.search(r"topo loaded: .*\bgpus_per_server=8\b", run.stdout)
+
+
 @needs_simulator
 @pytest.mark.parametrize("topology", FABRIC_FILES)
-def test_the_simulator_rejects_a_fabric_file_it_stops_reading_before_the_end(tmp_path, topology):
-    # The runner checks the last declaration, so the simulator must not run with an earlier one.
-    _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, b"GpusPerServer 4\n", 8, "sender_gpu")
-    stated_as_four = fabric.read_bytes()
-    fabric.write_bytes(stated_as_four + STATES_EIGHT)
-    assert re.search(r"topo loaded: .*\bgpus_per_server=8\b", load_in_the_simulator(tmp_path, topology, fabric).stdout)
-    with fabric.open("wb") as stream:
-        stream.write(stated_as_four + b"# ")
-        stream.seek(LINE_BEYOND_THE_ADDRESS_SPACE, os.SEEK_CUR)
-        stream.write(b"\n" + STATES_EIGHT)
-    stopped = load_in_the_simulator(tmp_path, topology, fabric)
+def test_the_simulator_rejects_a_fabric_file_it_cannot_read_to_the_end(tmp_path, topology):
+    # A read that fails before the end would leave settings the runner did not check; reading a
+    # directory fails at once.
+    stopped = load_in_the_simulator(tmp_path, topology, tmp_path)
     assert stopped.returncode == 1
     name = SIMULATOR_FABRIC_FILE[topology][1]
     assert f"{name} config: reading stopped before the end of the input" in stopped.stderr.splitlines()
+    assert "topo loaded" not in stopped.stdout
+
+
+@needs_simulator
+@pytest.mark.parametrize("topology", FABRIC_FILES)
+def test_the_simulator_names_a_value_longer_than_its_address_space(tmp_path, topology):
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, STATES_EIGHT, 8, "sender_gpu")
+    append_line(fabric, b"GpusPerServer ", LINE_BEYOND_THE_ADDRESS_SPACE, b"\n")
+    stopped = load_in_the_simulator(tmp_path, topology, fabric)
+    assert stopped.returncode == 1
+    name = SIMULATOR_FABRIC_FILE[topology][1]
+    assert f"{name} config: std::bad_alloc" in stopped.stderr.splitlines()
     assert "topo loaded" not in stopped.stdout
 
 
@@ -460,19 +471,15 @@ def test_the_simulator_rejects_a_known_key_without_a_value(tmp_path, topology):
     assert "topo loaded" not in stopped.stdout
 
 
-LONG_LINES = {"comment": lambda length: b"# " + b"x" * length + b"\n" + STATES_EIGHT,
-              "zero_padded_value": lambda length: b"GpusPerServer " + b"0" * length + b"8\n"}
-
-
 @needs_simulator
-@pytest.mark.parametrize("kind", LONG_LINES)
 @pytest.mark.parametrize("topology", FABRIC_FILES)
-def test_the_simulator_loads_a_long_line_or_names_why_it_cannot(tmp_path, topology, kind):
-    # Whether a line this close to the address space fits is up to the allocator, so the run
-    # loads the last declaration or ends with the reader's message, never with a signal.
+def test_the_simulator_loads_a_long_value_or_names_why_it_cannot(tmp_path, topology):
+    # A reader keeps the value of a key it knows. Whether a value this close to the address space
+    # fits is up to the allocator, so the run loads the last declaration or ends with the reader's
+    # message, never with a signal.
     name = SIMULATOR_FABRIC_FILE[topology][1]
     for length in (8 << 20, 24 << 20, 32 << 20):
-        declaration = b"GpusPerServer 4\n" + LONG_LINES[kind](length)
+        declaration = b"GpusPerServer 4\nGpusPerServer " + b"0" * length + b"8\n"
         _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, 8, "sender_gpu")
         run = load_in_the_simulator(tmp_path, topology, fabric)
         if run.returncode == 0:

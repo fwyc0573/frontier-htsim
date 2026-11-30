@@ -1256,18 +1256,19 @@ _STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(?=[0-9])0*([0-9]*)")
 _UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
 # How much of an unreadable line an error message quotes.
 _QUOTED_LINE_BYTES = 80
+# How much of a line the fabric-file reader takes at a time.
+_READ_CHUNK_BYTES = 1 << 16
 
 
-def _stoul_as_uint32(line: bytes, start: int, end: int) -> Optional[int]:
-    """`(uint32_t)std::stoul` of the field `line[start:end]` as the fabric readers compute it, or None
-    where `std::stoul` throws.
+def _stoul_as_uint32(field: bytes) -> Optional[int]:
+    """`(uint32_t)std::stoul` of a field as the fabric readers compute it, or None where `std::stoul` throws.
 
     A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
-    arithmetic, and the cast keeps the low 32 bits. The field is matched in place and leading
-    zeroes may be any number of digits, so a long field is not copied, and the result does not
-    depend on the interpreter's configurable limit on the decimal digits `int` converts.
+    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits,
+    and the result does not depend on the interpreter's configurable limit on the decimal digits
+    `int` converts.
     """
-    number = _STOUL_DECIMAL.match(line, start, end)
+    number = _STOUL_DECIMAL.match(field)
     if number is None or number.end(2) - number.start(2) > _UNSIGNED_LONG_DIGITS:
         return None
     value = int(number.group(2) or b"0")
@@ -1276,37 +1277,51 @@ def _stoul_as_uint32(line: bytes, start: int, end: int) -> Optional[int]:
     return (-value if number.group(1) == b"-" else value) % 2**32
 
 
+def _declared_value(lines, start: bytes) -> Tuple[Optional[int], bytes, int]:
+    """`_stoul_as_uint32` of the field after `start`, a line's key and a space, up to the next space;
+    the line's first `_QUOTED_LINE_BYTES` bytes; and the line's length without its line feed. The
+    rest of the line is read past and not kept."""
+    field, quoted, length, in_field = bytearray(), start, len(start), True
+    while True:
+        chunk = lines.readline(_READ_CHUNK_BYTES)
+        end = len(chunk) - chunk.endswith(b"\n")
+        if in_field:
+            space = chunk.find(b" ", 0, end)
+            field += chunk[:end if space < 0 else space]
+            in_field = space < 0
+        quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
+        length += end
+        if end < len(chunk) or not chunk:
+            return _stoul_as_uint32(field), quoted, length
+
+
 def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     """The `GpusPerServer` the simulator takes from a fabric file, or None when a `rail3` file states none.
 
     The simulator's readers take the file's bytes one line at a time, end a line only at a line
     feed, split it at each single space, take a line whose first field is the key, and keep the
-    last one, so an indented line is not a declaration there either.
+    last one, so an indented line is not a declaration there either. Like them, this reader keeps
+    only the key and its value, and reads past the rest of every line.
     """
     key = b"GpusPerServer"
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
     with open(fabric_file, "rb") as lines:
         while True:
-            # The previous line is released before the next one is read, and no part of a line
-            # is copied, so the reader holds one line at a time.
-            line = None
-            line = lines.readline()
-            if not line:
+            start = lines.readline(len(key) + 1)
+            if not start:
                 return size
-            if not line.startswith(key):
-                continue
-            line_end = len(line) - line.endswith(b"\n")
-            if line_end == len(key):
-                value = None
-            elif line[len(key)] == ord(" "):
-                value_end = line.find(b" ", len(key) + 1, line_end)
-                value = _stoul_as_uint32(line, len(key) + 1, line_end if value_end < 0 else value_end)
+            if start == key + b" ":
+                value, quoted, length = _declared_value(lines, start)
+            elif start in (key, key + b"\n"):
+                value, quoted, length = None, key, len(key)
             else:
+                while start and not start.endswith(b"\n"):
+                    start = lines.readline(_READ_CHUNK_BYTES)
                 continue
             if value is None:
-                quoted = repr(line[:min(line_end, _QUOTED_LINE_BYTES)].decode(errors="backslashreplace"))
-                if line_end > _QUOTED_LINE_BYTES:
-                    quoted += f" (the first {_QUOTED_LINE_BYTES} of {line_end} bytes)"
+                quoted = repr(quoted.decode(errors="backslashreplace"))
+                if length > _QUOTED_LINE_BYTES:
+                    quoted += f" (the first {_QUOTED_LINE_BYTES} of {length} bytes)"
                 raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {quoted}")
             size = value
 
