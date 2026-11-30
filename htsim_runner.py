@@ -1272,20 +1272,22 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
 def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     """The `GpusPerServer` the simulator takes from a fabric file, or None when a `rail3` file states none.
 
-    The simulator's readers take the file's bytes, end a line only at a line feed, split it at
-    each single space, take a line whose first field is the key, and keep the last one, so an
-    indented line is not a declaration there either.
+    The simulator's readers take the file's bytes one line at a time, end a line only at a line
+    feed, split it at each single space, take a line whose first field is the key, and keep the
+    last one, so an indented line is not a declaration there either.
     """
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
-    for line in Path(fabric_file).read_bytes().split(b"\n"):
-        fields = line.split(b" ")
-        if fields[0] != b"GpusPerServer":
-            continue
-        value = _stoul_as_uint32(fields[1]) if len(fields) > 1 else None
-        if value is None:
-            raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line "
-                             f"{line.decode(errors='backslashreplace')!r}")
-        size = value
+    with open(fabric_file, "rb") as lines:
+        for line in lines:
+            line = line.removesuffix(b"\n")
+            fields = line.split(b" ")
+            if fields[0] != b"GpusPerServer":
+                continue
+            value = _stoul_as_uint32(fields[1]) if len(fields) > 1 else None
+            if value is None:
+                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line "
+                                 f"{line.decode(errors='backslashreplace')!r}")
+            size = value
     return size
 
 

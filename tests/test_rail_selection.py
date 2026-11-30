@@ -13,6 +13,7 @@ runner and timing cases skip unless it has been built (`cd sim && make -j"$(npro
 import json
 import re
 import sys
+import tracemalloc
 from dataclasses import replace
 from pathlib import Path
 
@@ -348,6 +349,20 @@ def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_an_in
     with pytest.raises(ValueError, match=f"^{re.escape(f'topology={topology} file {fabric} {reason}')}$"):
         htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
     assert not [made for made in (tmp_path / "out").rglob("*") if made.is_file()]
+
+
+def test_the_runner_reads_a_fabric_file_one_line_at_a_time(tmp_path):
+    # The simulator's readers hold one line, so a long tail of short ignored lines is a valid file.
+    fabric = tmp_path / "fabric.topo"
+    fabric.write_bytes(STATES_EIGHT + b"#\n" * 1_000_000)
+    tracemalloc.start()
+    try:
+        size = htsim_runner._fabric_file_server_size("rail3", str(fabric))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert size == 8
+    assert peak < fabric.stat().st_size
 
 
 @pytest.mark.parametrize("unknown", ["nearest", "", 0])

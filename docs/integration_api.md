@@ -172,7 +172,7 @@ size comes from the file's last line whose first field is `GpusPerServer`, where
 feed and fields are split at each single space. The line's second field is read as the simulator reads it
 (`(uint32_t)std::stoul`); a line without a second field, or with one that conversion cannot read, is
 rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a `rail3` file without one is
-rejected. A run rejected by the rail selection or server size check creates `--out-dir` if it is missing,
+rejected. A run rejected by the rail selection or server size check may create a missing `--out-dir`,
 writes no input, and leaves existing files there as they are. The simulator checks the rest of the file
 after the runner has written its input, so a file it rejects can still replace an earlier input.
 
