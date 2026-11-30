@@ -1,23 +1,10 @@
 // -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
 #include "rail_ocs3_config.h"
+#include "config_line.h"
 
 #include <fstream>
 #include <iostream>
 #include <algorithm>
-#include <sstream>
-#include <vector>
-
-static void tokenize_local(std::string const& str, char delim, std::vector<std::string>& out) {
-    std::stringstream ss(str);
-    std::string s;
-    while (std::getline(ss, s, delim)) out.push_back(s);
-}
-
-static bool is_comment_or_empty(const std::vector<std::string>& t) {
-    if (t.empty()) return true;
-    if (t[0].empty()) return true;
-    return t[0][0] == '#';
-}
 
 static std::string to_lower_local(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
@@ -33,64 +20,69 @@ bool load_rail_ocs3_config(const char* filename, RailOcs3Config& out_cfg) {
 bool load_rail_ocs3_config(std::istream& in, RailOcs3Config& out_cfg) {
     RailOcs3Config cfg;
     std::string line;
-    while (std::getline(in, line)) {
-        std::vector<std::string> t;
-        tokenize_local(line, ' ', t);
-        if (is_comment_or_empty(t)) continue;
+    try {
+        while (std::getline(in, line)) {
+            const ConfigLine entry(line);
+            if (!entry.states_a_setting()) continue;
 
-        if (t[0] == "Type") {
-            if (t.size() < 2 || t[1] != "RailOCS3") {
-                std::cerr << "RailOCS3 config: unsupported Type\n";
-                return false;
+            if (entry.key_is("Type")) {
+                if (entry.value() != "RailOCS3") {
+                    std::cerr << "RailOCS3 config: unsupported Type\n";
+                    return false;
+                }
+            } else if (entry.key_is("Pods")) {
+                cfg.pods = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("Podsize")) {
+                cfg.podsize = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("GpusPerServer")) {
+                cfg.gpus_per_server = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("ServersPerTor")) {
+                cfg.servers_per_tor = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("TorUp")) {
+                cfg.tor_up = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("TrunkPortsPerPod")) {
+                cfg.trunk_ports_per_pod = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("AggOcsPlanes")) {
+                cfg.agg_ocs_planes = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("CoreOcsPlanes")) {
+                cfg.core_ocs_planes = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("AggOcsScheduleFile")) {
+                cfg.agg_ocs_schedule_file = entry.value();
+            } else if (entry.key_is("CoreOcsScheduleFile")) {
+                cfg.core_ocs_schedule_file = entry.value();
+            } else if (entry.key_is("LinkSpeedGbps")) {
+                cfg.link_speed_gbps = std::stod(entry.value());
+            } else if (entry.key_is("OcsQueuePkts")) {
+                cfg.ocs_queue_pkts = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("OcsNoDrop")) {
+                cfg.ocs_no_drop = (std::stoul(entry.value()) != 0);
+            } else if (entry.key_is("OcsQueueType")) {
+                cfg.ocs_queue_type = to_lower_local(entry.value());
+            } else if (entry.key_is("OcsCutThrough")) {
+                cfg.ocs_cut_through = (std::stoul(entry.value()) != 0);
+            } else if (entry.key_is("HostFeederBuffer")) {
+                cfg.host_feeder_buffer = (std::stoul(entry.value()) != 0);
+            } else if (entry.key_is("LinkLatencyNs")) {
+                cfg.link_latency_ns = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("SwitchLatencyNs")) {
+                cfg.switch_latency_ns = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("OcsLinkLatencyNs")) {
+                cfg.ocs_link_latency_ns = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("OcsSwitchLatencyNs")) {
+                cfg.ocs_switch_latency_ns = (uint32_t)std::stoul(entry.value());
+            } else if (entry.key_is("SlotUs")) {
+                cfg.slot_us = std::stod(entry.value());
+            } else if (entry.key_is("ReconfigUs")) {
+                cfg.reconfig_us = std::stod(entry.value());
+            } else {
+                // Unknown keys are ignored to keep the format extensible.
+                continue;
             }
-        } else if (t[0] == "Pods") {
-            cfg.pods = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "Podsize") {
-            cfg.podsize = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "GpusPerServer") {
-            cfg.gpus_per_server = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "ServersPerTor") {
-            cfg.servers_per_tor = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "TorUp") {
-            cfg.tor_up = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "TrunkPortsPerPod") {
-            cfg.trunk_ports_per_pod = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "AggOcsPlanes") {
-            cfg.agg_ocs_planes = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "CoreOcsPlanes") {
-            cfg.core_ocs_planes = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "AggOcsScheduleFile") {
-            cfg.agg_ocs_schedule_file = t[1];
-        } else if (t[0] == "CoreOcsScheduleFile") {
-            cfg.core_ocs_schedule_file = t[1];
-        } else if (t[0] == "LinkSpeedGbps") {
-            cfg.link_speed_gbps = std::stod(t[1]);
-        } else if (t[0] == "OcsQueuePkts") {
-            cfg.ocs_queue_pkts = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "OcsNoDrop") {
-            cfg.ocs_no_drop = (std::stoul(t[1]) != 0);
-        } else if (t[0] == "OcsQueueType") {
-            cfg.ocs_queue_type = to_lower_local(t[1]);
-        } else if (t[0] == "OcsCutThrough") {
-            cfg.ocs_cut_through = (std::stoul(t[1]) != 0);
-        } else if (t[0] == "HostFeederBuffer") {
-            cfg.host_feeder_buffer = (std::stoul(t[1]) != 0);
-        } else if (t[0] == "LinkLatencyNs") {
-            cfg.link_latency_ns = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "SwitchLatencyNs") {
-            cfg.switch_latency_ns = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "OcsLinkLatencyNs") {
-            cfg.ocs_link_latency_ns = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "OcsSwitchLatencyNs") {
-            cfg.ocs_switch_latency_ns = (uint32_t)std::stoul(t[1]);
-        } else if (t[0] == "SlotUs") {
-            cfg.slot_us = std::stod(t[1]);
-        } else if (t[0] == "ReconfigUs") {
-            cfg.reconfig_us = std::stod(t[1]);
-        } else {
-            // Unknown keys are ignored to keep the format extensible.
-            continue;
         }
+    } catch (const std::exception& e) {
+        // A key without a value, a value the conversion rejects, or memory running out.
+        std::cerr << "RailOCS3 config: " << e.what() << "\n";
+        return false;
     }
     if (!in.eof()) {
         std::cerr << "RailOCS3 config: reading stopped before the end of the input\n";

@@ -34,7 +34,7 @@ htsim_swift: main_swift.o firstfit.o ../libhtsim.a vl2_topology.o fat_tree_topol
 rail_topology.o: rail_topology.cpp rail_topology.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail_topology.cpp
 
-rail_ocs_config.o: rail_ocs_config.cpp rail_ocs_config.h ${DEPS}
+rail_ocs_config.o: rail_ocs_config.cpp rail_ocs_config.h config_line.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail_ocs_config.cpp
 
 rail_ocs_schedule.o: rail_ocs_schedule.cpp rail_ocs_schedule.h ${DEPS}
@@ -43,7 +43,7 @@ rail_ocs_schedule.o: rail_ocs_schedule.cpp rail_ocs_schedule.h ${DEPS}
 rail_ocs_topology.o: rail_ocs_topology.cpp rail_ocs_topology.h rail_ocs_schedule.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail_ocs_topology.cpp
 
-rail_ocs3_config.o: rail_ocs3_config.cpp rail_ocs3_config.h ${DEPS}
+rail_ocs3_config.o: rail_ocs3_config.cpp rail_ocs3_config.h config_line.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail_ocs3_config.cpp
 
 rail_ocs3_port_schedule.o: rail_ocs3_port_schedule.cpp rail_ocs3_port_schedule.h ${DEPS}
@@ -52,7 +52,7 @@ rail_ocs3_port_schedule.o: rail_ocs3_port_schedule.cpp rail_ocs3_port_schedule.h
 rail_ocs3_topology.o: rail_ocs3_topology.cpp rail_ocs3_topology.h rail_ocs3_port_schedule.h rail_ocs3_config.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail_ocs3_topology.cpp
 
-rail3_config.o: rail3_config.cpp rail3_config.h ${DEPS}
+rail3_config.o: rail3_config.cpp rail3_config.h config_line.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c rail3_config.cpp
 
 rail3_topology.o: rail3_topology.cpp rail3_topology.h rail3_config.h ${DEPS}

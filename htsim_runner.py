@@ -1249,25 +1249,30 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
 # `GpusPerServer` of a fabric file that does not state it: `rail_ocs_config.h` and
 # `rail_ocs3_config.h` start from eight, and `rail3_config.cpp` refuses the file.
 _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED = {"rail3": None, "rail_ocs": 8, "rail_ocs3": 8}
-# The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal digits.
-_STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)([0-9]+)")
+# The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal
+# digits; the second group holds the digits after the leading zeroes.
+_STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(?=[0-9])0*([0-9]*)")
+# The most decimal digits of a value of `unsigned long` (64 bits).
+_UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
+# How much of an unreadable line an error message quotes.
+_QUOTED_LINE_BYTES = 80
 
 
-def _stoul_as_uint32(field: bytes) -> Optional[int]:
-    """`(uint32_t)std::stoul(field)` as the fabric readers compute it, or None where `std::stoul` throws.
+def _stoul_as_uint32(line: bytes, start: int, end: int) -> Optional[int]:
+    """`(uint32_t)std::stoul` of the field `line[start:end]` as the fabric readers compute it, or None
+    where `std::stoul` throws.
 
     A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
-    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits;
-    dropping them before converting keeps the result independent of the interpreter's configurable
-    limit on the decimal digits `int` converts.
+    arithmetic, and the cast keeps the low 32 bits. The field is matched in place and leading
+    zeroes may be any number of digits, so a long field is not copied, and the result does not
+    depend on the interpreter's configurable limit on the decimal digits `int` converts.
     """
-    number = _STOUL_DECIMAL.match(field)
-    if number is None:
+    number = _STOUL_DECIMAL.match(line, start, end)
+    if number is None or number.end(2) - number.start(2) > _UNSIGNED_LONG_DIGITS:
         return None
-    digits = number.group(2).lstrip(b"0") or b"0"
-    if len(digits) > len(str(2**64 - 1)) or int(digits) >= 2**64:
+    value = int(number.group(2) or b"0")
+    if value >= 2**64:
         return None
-    value = int(digits)
     return (-value if number.group(1) == b"-" else value) % 2**32
 
 
@@ -1281,8 +1286,13 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     key = b"GpusPerServer"
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
     with open(fabric_file, "rb") as lines:
-        for line in lines:
-            # Only the value is sliced out: the rest of a long line is neither copied nor kept.
+        while True:
+            # The previous line is released before the next one is read, and no part of a line
+            # is copied, so the reader holds one line at a time.
+            line = None
+            line = lines.readline()
+            if not line:
+                return size
             if not line.startswith(key):
                 continue
             line_end = len(line) - line.endswith(b"\n")
@@ -1290,14 +1300,15 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
                 value = None
             elif line[len(key)] == ord(" "):
                 value_end = line.find(b" ", len(key) + 1, line_end)
-                value = _stoul_as_uint32(line[len(key) + 1:line_end if value_end < 0 else value_end])
+                value = _stoul_as_uint32(line, len(key) + 1, line_end if value_end < 0 else value_end)
             else:
                 continue
             if value is None:
-                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line "
-                                 f"{line[:line_end].decode(errors='backslashreplace')!r}")
+                quoted = repr(line[:min(line_end, _QUOTED_LINE_BYTES)].decode(errors="backslashreplace"))
+                if line_end > _QUOTED_LINE_BYTES:
+                    quoted += f" (the first {_QUOTED_LINE_BYTES} of {line_end} bytes)"
+                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {quoted}")
             size = value
-    return size
 
 
 def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
