@@ -65,3 +65,23 @@ def test_a_launch_term_the_prediction_rejects_is_rejected(tmp_path, overhead, me
 def test_groups_that_differ_in_spanning_servers_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="sit in one server"):
         estimate(allreduce(tmp_path, servers=3, gpus_per_server=4, ep=3, dp=4))
+
+
+@pytest.mark.parametrize("model", ["nvlink_analytic", "legacy_fabric"])
+def test_a_step_plan_is_rejected(tmp_path, model):
+    plan = {"phase": "shared_tp", "sizes": [16, 16], "groups": [list(range(8)), list(range(8, 16))],
+            "tensors": [{"name": "output", "dtype": "bfloat16", "columns": 4096, "element_size": 2,
+                         "row_stride": 4096}],
+            "graph_mode": "none", "context": {"evidence_kind": "cpu_fixture"}, "buffers": {"ordinary": True},
+            "stages": [["AllReduce", 0, None]]}
+    scenario = {
+        "cluster": {"servers": 2, "gpus_per_server": 8},
+        "parallelism": {"tp": 8, "dp": 2},
+        "collective": {"kind": "plan", "tensor_bytes": 0, "domain_dims": ["TP"], "placement_order": ["TP", "DP"],
+                       "intra_server_combine_rule": "sum", "plan": plan, "local_parameters": {}},
+        "intra_server": {"model": model},
+        "runner": {"out_dir": str(tmp_path)},
+    }
+    Scenario.from_dict(scenario).validate()
+    with pytest.raises(ValueError, match="^a Step plan takes its local service from collective.local_parameters"):
+        estimate(scenario)

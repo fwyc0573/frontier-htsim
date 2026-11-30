@@ -113,10 +113,14 @@ def predict_collective_time(
 def estimate_intra_server_allreduce_launch_overhead_us(scenario: Union[Scenario, Dict[str, Any]]) -> float:
     """Return the launch overhead the NVLink model adds to an all-reduce, after the checks of a priced run.
 
-    A scenario whose model or group placement adds no NVLink transfer reports zero.
+    A scenario whose model or group placement adds no NVLink transfer reports zero. A Step plan is
+    rejected: its local service comes from its measured parameters, not from the NVLink model.
     """
     sc = scenario if isinstance(scenario, Scenario) else Scenario.from_dict(scenario)
     sc.validate()
+    if sc.collective.plan is not None:
+        raise ValueError("a Step plan takes its local service from collective.local_parameters, "
+                         "not from the intra_server NVLink model")
     reject_mixed_group_placement(sc)
     _, assumptions = estimate_intra_server_ms(sc)
     return assumptions.get("estimated_allreduce_launch_overhead_us", 0.0)

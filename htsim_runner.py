@@ -1656,7 +1656,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_zero("q", _spec_get(spec, "network.q", _spec_get(spec, "q", None)))
     set_if_none_or_zero("cwnd", _spec_get(spec, "network.cwnd", _spec_get(spec, "cwnd", None)))
     set_if_none_or_empty("queue_type", _spec_get(spec, "network.queue_type", _spec_get(spec, "queue_type", "")))
-    set_if_none_or_zero("end_us", _spec_get(spec, "sim.end_us", _spec_get(spec, "end_us", None)))
+    set_if_none("end_us", _spec_get(spec, "sim.end_us", _spec_get(spec, "end_us", None)))
 
     set_if_none("progress", _spec_get(spec, "runner.progress", None))
     set_if_none("print_args", _spec_get(spec, "runner.print_args", _spec_get(spec, "print_args", None)))
@@ -2645,6 +2645,9 @@ def main(argv: list[str]) -> int:
     if not (type(args.end_us) is int and 1 <= args.end_us <= 2**31 - 1):
         print(f"Error: end_us must be an integer in 1..{2**31 - 1} us, the horizons htsim_ndp reads as given; "
               f"got {args.end_us!r}.", file=sys.stderr)
+        return 2
+    if not (type(args.heartbeat_s) is int and args.heartbeat_s >= 0):
+        print(f"Error: heartbeat_s must be an integer >= 0 s; got {args.heartbeat_s!r}.", file=sys.stderr)
         return 2
 
     collective_spec = CollectiveSpec(

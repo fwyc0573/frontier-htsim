@@ -119,6 +119,11 @@ def run_with_end(tmp_path, monkeypatch, end_us, *cli):
         del spec["sim"]
     else:
         spec["sim"]["end_us"] = end_us
+    return run_spec(tmp_path, monkeypatch, spec, *cli)
+
+
+def run_spec(tmp_path, monkeypatch, spec, *cli):
+    """The runner's exit status, or the command it would launch, for `spec`."""
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(spec))
 
@@ -135,7 +140,8 @@ def run_with_end(tmp_path, monkeypatch, end_us, *cli):
 
 
 @pytest.mark.parametrize(("end_us", "cli"), [
-    (None, ("--end-us", "0")), (2**31, ()), (2**32, ()), (-1, ()), (True, ()), (7.0, ())])
+    (None, ("--end-us", "0")), (0, ()), (False, ()), (0.0, ()), ("", ()), (2**31, ()), (2**32, ()), (-1, ()),
+    (True, ()), (7.0, ())])
 def test_the_runner_rejects_an_end_time_htsim_ndp_would_not_read_as_that_horizon(
         tmp_path, monkeypatch, capsys, end_us, cli):
     assert run_with_end(tmp_path, monkeypatch, end_us, *cli) == 2
@@ -147,3 +153,24 @@ def test_the_runner_rejects_an_end_time_htsim_ndp_would_not_read_as_that_horizon
 def test_an_end_time_htsim_ndp_reads_reaches_it_as_given(tmp_path, monkeypatch, end_us):
     command = run_with_end(tmp_path, monkeypatch, end_us)
     assert command[command.index("-end") + 1] == str(end_us)
+
+
+def test_a_spec_without_an_end_time_runs_to_the_default_horizon(tmp_path, monkeypatch):
+    command = run_with_end(tmp_path, monkeypatch, None)
+    assert command[command.index("-end") + 1] == "20000000"
+
+
+@pytest.mark.parametrize("heartbeat_s", ["5", 5.0, True, -1])
+def test_the_runner_rejects_a_heartbeat_interval_that_is_not_whole_seconds(
+        tmp_path, monkeypatch, capsys, heartbeat_s):
+    spec = ep16_allgather(tmp_path / "out").to_runner_spec()
+    spec["runner"]["heartbeat_s"] = heartbeat_s
+    assert run_spec(tmp_path, monkeypatch, spec, "--progress") == 2
+    assert f"Error: heartbeat_s must be an integer >= 0 s; got {heartbeat_s!r}." in capsys.readouterr().err
+    assert not list(tmp_path.rglob("*.cm"))
+
+
+def test_an_integer_heartbeat_interval_reaches_the_run(tmp_path, monkeypatch):
+    spec = ep16_allgather(tmp_path / "out").to_runner_spec()
+    spec["runner"]["heartbeat_s"] = 1
+    assert isinstance(run_spec(tmp_path, monkeypatch, spec, "--progress"), list)
