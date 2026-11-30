@@ -12,8 +12,8 @@ runner and timing cases skip unless it has been built (`cd sim && make -j"$(npro
 
 import json
 import re
+import subprocess
 import sys
-import tracemalloc
 from dataclasses import replace
 from pathlib import Path
 
@@ -351,18 +351,42 @@ def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_an_in
     assert not [made for made in (tmp_path / "out").rglob("*") if made.is_file()]
 
 
-def test_the_runner_reads_a_fabric_file_one_line_at_a_time(tmp_path):
-    # The simulator's readers hold one line, so a long tail of short ignored lines is a valid file.
+# Traces only the read, in a process of its own, whatever the test process traces.
+READ_PEAK = """\
+import sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+import htsim_runner
+tracemalloc.start()
+size = htsim_runner._fabric_file_server_size("rail3", sys.argv[2])
+print(size, tracemalloc.get_traced_memory()[1])
+"""
+
+
+@pytest.mark.parametrize("ignored", [b"#\n" * 1_000_000, (b"# " + b"xy " * 250_000 + b"\n") * 8],
+                         ids=["many_short_lines", "lines_of_many_fields"])
+def test_the_runner_reads_a_fabric_file_one_line_at_a_time(tmp_path, ignored):
+    # The simulator's readers hold one line and its fields, so long ignored text is a valid file.
     fabric = tmp_path / "fabric.topo"
-    fabric.write_bytes(STATES_EIGHT + b"#\n" * 1_000_000)
-    tracemalloc.start()
-    try:
-        size = htsim_runner._fabric_file_server_size("rail3", str(fabric))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    fabric.write_bytes(STATES_EIGHT + ignored)
+    child = subprocess.run([sys.executable, "-I", "-B", "-c", READ_PEAK, str(REPO), str(fabric)],
+                           capture_output=True, text=True, check=True)
+    size, peak = map(int, child.stdout.split())
     assert size == 8
     assert peak < fabric.stat().st_size
+
+
+@needs_simulator
+def test_a_fabric_file_that_is_not_a_regular_file_is_rejected_before_writing_an_input(tmp_path):
+    # The runner reads the file first, so a pipe would reach the simulator empty.
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, "rail3", STATES_EIGHT, 8, "sender_gpu")
+    spec = json.loads(path.read_text())
+    spec["topology"]["rail3_topo_file"] = "/dev/stdin"
+    path.write_text(json.dumps(spec))
+    run = subprocess.run([sys.executable, str(REPO / "htsim_runner.py"), "--spec", str(path),
+                          "--out-dir", str(tmp_path / "out")], cwd=tmp_path, input=fabric.read_bytes(),
+                         capture_output=True)
+    assert run.stderr.decode().splitlines()[-1] == "ValueError: topology=rail3 file /dev/stdin is not a regular file"
+    assert not [made for made in (tmp_path / "out").rglob("*") if made.is_file()]
 
 
 @pytest.mark.parametrize("unknown", ["nearest", "", 0])

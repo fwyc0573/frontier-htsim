@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -1256,8 +1257,9 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
     """`(uint32_t)std::stoul(field)` as the fabric readers compute it, or None where `std::stoul` throws.
 
     A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
-    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits, so
-    they are dropped before converting: Python refuses to convert a string of over 4300 digits.
+    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits;
+    dropping them before converting keeps the result independent of the interpreter's configurable
+    limit on the decimal digits `int` converts.
     """
     number = _STOUL_DECIMAL.match(field)
     if number is None:
@@ -1279,8 +1281,11 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
     with open(fabric_file, "rb") as lines:
         for line in lines:
+            # An ignored line may hold many fields, and only the key and the next field matter.
+            if not line.startswith(b"GpusPerServer"):
+                continue
             line = line.removesuffix(b"\n")
-            fields = line.split(b" ")
+            fields = line.split(b" ", 2)
             if fields[0] != b"GpusPerServer":
                 continue
             value = _stoul_as_uint32(fields[1]) if len(fields) > 1 else None
@@ -1296,7 +1301,10 @@ def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_s
 
     The traffic matrix places each node on a server, and on a rail, by the job's
     `gpus_per_server`; the simulator places the same node by the file's `GpusPerServer`.
+    The runner reads the file before the simulator does, so it must be a regular file.
     """
+    if not stat.S_ISREG(os.stat(fabric_file).st_mode):
+        raise ValueError(f"topology={topology} file {fabric_file} is not a regular file")
     size = _fabric_file_server_size(topology, fabric_file)
     if size is None:
         raise ValueError(f"topology={topology} file {fabric_file} does not state GpusPerServer")
