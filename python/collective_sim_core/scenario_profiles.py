@@ -117,8 +117,9 @@ def network_h800_ib() -> NetworkConfig:
 
 
 def network_h200_ib() -> NetworkConfig:
-    """H200 server NIC: the Stepfun-IB NCCL plugin reports 400000 Mb/s for each bond device."""
-    return NetworkConfig(linkspeed_mbps=400_000)
+    """H200 server NIC: the cluster's NCCL network plugin reports 400000 Mb/s for each bond device
+    and sends a cross-server transfer through the NIC with the receiving GPU's index."""
+    return NetworkConfig(linkspeed_mbps=400_000, rail_selection="receiver_gpu")
 
 
 def topology_rail_optimized(

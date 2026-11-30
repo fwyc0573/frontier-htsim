@@ -21,7 +21,7 @@ import sys
 import time
 import random
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -652,8 +652,7 @@ def lower_collective_plan(spec: CollectiveSpec, groups):
     return flows, triggers
 
 
-def generate_tm_from_spec(
-    out_dir: Path,
+def _collective_flows(
     *,
     spec: CollectiveSpec,
     nodes: int,
@@ -665,10 +664,8 @@ def generate_tm_from_spec(
     ep: int,
     tensor_bytes: int,
     seed: int,
-) -> Tuple[Path, int]:
+) -> Tuple[list[FlowDef], list[TriggerDef]]:
     _ = seed
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cm_path = out_dir / "tm.cm"
 
     # Align with old runner: require TP to divide evenly within a server for packing
     if gpus_per_server % tp != 0:
@@ -703,9 +700,7 @@ def generate_tm_from_spec(
             raise ValueError("Plan cannot use scalar payload/participant override")
         if (nodes, servers, gpus_per_server, tp, cp, dp, ep) != (16, 2, 8, 8, 1, 2, 1):
             raise ValueError("Step plan requires two-node TP8/DP2")
-        flows, triggers = lower_collective_plan(spec, groups)
-        _write_tm(cm_path, nodes=nodes, flows=flows, triggers=triggers)
-        return cm_path, len(flows)
+        return lower_collective_plan(spec, groups)
     if spec.collective_type == "alltoall":
         for g in groups:
             n = len(g)
@@ -1106,9 +1101,7 @@ def generate_tm_from_spec(
                 src = _coords_get_node_id(coord_to_node, tp=tp, cp=cp, dp=dp, ep=ep, t=0, c=0, d=train_pod, e=eidx)
                 dst = _coords_get_node_id(coord_to_node, tp=tp, cp=cp, dp=dp, ep=ep, t=0, c=0, d=gen_pod, e=eidx)
                 flows.append(FlowDef(src=int(src), dst=int(dst), start=0, size=int(tensor_bytes)))
-            # Done.
-            _write_tm(cm_path, nodes=nodes, flows=flows, triggers=triggers)
-            return cm_path, len(flows)
+            return flows, triggers
         if mode != "grouped":
             raise ValueError("t2g.mode must be one of: grouped | pairwise_same_ep")
 
@@ -1234,6 +1227,47 @@ def generate_tm_from_spec(
     else:
         raise ValueError(f"Unsupported collective_type: {spec.collective_type}")
 
+    return flows, triggers
+
+
+def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[FlowDef]:
+    """Move the source of each cross-server flow to its server's NIC on the receiver's rail.
+
+    A node is one GPU with its NIC, numbered server by server, so a node's rail is its index
+    inside its server. A flow inside one server keeps its source.
+    """
+    def on_receiver_rail(flow: FlowDef) -> FlowDef:
+        src_server = flow.src // gpus_per_server
+        if src_server == flow.dst // gpus_per_server:
+            return flow
+        return replace(flow, src=src_server * gpus_per_server + flow.dst % gpus_per_server)
+
+    return [on_receiver_rail(flow) for flow in flows]
+
+
+def generate_tm_from_spec(
+    out_dir: Path,
+    *,
+    spec: CollectiveSpec,
+    nodes: int,
+    servers: int,
+    gpus_per_server: int,
+    tp: int,
+    cp: int,
+    dp: int,
+    ep: int,
+    tensor_bytes: int,
+    seed: int,
+    rail_selection: str = "sender_gpu",
+) -> Tuple[Path, int]:
+    """Write the traffic matrix of `spec`; `rail_selection` is the scenario's `network.rail_selection`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    flows, triggers = _collective_flows(
+        spec=spec, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
+        tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes, seed=seed)
+    if rail_selection == "receiver_gpu":
+        flows = _on_receiver_rail(flows, gpus_per_server=gpus_per_server)
+    cm_path = out_dir / "tm.cm"
     _write_tm(cm_path, nodes=nodes, flows=flows, triggers=triggers)
     return cm_path, len(flows)
 
@@ -1656,6 +1690,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_zero("q", _spec_get(spec, "network.q", _spec_get(spec, "q", None)))
     set_if_none_or_zero("cwnd", _spec_get(spec, "network.cwnd", _spec_get(spec, "cwnd", None)))
     set_if_none_or_empty("queue_type", _spec_get(spec, "network.queue_type", _spec_get(spec, "queue_type", "")))
+    set_if_none("rail_selection", _spec_get(spec, "network.rail_selection", None))
     set_if_none("end_us", _spec_get(spec, "sim.end_us", _spec_get(spec, "end_us", None)))
 
     set_if_none("progress", _spec_get(spec, "runner.progress", None))
@@ -1992,6 +2027,7 @@ def run_htsim(
     switch_latency_us: Optional[float],
     paths: int,
     queue_type: str,
+    rail_selection: str,
     progress: bool,
     print_args: bool,
     heartbeat_s: int,
@@ -2013,6 +2049,7 @@ def run_htsim(
         ep=ep,
         tensor_bytes=tensor_bytes,
         seed=seed,
+        rail_selection=rail_selection,
     )
     expected_flows: Optional[int] = expected_flows_int
 
@@ -2363,6 +2400,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mtu", type=int, default=None)
     ap.add_argument("--q", type=int, default=None)
     ap.add_argument("--cwnd", type=int, default=None)
+    ap.add_argument("--rail-selection", type=str, default=None,
+                    help="NIC a server sends a cross-server flow through (sender_gpu|receiver_gpu). Default: sender_gpu.")
     ap.add_argument("--end-us", type=int, default=None)
     ap.add_argument("--paths", type=int, default=None, help="Path entropy size for ECMP in htsim_ndp (-paths). If not set, inferred from topology.")
     ap.add_argument("--queue-type", type=str, default=None, help="htsim_ndp -queue_type (composite|composite_ecn|lossless|lossless_input). Default: composite.")
@@ -2426,6 +2465,8 @@ def main(argv: list[str]) -> int:
     if args.end_us is None:
         args.end_us = 20_000_000
 
+    if args.rail_selection is None:
+        args.rail_selection = "sender_gpu"
     if args.queue_type is None or args.queue_type == "":
         # main_ndp default is COMPOSITE; be explicit for reproducibility + alignment.
         args.queue_type = "composite"
@@ -2562,9 +2603,10 @@ def main(argv: list[str]) -> int:
         return 2
     # Before any input is generated, so a rejected run leaves the output directory as it was.
     sys.path.insert(0, str(REPO_ROOT / "python"))
-    from collective_sim_core.schema import validate_link_delays, validate_ns_delays
+    from collective_sim_core.schema import validate_link_delays, validate_ns_delays, validate_rail_selection
     validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
+    validate_rail_selection(args.rail_selection)
     # Every topology file holds these as integers.
     args.latency_ns, args.switch_latency_ns = int(args.latency_ns), int(args.switch_latency_ns)
     if args.topology == "mixnet":
@@ -2832,7 +2874,8 @@ def main(argv: list[str]) -> int:
                 "latency_ns": args.latency_ns,
                 "switch_latency_ns": args.switch_latency_ns,
             },
-            "network": {"linkspeed_mbps": args.linkspeed_mbps, "mtu": args.mtu, "q": args.q, "cwnd": args.cwnd, "queue_type": args.queue_type},
+            "network": {"linkspeed_mbps": args.linkspeed_mbps, "mtu": args.mtu, "q": args.q, "cwnd": args.cwnd, "queue_type": args.queue_type,
+                        "rail_selection": args.rail_selection},
             "sim": {"end_us": args.end_us, "seed": args.seed},
             "runner": {
                 "out_dir": str(out_dir),
@@ -2887,6 +2930,7 @@ def main(argv: list[str]) -> int:
         switch_latency_us=args.switch_latency_us,
         paths=int(args.paths),
         queue_type=str(args.queue_type),
+        rail_selection=args.rail_selection,
         progress=args.progress,
         print_args=bool(args.print_args),
         heartbeat_s=args.heartbeat_s,
@@ -2926,6 +2970,7 @@ def main(argv: list[str]) -> int:
         "q_pkts": args.q,
         "cwnd_pkts": args.cwnd,
         "queue_type": str(args.queue_type),
+        "rail_selection": args.rail_selection,
         "end_us": args.end_us,
         "tm_total_bytes": res.tm_total_bytes,
         "finished_flows": res.finished_flows,

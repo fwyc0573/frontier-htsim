@@ -10,6 +10,7 @@ TopologyType = str
 IntraServerModel = str
 CombineRule = str
 SUPPORTED_TOPOLOGY_KINDS = ("rail", "rail3", "fattree", "fattree3")
+RAIL_SELECTIONS = ("sender_gpu", "receiver_gpu")
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,9 @@ class NetworkConfig:
     mtu: int = 9216              # MTU in bytes (jumbo frames; used for switch queue sizing)
     q: int = 64                  # switch queue depth in packets (≈ 1.2x BDP at 400G/mtu=9216/RTT≈9.6μs)
     cwnd: Optional[int] = None   # congestion window in packets; None = auto-derive from linkspeed
+    # NIC a server sends a cross-server flow through: with "sender_gpu" the sending GPU's own,
+    # with "receiver_gpu" the one with the receiving GPU's index, so both ends are on one rail.
+    rail_selection: str = "sender_gpu"
 
     def __post_init__(self) -> None:
         # The window below is derived from the speed, so the speed is checked first.
@@ -188,6 +192,7 @@ class Scenario:
                     raise ValueError(f"{section}.{name} must be an integer, got {value!r}")
         if self.intra_server.model not in ("legacy_fabric", "ignore", "nvlink_analytic"):
             raise ValueError("intra_server.model must be one of legacy_fabric|ignore|nvlink_analytic")
+        validate_rail_selection(self.network.rail_selection)
         if self.collective.tensor_bytes < 0:
             raise ValueError("collective.tensor_bytes must be >= 0")
         if self.collective.intra_server_combine_rule is not None and self.collective.intra_server_combine_rule not in (
@@ -438,6 +443,12 @@ def validate_link_delays(topology: str, *, latency_ns: Any, switch_latency_ns: A
         raise ValueError(
             f"topology={topology} needs latency_ns > 0: the fat-tree topology file reads a zero link delay as missing"
         )
+
+
+def validate_rail_selection(rail_selection: Any) -> None:
+    if rail_selection not in RAIL_SELECTIONS:
+        raise ValueError(
+            f"network.rail_selection must be one of {'|'.join(RAIL_SELECTIONS)}, got {rail_selection!r}")
 
 
 def validate_collective_plan(plan: Dict[str, Any]) -> None:

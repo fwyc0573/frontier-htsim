@@ -157,8 +157,12 @@ scenario["network"] = {
     "mtu": 9216,               # jumbo frame MTU in bytes
     "q": 256,                  # queue depth in packets
     "cwnd": 64,                # congestion window in packets
+    "rail_selection": "sender_gpu",  # NIC a server sends a cross-server flow through
 }
 ```
+
+`rail_selection` is `sender_gpu` (the sending GPU's own NIC, the default) or `receiver_gpu` (the NIC with the
+receiving GPU's index, so both ends of the flow are on one rail). The `h200_rail` profile sets `receiver_gpu`.
 
 To model 800G NICs, set `linkspeed_mbps=800000`.
 
