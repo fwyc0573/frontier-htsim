@@ -252,6 +252,8 @@ READ_AS_EIGHT = {
     "tab_before_the_value": b"GpusPerServer \t8\n",
     "beyond_32_bits": b"GpusPerServer 4294967304\n",
     "negative": b"GpusPerServer -4294967288\n",
+    "negative_beyond_signed_64_bits": b"GpusPerServer -18446744073709551608\n",
+    "zero_padded_past_python_digit_limit": b"GpusPerServer " + b"0" * 4300 + b"8\n",
     "followed_by_a_non_ascii_digit": "GpusPerServer 8\u0660\n".encode(),
 }
 OCS_READ_AS_EIGHT = {
@@ -279,6 +281,8 @@ REJECTED = [
      "has an unreadable line 'GpusPerServer \uff18'"),
     ("rail_ocs", "beyond_unsigned_long_before_eight", b"GpusPerServer 18446744073709551616\n" + STATES_EIGHT, 8,
      "has an unreadable line 'GpusPerServer 18446744073709551616'"),
+    ("rail3", "beyond_python_digit_limit", b"GpusPerServer " + b"9" * 4301 + b"\n", 8,
+     "has an unreadable line 'GpusPerServer " + "9" * 4301 + "'"),
 ]
 
 

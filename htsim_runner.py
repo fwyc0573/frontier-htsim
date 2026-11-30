@@ -1256,12 +1256,16 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
     """`(uint32_t)std::stoul(field)` as the fabric readers compute it, or None where `std::stoul` throws.
 
     A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
-    arithmetic, and the cast keeps the low 32 bits.
+    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits, so
+    they are dropped before converting: Python refuses to convert a string of over 4300 digits.
     """
     number = _STOUL_DECIMAL.match(field)
-    if number is None or int(number.group(2)) >= 2**64:
+    if number is None:
         return None
-    value = int(number.group(2))
+    digits = number.group(2).lstrip(b"0") or b"0"
+    if len(digits) > len(str(2**64 - 1)) or int(digits) >= 2**64:
+        return None
+    value = int(digits)
     return (-value if number.group(1) == b"-" else value) % 2**32
 
 

@@ -168,10 +168,13 @@ default applies unless `--rail-selection` is given; any other unknown value is r
 writes an input. `receiver_gpu` is not defined for the runner's `mixnet` topology, which picks the gateway
 node of a flow itself. With a fabric read from a file (`rail3`, `rail_ocs`, `rail_ocs3`) and either value, the
 runner requires the server size the simulator takes from the file to equal the job's `gpus_per_server`. That
-size comes from the file's last line that starts with `GpusPerServer` and a single space, where a line ends
-only at a line feed, and is read as the simulator reads it (`(uint32_t)std::stoul`); a value that conversion
-cannot read is rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a `rail3` file
-without one is rejected. A rejected run writes no input and leaves existing files in `--out-dir` as they are.
+size comes from the file's last line whose first field is `GpusPerServer`, where a line ends only at a line
+feed and fields are split at each single space. The line's second field is read as the simulator reads it
+(`(uint32_t)std::stoul`); a line without a second field, or with one that conversion cannot read, is
+rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a `rail3` file without one is
+rejected. A run rejected by the rail selection or server size check creates `--out-dir` if it is missing,
+writes no input, and leaves existing files there as they are. The simulator checks the rest of the file
+after the runner has written its input, so a file it rejects can still replace an earlier input.
 
 To model 800G NICs, set `linkspeed_mbps=800000`.
 
