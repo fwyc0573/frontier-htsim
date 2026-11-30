@@ -1245,6 +1245,20 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
     return [on_receiver_rail(flow) for flow in flows]
 
 
+def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
+    """A fabric read from a file states its own server size; the job's must be the same.
+
+    The traffic matrix places each node on a server, and on a rail, by the job's
+    `gpus_per_server`; the simulator places the same node by the file's `GpusPerServer`.
+    """
+    for line in Path(fabric_file).read_text().splitlines():
+        fields = line.split()
+        if fields[:1] == ["GpusPerServer"] and int(fields[1]) != gpus_per_server:
+            raise ValueError(
+                f"topology={topology} file {fabric_file} has GpusPerServer {fields[1]}, "
+                f"but the job has gpus_per_server={gpus_per_server}")
+
+
 def generate_tm_from_spec(
     out_dir: Path,
     *,
@@ -2035,6 +2049,9 @@ def run_htsim(
 ) -> RunResult:
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    fabric_file = {"rail3": rail3_topo_file, "rail_ocs": ocs_topo_file, "rail_ocs3": ocs3_topo_file}.get(topology)
+    if fabric_file:
+        _require_fabric_file_server_size(topology, fabric_file, gpus_per_server)
     if progress:
         _eprint("[htsim_runner] generating traffic matrix...")
     cm_path, expected_flows_int = generate_tm_from_spec(
@@ -2607,6 +2624,9 @@ def main(argv: list[str]) -> int:
     validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
     validate_rail_selection(args.rail_selection)
+    if args.rail_selection == "receiver_gpu" and args.topology == "mixnet":
+        # MixNet sends a flow between two groups through a gateway node it picks itself.
+        raise ValueError("network.rail_selection=receiver_gpu is not defined for topology=mixnet")
     # Every topology file holds these as integers.
     args.latency_ns, args.switch_latency_ns = int(args.latency_ns), int(args.switch_latency_ns)
     if args.topology == "mixnet":

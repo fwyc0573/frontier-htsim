@@ -45,5 +45,7 @@ tests/*
 !tests/test_group_placement.py
 !tests/test_scenario_hardware_types.py
 !tests/test_launch_overhead_estimate.py
+!tests/test_grouped_plan_input.py
+!tests/test_rail_selection.py
 nccl/
 nccl_analysis/

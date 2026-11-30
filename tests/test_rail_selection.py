@@ -5,8 +5,9 @@ the default, a flow leaves through the sending GPU's own NIC. With `receiver_gpu
 through the sending server's NIC with the receiving GPU's index, so both ends are on one rail.
 Only the source node of a cross-server flow moves; everything else in the traffic matrix stays.
 The value is a hardware property: a named profile supplies it and an explicit field overrides
-it. The traffic-matrix and scenario cases run without the simulator; the runner and timing
-cases skip unless it has been built (`cd sim && make -j"$(nproc)"`).
+it. `receiver_gpu` is not defined for MixNet, and a fabric read from a file must have the
+job's server size. The traffic-matrix and scenario cases run without the simulator; the
+runner and timing cases skip unless it has been built (`cd sim && make -j"$(nproc)"`).
 """
 
 import json
@@ -180,6 +181,77 @@ def test_a_command_line_rail_selection_stands_over_the_spec(tmp_path, monkeypatc
     spec = Scenario.from_dict(scenario_data(profile="h200_rail")).to_runner_spec()
     lines = runner_matrix(tmp_path, monkeypatch, spec, "--rail-selection", "sender_gpu")
     assert cross_server_pairs(lines) == {(7, 8), (15, 0)}
+
+
+@needs_simulator
+def test_the_runner_reads_a_null_rail_selection_as_an_unset_field(tmp_path, monkeypatch):
+    # The runner reads every null spec field as unset; only a scenario rejects it.
+    unset = Scenario.from_dict(scenario_data()).to_runner_spec()
+    del unset["network"]["rail_selection"]
+    null = json.loads(json.dumps(unset))
+    null["network"]["rail_selection"] = None
+
+    def matrix(name, spec):
+        (tmp_path / name).mkdir()
+        return runner_matrix(tmp_path / name, monkeypatch, spec)
+
+    lines = matrix("null", null)
+    assert lines == matrix("unset", unset)
+    assert cross_server_pairs(lines) == {(7, 8), (15, 0)}
+
+
+@needs_simulator
+def test_receiver_gpu_names_the_host_nic_on_a_fat_tree_too(tmp_path, monkeypatch):
+    spec = Scenario.from_dict(scenario_data(
+        topology={"kind": "fattree"}, network={"rail_selection": "receiver_gpu"})).to_runner_spec()
+    assert cross_server_pairs(runner_matrix(tmp_path, monkeypatch, spec)) == {(0, 8), (8, 0)}
+
+
+def test_the_runner_rejects_receiver_gpu_on_mixnet_before_writing_a_matrix(tmp_path):
+    # MixNet picks the gateway node of a flow between two groups itself.
+    spec = Scenario.from_dict(scenario_data(network={"rail_selection": "receiver_gpu"})).to_runner_spec()
+    spec["topology"]["type"] = "mixnet"
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match=r"^network\.rail_selection=receiver_gpu is not defined for topology=mixnet$"):
+        htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
+    assert not list(tmp_path.rglob("*.cm"))
+
+
+def fabric_file_spec(tmp_path, topology, file_field, gpus_per_server):
+    """A runner spec of the 16-node ring on a fabric file that states eight GPUs per server."""
+    fabric = tmp_path / "fabric.topo"
+    fabric.write_text("Pods 2\nPodsize 8\nGpusPerServer 8\nServersPerTor 1\n")
+    data = scenario_data(network={"rail_selection": "receiver_gpu"})
+    data["cluster"] = {"servers": NODES // gpus_per_server, "gpus_per_server": gpus_per_server}
+    spec = Scenario.from_dict(data).to_runner_spec()
+    spec["topology"].update({"type": topology, file_field: str(fabric)})
+    return spec, fabric
+
+
+FABRIC_FILES = [("rail3", "rail3_topo_file"), ("rail_ocs", "ocs_topo_file"), ("rail_ocs3", "ocs3_topo_file")]
+
+
+@needs_simulator
+@pytest.mark.parametrize(("topology", "file_field"), FABRIC_FILES)
+def test_a_fabric_file_with_the_server_size_of_the_job_is_accepted(tmp_path, monkeypatch, topology, file_field):
+    spec, _ = fabric_file_spec(tmp_path, topology, file_field, gpus_per_server=8)
+    assert cross_server_pairs(runner_matrix(tmp_path, monkeypatch, spec)) == {(0, 8), (8, 0)}
+
+
+@needs_simulator
+@pytest.mark.parametrize(("topology", "file_field"), FABRIC_FILES)
+def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_a_matrix(
+    tmp_path, topology, file_field,
+):
+    # The same nodes would be on other servers, and so on other rails, in the simulator.
+    spec, fabric = fabric_file_spec(tmp_path, topology, file_field, gpus_per_server=4)
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+    message = f"topology={topology} file {fabric} has GpusPerServer 8, but the job has gpus_per_server=4"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
+    assert not list(tmp_path.rglob("*.cm"))
 
 
 @pytest.mark.parametrize("unknown", ["nearest", "", 0])

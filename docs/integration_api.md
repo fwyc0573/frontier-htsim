@@ -163,6 +163,11 @@ scenario["network"] = {
 
 `rail_selection` is `sender_gpu` (the sending GPU's own NIC, the default) or `receiver_gpu` (the NIC with the
 receiving GPU's index, so both ends of the flow are on one rail). The `h200_rail` profile sets `receiver_gpu`.
+A scenario rejects any other value. A raw runner spec reads `null` as an unset field, as it does for every
+field, and rejects any other unknown value before it writes an input. `receiver_gpu` is not defined for the
+runner's `mixnet` topology, which picks the gateway node of a flow itself. With a fabric read from a file
+(`rail3`, `rail_ocs`, `rail_ocs3`) the runner requires the file's `GpusPerServer` to equal the job's
+`gpus_per_server`.
 
 To model 800G NICs, set `linkspeed_mbps=800000`.
 
