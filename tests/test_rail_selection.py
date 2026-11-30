@@ -185,7 +185,7 @@ def test_a_command_line_rail_selection_stands_over_the_spec(tmp_path, monkeypatc
 
 @needs_simulator
 def test_the_runner_reads_a_null_rail_selection_as_an_unset_field(tmp_path, monkeypatch):
-    # The runner reads every null spec field as unset; only a scenario rejects it.
+    # The runner reads a null in this field as an unset field; a scenario rejects it.
     unset = Scenario.from_dict(scenario_data()).to_runner_spec()
     del unset["network"]["rail_selection"]
     null = json.loads(json.dumps(unset))
