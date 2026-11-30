@@ -34,7 +34,10 @@ MAKE_DIR = REPO_ROOT / "sim"
 
 sys.path.insert(0, str(REPO_ROOT / "python"))
 from collective_sim_core.layout import pairwise_transfers
-from collective_sim_core.schema import parse_participant_ranks, unique_dims, validate_all_to_allv, validate_all_to_allv_schedule
+from collective_sim_core.schema import (
+    is_byte_matrix, normalize_tensor_bytes, parse_participant_ranks, unique_dims,
+    validate_all_to_allv, validate_all_to_allv_schedule,
+)
 
 DIM_TP = "TP"
 DIM_CP = "CP"
@@ -447,7 +450,7 @@ def _emit_nccl_pairwise(group, node_to_server, payload, flows, triggers):
     by_server = _group_by_server(group, node_to_server)
     servers = [by_server[s] for s in sorted(by_server)]
     width = len(servers[0])
-    matrix = isinstance(payload, Sequence)
+    matrix = is_byte_matrix(payload)
     if any(len(ranks) != width for ranks in servers):
         if matrix:
             raise ValueError("nccl_pairwise all-to-allv needs the same number of participants on each server")
@@ -693,7 +696,7 @@ def _collective_flows(
     tensor_bytes: int | Sequence[Sequence[int]],
     seed: int,
 ) -> Tuple[list[FlowDef], list[TriggerDef]]:
-    _ = seed
+    tensor_bytes = normalize_tensor_bytes(tensor_bytes)
 
     # Align with old runner: require TP to divide evenly within a server for packing
     if gpus_per_server % tp != 0:
@@ -713,7 +716,7 @@ def _collective_flows(
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
     if spec.participant_ranks:
         participant_ranks = parse_participant_ranks(spec.participant_ranks)
-        if len(participant_ranks) < 2 and not isinstance(tensor_bytes, Sequence):
+        if len(participant_ranks) < 2 and not is_byte_matrix(tensor_bytes):
             raise ValueError("collective.participant_ranks must contain at least 2 ranks")
         if any(rank < 0 or rank >= nodes for rank in participant_ranks):
             raise ValueError(
@@ -723,7 +726,7 @@ def _collective_flows(
 
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
-    if not isinstance(tensor_bytes, (int, float)):
+    if is_byte_matrix(tensor_bytes):
         validate_all_to_allv(tensor_bytes, len(groups[0]))
         validate_all_to_allv_schedule(spec.collective_type, spec.alltoall_model)
     if spec.plan is not None:
@@ -741,7 +744,7 @@ def _collective_flows(
             # An empty all-to-all still synchronizes every pair, so it sends the
             # same one byte per peer as any payload of at most n bytes. htsim reads
             # a zero flow size as an unbounded flow.
-            payload = (tensor_bytes if isinstance(tensor_bytes, Sequence)
+            payload = (tensor_bytes if is_byte_matrix(tensor_bytes)
                        else max((tensor_bytes + n - 1) // n, 1))
             if spec.alltoall_model == "nccl_pairwise":
                 _emit_nccl_pairwise(g, node_to_server, payload, flows, triggers)
@@ -2137,6 +2140,7 @@ def run_htsim(
 ) -> RunResult:
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    tensor_bytes = normalize_tensor_bytes(tensor_bytes)
     fabric_file = {"rail3": rail3_topo_file, "rail_ocs": ocs_topo_file, "rail_ocs3": ocs3_topo_file}.get(topology)
     if fabric_file:
         _require_fabric_file_server_size(topology, fabric_file, gpus_per_server)
@@ -2359,7 +2363,7 @@ def run_htsim(
     metrics: Dict[str, float] = {}
     if makespan_s > 0:
         # Per-rank “effective” (legacy): tensor_bytes per rank / makespan
-        if not isinstance(tensor_bytes, Sequence):
+        if not is_byte_matrix(tensor_bytes):
             metrics["effective_GBps"] = (tensor_bytes / makespan_s) / 1e9
 
         # Correct onwire throughput computed from tm.cm:
@@ -2704,7 +2708,8 @@ def main(argv: list[str]) -> int:
         print(f"Error: missing required fields: {missing}. Provide via CLI or --spec.", file=sys.stderr)
         return 2
 
-    if isinstance(args.tensor_bytes, (int, float)) and args.tensor_bytes < 0:
+    args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
+    if not is_byte_matrix(args.tensor_bytes) and args.tensor_bytes < 0:
         print("Error: tensor_bytes must be >= 0.", file=sys.stderr)
         return 2
     # Before any input is generated, so a rejected run leaves the output directory as it was.

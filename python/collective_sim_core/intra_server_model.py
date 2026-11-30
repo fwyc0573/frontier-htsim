@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, Tuple
 
 from .layout import (
     compute_g_in_group as _layout_compute_g,
@@ -9,7 +9,7 @@ from .layout import (
     domain_groups,
     pairwise_transfers,
 )
-from .schema import Scenario
+from .schema import Scenario, is_byte_matrix
 
 
 def _dim_sizes(scenario: Scenario) -> Dict[str, int]:
@@ -35,15 +35,13 @@ def _compute_g_in_group(scenario: Scenario) -> int:
       domain=["DP"]  →  DP is cross-server  →  g=1  (0 intra-server NVLink needed)
       domain=["EP"]  →  EP is intra-server  →  g=8  (full NVLink within server)
     """
-    participant_ranks = tuple(int(rank) for rank in (scenario.collective.participant_ranks or ()))
+    participant_ranks = scenario.collective.participant_ranks
     if participant_ranks:
         gpus_per_server = max(int(scenario.cluster.gpus_per_server), 1)
         counts_per_server: Dict[int, int] = {}
         for rank in participant_ranks:
             server_idx = rank // gpus_per_server
             counts_per_server[server_idx] = counts_per_server.get(server_idx, 0) + 1
-        if not counts_per_server:
-            return 1
         n = sum(counts_per_server.values())
         s = len(counts_per_server)
         return max(1, int(round(float(n) / float(s))))
@@ -81,7 +79,7 @@ def reject_mixed_group_placement(scenario: Scenario) -> None:
 
 def _compute_n_group(scenario: Scenario) -> int:
     """Total number of ranks in the domain group."""
-    participant_ranks = tuple(int(rank) for rank in (scenario.collective.participant_ranks or ()))
+    participant_ranks = scenario.collective.participant_ranks
     if participant_ranks:
         return len(participant_ranks)
     return _layout_compute_n(
@@ -133,7 +131,7 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
             "note": "htsim times the intra-server hops inside the cross-server nccl_ring chain",
         }
 
-    if isinstance(scenario.collective.tensor_bytes, Sequence):
+    if is_byte_matrix(scenario.collective.tensor_bytes):
         steps, bytes_per_rank = _local_all_to_allv(scenario)
     else:
         steps = _estimate_steps(scenario)

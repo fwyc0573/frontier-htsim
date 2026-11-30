@@ -11,6 +11,7 @@
 #include <map>
 #include "config.h"
 #include "network.h"
+#include "packetized_flow_size.h"
 #include "ndppacket.h"
 #include "priopullqueue.h"
 #include "trigger.h"
@@ -73,7 +74,7 @@ class NdpSrc : public PacketSink, public EventSource, public TriggerTarget {
     static void setRouteStrategy(RouteStrategy strat) {_route_strategy = strat;}
     static void setPathEntropySize(uint32_t path_entropy_size) {_path_entropy_size = path_entropy_size;}
     void set_flowsize(uint64_t flow_size_in_bytes) {
-            _flow_size = flow_size_in_bytes;
+        _flow_size = checked_packetized_flow_size(flow_size_in_bytes, _mss);
     }
 
     void set_stoptime(simtime_picosec stop_time) {

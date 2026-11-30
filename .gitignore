@@ -41,6 +41,7 @@ tests/*
 !tests/test_scenario_profile_layering.py
 !tests/test_ndp_receive_trigger.py
 !tests/test_eqds_flow_size.py
+!tests/test_packetized_flow_size.py
 !tests/test_ring_chain_input.py
 !tests/test_completed_pricing.py
 !tests/test_rail_latency_flags.py

@@ -85,6 +85,45 @@ trigger id 1 barrier count 4
 """
 
 
+def test_integer_protocol_scalar_preserves_traffic_and_runner_spec(tmp_path):
+    np = pytest.importorskip('numpy')
+    spec = CollectiveSpec('alltoall', ('EP',), ('EP',), True, alltoall_model='nccl_pairwise',
+                          participant_ranks=(3, 2, 1, 0))
+    def traffic(label, payload):
+        tm, _ = generate_tm_from_spec(tmp_path / label, spec=spec, nodes=4, servers=2, gpus_per_server=2,
+                                      tp=1, cp=1, dp=1, ep=4, tensor_bytes=payload, seed=0)
+        return tm.read_bytes()
+
+    golden = traffic('int', 8)
+    assert golden.count(b' size 2') == 8
+    assert traffic('numpy', np.int64(8)) == golden
+    # A fixed-width ceil division would overflow when adding n-1 to this scalar.
+    maximum = np.iinfo(np.int64).max
+    assert traffic('wide-numpy', np.int64(maximum)) == traffic('wide-int', int(maximum))
+    payload = scenario(tmp_path, np.int64(8)).to_runner_spec()['collective']['tensor_bytes']
+    assert type(payload) is int and payload == 8
+    assert scenario(tmp_path, 8.5).to_runner_spec()['collective']['tensor_bytes'] == 8.5
+
+
+@needs_binary
+@pytest.mark.parametrize('ranks', [['3', '2', '1', '0'], [3, 2, 1, 0]])
+def test_dictionary_ranks_keep_one_order_through_nvlink_pricing(tmp_path, ranks):
+    matrix = uniform(4, 0)
+    matrix[0][1] = 65536
+    sc = scenario(tmp_path, matrix, ranks=ranks)
+    assert sc.collective.participant_ranks == (3, 2, 1, 0)
+    assert sc.to_runner_spec()['collective']['participant_ranks'] == [3, 2, 1, 0]
+    result = predict_collective_time(sc, repo_root=REPO)
+    assert result['predicted_time_ms'] == 0.0006820444444444445
+    assert result['breakdown']['network_ms'] == 0
+
+
+@pytest.mark.parametrize('ranks,error', [(['3', 3, 1, 0], 'duplicates'), ([], 'must not be empty')])
+def test_dictionary_rank_override_must_be_nonempty_and_distinct(tmp_path, ranks, error):
+    with pytest.raises(ValueError, match=error):
+        scenario(tmp_path, uniform(4, 0), ranks=ranks).validate()
+
+
 def test_direct_matrix_requires_distinct_ranks_and_preserves_their_order(tmp_path):
     matrix = uniform(4, 0)
     matrix[0][2] = 65536

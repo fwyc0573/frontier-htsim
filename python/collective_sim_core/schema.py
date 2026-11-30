@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from math import prod
+from operator import index
 import sys
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
@@ -12,11 +13,33 @@ IntraServerModel = str
 CombineRule = str
 SUPPORTED_TOPOLOGY_KINDS = ("rail", "rail3", "fattree", "fattree3")
 RAIL_SELECTIONS = ("sender_gpu", "receiver_gpu")
-MAX_FLOW_BYTES = (1 << 64) - 1  # connection::size and NdpSrc::set_flowsize
+# The traffic record and NDP timed local event use all 64 bits. Network senders
+# additionally require a representable packet-rounded extent (or a signed EQDS backlog).
+MAX_FLOW_BYTES = (1 << 64) - 1
 
 
 def unique_dims(dims: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(dims))
+
+
+def validate_placement_order(order: Sequence[str], dim_sizes: Dict[str, int]) -> None:
+    for dim, size in dim_sizes.items():
+        if size > 1 and dim not in order:
+            raise ValueError(f"dimension {dim} has size {size} > 1 but is not in placement_order "
+                             f"{list(order)}; all active dimensions must be included")
+
+
+def is_byte_matrix(payload) -> bool:
+    return isinstance(payload, Sequence)
+
+
+def normalize_tensor_bytes(payload):
+    if is_byte_matrix(payload) or isinstance(payload, float):
+        return payload
+    try:
+        return index(payload)
+    except TypeError as exc:
+        raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix") from exc
 
 
 def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
@@ -106,6 +129,9 @@ class CollectiveConfig:
     local_parameters: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "tensor_bytes", normalize_tensor_bytes(self.tensor_bytes))
+        if self.participant_ranks is not None:
+            object.__setattr__(self, "participant_ranks", parse_participant_ranks(self.participant_ranks))
         if self.domain_dims is not None:
             object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
         if self.placement_order is not None:
@@ -230,7 +256,7 @@ class Scenario:
             if self.collective.p2p_src_index == self.collective.p2p_dst_index:
                 raise ValueError("collective.p2p_src_index and collective.p2p_dst_index must differ")
         if self.collective.participant_ranks is not None:
-            participant_ranks = parse_participant_ranks(self.collective.participant_ranks)
+            participant_ranks = self.collective.participant_ranks
             if not participant_ranks:
                 raise ValueError("collective.participant_ranks must not be empty when provided")
             if any(rank < 0 for rank in participant_ranks):
@@ -270,7 +296,7 @@ class Scenario:
                 )
         _dim_sizes = {"TP": self.parallelism.tp, "CP": self.parallelism.cp,
                        "DP": self.parallelism.dp, "EP": self.parallelism.ep}
-        if isinstance(self.collective.tensor_bytes, (int, float)):
+        if not is_byte_matrix(self.collective.tensor_bytes):
             if self.collective.tensor_bytes < 0:
                 raise ValueError("collective.tensor_bytes must be >= 0")
         else:
@@ -281,13 +307,7 @@ class Scenario:
             if self.intra_server.model == "legacy_fabric" and not self.collective.exclude_intra_server:
                 raise ValueError("all-to-allv with legacy_fabric requires exclude_intra_server=True: "
                                  "the matrix schedule sends only cross-server flows")
-        _order_set = set(self.collective.placement_order)
-        for dim, size in _dim_sizes.items():
-            if size > 1 and dim not in _order_set:
-                raise ValueError(
-                    f"dimension {dim} has size {size} > 1 but is not in placement_order "
-                    f"{list(self.collective.placement_order)}; all active dimensions must be included"
-                )
+        validate_placement_order(self.collective.placement_order, _dim_sizes)
         if self.intra_server.model == "nvlink_analytic":
             if not bool(self.collective.exclude_intra_server):
                 raise ValueError(
@@ -351,7 +371,7 @@ class Scenario:
                 **({"plan": self.collective.plan} if self.collective.plan is not None else {}),
                 "type": self.collective.kind,
                 "tensor_bytes": ([list(row) for row in self.collective.tensor_bytes]
-                                 if isinstance(self.collective.tensor_bytes, Sequence) else self.collective.tensor_bytes),
+                                 if is_byte_matrix(self.collective.tensor_bytes) else self.collective.tensor_bytes),
                 "domain_dims": list(self.collective.domain_dims or ()),
                 "placement_order": list(self.collective.placement_order or ()),
                 "exclude_intra_server": self.collective.exclude_intra_server,
