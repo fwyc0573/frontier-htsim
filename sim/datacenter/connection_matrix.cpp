@@ -751,6 +751,7 @@ bool ConnectionMatrix::load(istream& file){
             c->dst = stoi(tokens[0].substr(dstix));
             c->priority = 2000000;
             c->start = NO_START;
+            bool has_size = false;
             for (size_t i = 1; i < tokens.size(); i++) {
                 if (tokens[i] == "start") {
                     i++;
@@ -768,6 +769,7 @@ bool ConnectionMatrix::load(istream& file){
                              << linecount << ": " << tokens[i] << endl;
                         exit(1);
                     }
+                    has_size = true;
                 } else if (tokens[i] == "id") {
                     i++;
                     c->flowid = stoi(tokens[i]);
@@ -815,6 +817,10 @@ bool ConnectionMatrix::load(istream& file){
                          << linecount << endl;
                     exit(1);
                 }
+            }
+            if (!has_size) {
+                cerr << "Missing flow size at line " << linecount << endl;
+                exit(1);
             }
             if (c->start == NO_START && !c->trigger) {
                         cerr << "Error: no start method specified for flow at line "

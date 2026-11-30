@@ -321,6 +321,10 @@ int main(int argc, char **argv) {
     srand(seed);
     srandom(seed);
     cout << "Parsed args\n";
+    if (packet_size <= EqdsSrc::_hdr_size || packet_size > UINT16_MAX) {
+        cerr << "EQDS MTU must fit in 16 bits and leave room for payload after the header" << endl;
+        return 1;
+    }
     Packet::set_packet_size(packet_size);
 
     if (route_strategy==NOT_SET){

@@ -1,5 +1,6 @@
 // -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
 #include <math.h>
+#include <limits>
 #include "eqds.h"
 #include "eqds_logger.h"
 #include "circular_buffer.h"
@@ -601,7 +602,15 @@ void EqdsSrc::doNextEvent() {
 }
 
 void EqdsSrc::setFlowsize(uint64_t flow_size_in_bytes) {
+    const uint64_t packets = flow_size_in_bytes / _mss + (flow_size_in_bytes % _mss != 0);
+    const uint64_t max_backlog = numeric_limits<mem_b>::max();
+    if (flow_size_in_bytes > max_backlog || packets > (max_backlog - flow_size_in_bytes) / _hdr_size) {
+        cerr << "EQDS flow size " << flow_size_in_bytes
+             << " exceeds the signed 64-bit backlog including packet headers" << endl;
+        exit(1);
+    }
     _flow_size = flow_size_in_bytes;
+    _backlog = flow_size_in_bytes + packets * _hdr_size;
 }
 
 void EqdsSrc::startFlow() {
@@ -617,8 +626,6 @@ void EqdsSrc::startFlow() {
     _pull = 0;
     _unsent = _flow_size;
     _last_rts = 0;
-    // backlog is total amount of data we expect to send, including headers
-    _backlog = ceil(((double)_flow_size)/_mss) * _hdr_size + _flow_size;
     _state = SPECULATING; 
     _speculating = true;
     _send_blocked_on_nic = false;

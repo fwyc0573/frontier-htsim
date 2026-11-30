@@ -67,6 +67,13 @@ def test_other_placements_run(monkeypatch, tmp_path, layout):
     assert result["breakdown"]["raw_network_ms"] == pytest.approx(1.0)
 
 
+def test_direct_layout_counts_inner_and_outer_dimensions_once():
+    layout = dict(placement_order=("TP", "DP", "TP", "DP"), domain_dims=("TP", "TP"),
+                  dim_sizes={"TP": 2, "DP": 2})
+    assert first_domain_group(**layout) == (0, 1)
+    assert domain_groups(**layout) == [(0, 1), (2, 3)]
+
+
 def test_the_representative_group_is_built_without_the_others():
     order = ("TP", "EP", "CP", "DP")
     sizes = {"TP": 2, "CP": 3, "DP": 2, "EP": 2}

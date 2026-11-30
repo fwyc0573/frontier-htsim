@@ -11,12 +11,14 @@ from __future__ import annotations
 from itertools import product
 from typing import Dict, List, Set, Tuple
 
+from .schema import unique_dims
+
 
 def _strides(placement_order: Tuple[str, ...], dim_sizes: Dict[str, int]) -> Dict[str, int]:
     """Linear rank step of each dim; the first dim of *placement_order* varies fastest."""
     strides: Dict[str, int] = {}
     stride = 1
-    for dim in placement_order:
+    for dim in unique_dims(placement_order):
         strides[dim] = stride
         stride *= int(dim_sizes.get(dim, 1))
     return strides
@@ -34,7 +36,7 @@ def first_domain_group(
     """
     # Match the runner's group-local rank order: _iter_coords varies the
     # first domain dimension fastest, while itertools.product varies the last.
-    inner = [d for d in reversed(domain_dims) if d in placement_order]
+    inner = [d for d in reversed(unique_dims(domain_dims)) if d in placement_order]
     if not inner:
         return ()
     strides = _strides(placement_order, dim_sizes)
@@ -58,8 +60,8 @@ def domain_groups(
     if not first:
         return []
     domain_set: Set[str] = set(domain_dims)
-    outer = [d for d in placement_order if d not in domain_set]
     strides = _strides(placement_order, dim_sizes)
+    outer = [d for d in strides if d not in domain_set]
 
     groups: List[Tuple[int, ...]] = []
     for fixed in product(*(range(int(dim_sizes.get(d, 1))) for d in outer)):

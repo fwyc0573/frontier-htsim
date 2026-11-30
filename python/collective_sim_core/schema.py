@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from math import prod
 import sys
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 
 CollectiveType = str
@@ -17,6 +17,13 @@ MAX_FLOW_BYTES = (1 << 64) - 1  # connection::size and NdpSrc::set_flowsize
 
 def unique_dims(dims: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(dims))
+
+
+def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
+    ranks = tuple(int(item) for item in items)
+    if len(ranks) != len(set(ranks)):
+        raise ValueError(f"collective.participant_ranks must not contain duplicates: {ranks}")
+    return ranks
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,8 @@ class CollectiveConfig:
     def __post_init__(self) -> None:
         if self.domain_dims is not None:
             object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
+        if self.placement_order is not None:
+            object.__setattr__(self, "placement_order", unique_dims(self.placement_order))
 
 
 @dataclass(frozen=True)
@@ -221,11 +230,9 @@ class Scenario:
             if self.collective.p2p_src_index == self.collective.p2p_dst_index:
                 raise ValueError("collective.p2p_src_index and collective.p2p_dst_index must differ")
         if self.collective.participant_ranks is not None:
-            participant_ranks = tuple(int(rank) for rank in self.collective.participant_ranks)
+            participant_ranks = parse_participant_ranks(self.collective.participant_ranks)
             if not participant_ranks:
                 raise ValueError("collective.participant_ranks must not be empty when provided")
-            if len(participant_ranks) != len(set(participant_ranks)):
-                raise ValueError("collective.participant_ranks must not contain duplicates")
             if any(rank < 0 for rank in participant_ranks):
                 raise ValueError("collective.participant_ranks must contain non-negative rank ids")
         if (

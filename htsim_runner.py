@@ -34,7 +34,7 @@ MAKE_DIR = REPO_ROOT / "sim"
 
 sys.path.insert(0, str(REPO_ROOT / "python"))
 from collective_sim_core.layout import pairwise_transfers
-from collective_sim_core.schema import unique_dims, validate_all_to_allv, validate_all_to_allv_schedule
+from collective_sim_core.schema import parse_participant_ranks, unique_dims, validate_all_to_allv, validate_all_to_allv_schedule
 
 DIM_TP = "TP"
 DIM_CP = "CP"
@@ -180,10 +180,7 @@ def _parse_rank_list(raw: Any) -> Tuple[int, ...]:
             return tuple()
         items = [part for part in text.replace(",", " ").split() if part]
 
-    ranks = tuple(int(part) for part in items)
-    if len(ranks) != len(set(ranks)):
-        raise ValueError(f"participant_ranks must not contain duplicates: {ranks}")
-    return ranks
+    return parse_participant_ranks(items)
 
 
 def _parse_p2p_direction(v: Any) -> str:
@@ -257,15 +254,8 @@ def _iter_coords(order: Tuple[str, ...], sizes: Dict[str, int]) -> list[Dict[str
 
 
 def _normalize_dim_order(order: Tuple[str, ...]) -> Tuple[str, ...]:
-    dims = [d for d in order if d in KNOWN_DIMS]
-    for d in KNOWN_DIMS:
-        if d not in dims:
-            dims.append(d)
-    out: list[str] = []
-    for d in dims:
-        if d not in out:
-            out.append(d)
-    return tuple(out)
+    dims = tuple(d for d in order if d in KNOWN_DIMS)
+    return unique_dims(dims + KNOWN_DIMS)
 
 
 def _build_layout(
@@ -722,7 +712,7 @@ def _collective_flows(
 
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
     if spec.participant_ranks:
-        participant_ranks = tuple(int(rank) for rank in spec.participant_ranks)
+        participant_ranks = parse_participant_ranks(spec.participant_ranks)
         if len(participant_ranks) < 2 and not isinstance(tensor_bytes, Sequence):
             raise ValueError("collective.participant_ranks must contain at least 2 ranks")
         if any(rank < 0 or rank >= nodes for rank in participant_ranks):

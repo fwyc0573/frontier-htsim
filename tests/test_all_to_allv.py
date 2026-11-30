@@ -8,7 +8,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from htsim_runner import CollectiveSpec, FlowDef, TriggerDef, _collective_flows
+from htsim_runner import CollectiveSpec, FlowDef, TriggerDef, _collective_flows, generate_tm_from_spec
 from collective_sim_core import Scenario, predict_collective_time
 
 needs_binary = pytest.mark.skipif(not (REPO / 'sim/datacenter/htsim_ndp').is_file(), reason='build htsim_ndp')
@@ -63,6 +63,38 @@ def test_direct_runner_spec_counts_a_repeated_domain_dimension_once():
     assert sorted((f.src, f.dst, f.size) for f in flows) == [
         (src, dst, 2) for src in range(4) for dst in range(4) if src // 2 != dst // 2]
     assert barriers == [TriggerDef(1, 'barrier', 4)]
+
+
+def test_direct_scalar_repeated_domain_writes_the_four_rank_schedule(tmp_path):
+    # D167 accepts this four-rank result in place of 8012f9c's 128 one-byte flows.
+    spec = CollectiveSpec('alltoall', ('EP', 'EP'), ('EP',), True, alltoall_model='nccl_pairwise')
+    tm, _ = generate_tm_from_spec(tmp_path, spec=spec, nodes=4, servers=2, gpus_per_server=2,
+                                  tp=1, cp=1, dp=1, ep=4, tensor_bytes=8, seed=0)
+    assert tm.read_bytes() == b"""Nodes 4
+Connections 8
+Triggers 1
+0->2 id 1 start 0 size 2 send_done_trigger 1
+1->3 id 2 start 0 size 2 send_done_trigger 1
+2->0 id 3 start 0 size 2 send_done_trigger 1
+3->1 id 4 start 0 size 2 send_done_trigger 1
+0->3 id 5 trigger 1 size 2
+1->2 id 6 trigger 1 size 2
+2->1 id 7 trigger 1 size 2
+3->0 id 8 trigger 1 size 2
+trigger id 1 barrier count 4
+"""
+
+
+def test_direct_matrix_requires_distinct_ranks_and_preserves_their_order(tmp_path):
+    matrix = uniform(4, 0)
+    matrix[0][2] = 65536
+    spec = CollectiveSpec('alltoall', ('EP',), ('EP',), True, alltoall_model='nccl_pairwise',
+                          participant_ranks=(0, 0, 2, 2))
+    kwargs = dict(nodes=4, servers=2, gpus_per_server=2, tp=1, cp=1, dp=1, ep=4, tensor_bytes=matrix, seed=0)
+    with pytest.raises(ValueError, match='participant_ranks must not contain duplicates'):
+        generate_tm_from_spec(tmp_path, spec=spec, **kwargs)
+    tm, _ = generate_tm_from_spec(tmp_path, spec=replace(spec, participant_ranks=(3, 2, 1, 0)), **kwargs)
+    assert tm.read_text().splitlines() == ['Nodes 4', 'Connections 1', 'Triggers 0', '3->1 id 1 start 0 size 65536']
 
 
 def test_sparse_rounds_use_group_indices_and_only_wait_for_present_pairs():
@@ -123,6 +155,24 @@ def test_repeated_domain_dimension_preserves_scalar_breakdown_and_four_rank_matr
     b = price(tmp_path / 'single', matrix, intra_server_combine_rule='sum')
     assert a['breakdown'] == b['breakdown']
     assert (tmp_path / 'duplicate/tm.cm').read_bytes() == (tmp_path / 'single/tm.cm').read_bytes()
+
+
+@needs_binary
+def test_repeated_placement_uses_the_same_ranks_for_network_and_local_traffic(tmp_path):
+    def breakdown(label, payload, order):
+        return price(tmp_path / label, payload, placement_order=order, intra_server_combine_rule='sum')['breakdown']
+
+    matrix = uniform(4, 0)
+    matrix[0][1] = 65536
+    local = breakdown('matrix', matrix, ['EP'])
+    assert breakdown('matrix-repeated', matrix, ['EP', 'EP']) == local
+    assert local['network_ms'] == 0
+    assert local['combined_ms'] == local['intra_server_ms'] == pytest.approx(0.0006820444444444445)
+
+    # D167 replaces 8012f9c's 0.012201801388888888 ms: its local ranks (0, 4, 8, 12) exceeded the pod.
+    scalar = breakdown('scalar', 8, ['EP'])
+    assert breakdown('scalar-repeated', 8, ['EP', 'EP']) == scalar
+    assert scalar['combined_ms'] == 0.012201805555555556
 
 
 @needs_binary

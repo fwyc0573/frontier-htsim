@@ -28,12 +28,13 @@ from .scenario_profiles import (
     topology_fat_tree,
     topology_rail_optimized,
 )
-from .schema import Scenario
+from .schema import Scenario, unique_dims
 
 __all__ = [
     "predict_collective_time",
     "estimate_intra_server_allreduce_launch_overhead_us",
     "Scenario",
+    "unique_dims",
     "cluster_a100_8gpu",
     "cluster_a800_8gpu",
     "cluster_h100_8gpu",

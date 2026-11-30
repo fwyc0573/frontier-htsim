@@ -75,6 +75,21 @@ def test_native_reader_rejects_invalid_unsigned_flow_sizes(tmp_path, size):
 
 
 @needs_simulator
+@pytest.mark.parametrize("suffix", ["", " size"], ids=["omitted", "bare-size-token"])
+def test_native_reader_requires_an_explicit_flow_size(tmp_path, suffix):
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        run(tmp_path, ["Nodes 16", "Connections 1", f"0->1 id 1 start 0 intra_server_ps 1000{suffix}"])
+    assert "Missing flow size at line 3" in exc.value.stderr
+
+
+@needs_simulator
+@pytest.mark.parametrize("size", [0, 2**64 - 1])
+def test_timed_local_transfer_reads_back_unsigned_size_limits(tmp_path, size):
+    _, out = run(tmp_path, ["Nodes 16", "Connections 1", f"0->1 id 1 start 0 intra_server_ps 1000 size {size}"])
+    assert re.search(rf"flow_id 1 finished at \S+ total bytes {size}$", out, re.MULTILINE)
+
+
+@needs_simulator
 def test_a_receive_completion_fires_its_trigger_once_and_starts_the_next_flow(tmp_path):
     finished, out = run(tmp_path, CHAIN)
     assert out.count("Trigger 1 fired") == 1
