@@ -207,7 +207,7 @@ def test_receiver_gpu_names_the_host_nic_on_a_fat_tree_too(tmp_path, monkeypatch
     assert cross_server_pairs(runner_matrix(tmp_path, monkeypatch, spec)) == {(0, 8), (8, 0)}
 
 
-def test_the_runner_rejects_receiver_gpu_on_mixnet_before_writing_a_matrix(tmp_path):
+def test_the_runner_rejects_receiver_gpu_on_mixnet_before_writing_a_matrix(tmp_path, capsys):
     # MixNet picks the gateway node of a flow between two groups itself.
     spec = Scenario.from_dict(scenario_data(network={"rail_selection": "receiver_gpu"})).to_runner_spec()
     spec["topology"]["type"] = "mixnet"
@@ -216,6 +216,11 @@ def test_the_runner_rejects_receiver_gpu_on_mixnet_before_writing_a_matrix(tmp_p
     with pytest.raises(ValueError, match=r"^network\.rail_selection=receiver_gpu is not defined for topology=mixnet$"):
         htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
     assert not list(tmp_path.rglob("*.cm"))
+    # sender_gpu stays available: the run goes on to ask for MixNet's own inputs.
+    spec["network"]["rail_selection"] = "sender_gpu"
+    path.write_text(json.dumps(spec))
+    assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 2
+    assert "topology=mixnet requires" in capsys.readouterr().err
 
 
 def fabric_file_spec(tmp_path, topology, file_field, gpus_per_server):
