@@ -309,6 +309,7 @@ def test_the_runner_reads_the_server_size_of_a_fabric_file_as_the_simulator_does
     assert cross_server_pairs((tmp_path / "out" / "tm.cm").read_text().splitlines()) == {(source, 12)}
 
 
+@needs_simulator
 @pytest.mark.parametrize("rail_selection", RAIL_SELECTIONS)
 @pytest.mark.parametrize(("topology", "size", "gpus_per_server", "reason"), fabric_cases(REJECTED))
 def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_an_input(
