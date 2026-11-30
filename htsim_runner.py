@@ -1245,18 +1245,43 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
     return [on_receiver_rail(flow) for flow in flows]
 
 
+# `GpusPerServer` of a fabric file that does not state it: `rail_ocs_config.h` and
+# `rail_ocs3_config.h` start from eight, and `rail3_config.cpp` refuses the file.
+_FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED = {"rail3": None, "rail_ocs": 8, "rail_ocs3": 8}
+
+
+def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
+    """The `GpusPerServer` the simulator takes from a fabric file, or None when a `rail3` file states none.
+
+    The simulator's readers split a line at each single space, take a line whose first field
+    is the key, and keep the last one, so an indented line is not a declaration there either.
+    """
+    size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
+    for line in Path(fabric_file).read_text().split("\n"):
+        fields = line.split(" ")
+        if fields[0] != "GpusPerServer":
+            continue
+        # `std::stoul` reads the leading digits of the field after the key.
+        value = re.match(r"\s*\+?(\d+)", fields[1]) if len(fields) > 1 else None
+        if value is None:
+            raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {line!r}")
+        size = int(value.group(1))
+    return size
+
+
 def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
-    """A fabric read from a file states its own server size; the job's must be the same.
+    """A fabric read from a file has its own server size; the job's must be the same.
 
     The traffic matrix places each node on a server, and on a rail, by the job's
     `gpus_per_server`; the simulator places the same node by the file's `GpusPerServer`.
     """
-    for line in Path(fabric_file).read_text().splitlines():
-        fields = line.split()
-        if fields[:1] == ["GpusPerServer"] and int(fields[1]) != gpus_per_server:
-            raise ValueError(
-                f"topology={topology} file {fabric_file} has GpusPerServer {fields[1]}, "
-                f"but the job has gpus_per_server={gpus_per_server}")
+    size = _fabric_file_server_size(topology, fabric_file)
+    if size is None:
+        raise ValueError(f"topology={topology} file {fabric_file} does not state GpusPerServer")
+    if size != gpus_per_server:
+        raise ValueError(
+            f"topology={topology} file {fabric_file} has GpusPerServer {size}, "
+            f"but the job has gpus_per_server={gpus_per_server}")
 
 
 def generate_tm_from_spec(

@@ -223,40 +223,102 @@ def test_the_runner_rejects_receiver_gpu_on_mixnet_before_writing_a_matrix(tmp_p
     assert "topology=mixnet requires" in capsys.readouterr().err
 
 
-def fabric_file_spec(tmp_path, topology, file_field, gpus_per_server):
-    """A runner spec of the 16-node ring on a fabric file that states eight GPUs per server."""
+# One fabric of two eight-GPU servers per file kind; `{size}` is where the file states its server size.
+RAIL_SCHEDULE = "slot 0\nplane 0 0-4 3-5 1-6 2-7\nplane 1 3-4 0-5 1-7 2-6\n"
+POD_SCHEDULE = "slot 0\n" + "".join(
+    f"plane {plane} " + " ".join(f"{tor}-{8 + (tor + plane) % 8}" for tor in range(8)) + "\n" for plane in range(8))
+FABRIC_FILES = {
+    "rail3": ("rail3_topo_file", "Type Rail3\nPods 2\nPodsize 8\n{size}ServersPerTor 1\nTorUp 1\nAggCount 1\nAggUp 1\n", {}),
+    "rail_ocs": ("ocs_topo_file",
+                 "Type RailOCS\nServers 2\n{size}Planes 2\nLinkSpeedGbps 400\nSlotUs 5\nScheduleFile {rail}\n",
+                 {"rail": RAIL_SCHEDULE}),
+    "rail_ocs3": ("ocs3_topo_file",
+                  "Type RailOCS3\nPods 2\nPodsize 8\n{size}ServersPerTor 1\nTorUp 1\nTrunkPortsPerPod 8\n"
+                  "AggOcsPlanes 1\nCoreOcsPlanes 8\nAggOcsScheduleFile {agg}\nCoreOcsScheduleFile {core}\n"
+                  "LinkSpeedGbps 400\nOcsNoDrop 1\nSlotUs 5\n",
+                  {"agg": POD_SCHEDULE.split("plane 1")[0], "core": POD_SCHEDULE}),
+}
+STATES_EIGHT = "GpusPerServer 8\n"
+# The simulator's readers take eight from each of these and four from none of them.
+READ_AS_EIGHT = {
+    "stated": STATES_EIGHT,
+    "restated": "GpusPerServer 4\n" + STATES_EIGHT,
+    "indented_four": " GpusPerServer 4\n" + STATES_EIGHT,
+}
+OCS_READ_AS_EIGHT = {"unstated": "", "only_indented_four": " GpusPerServer 4\n"}
+ACCEPTED = [(topology, name, size) for topology in FABRIC_FILES for name, size in READ_AS_EIGHT.items()] + [
+    (topology, name, size) for topology in ("rail_ocs", "rail_ocs3") for name, size in OCS_READ_AS_EIGHT.items()]
+REJECTED = [
+    *((topology, f"four_gpu_job_{name}", size, 4, "has GpusPerServer 8, but the job has gpus_per_server=4")
+      for topology, name, size in ACCEPTED),
+    *((topology, "restated_as_four", STATES_EIGHT + "GpusPerServer 4\n", 8,
+       "has GpusPerServer 4, but the job has gpus_per_server=8") for topology in FABRIC_FILES),
+    ("rail3", "unstated", "", 8, "does not state GpusPerServer"),
+    ("rail3", "only_indented", " GpusPerServer 8\n", 8, "does not state GpusPerServer"),
+    ("rail_ocs", "two_spaces", "GpusPerServer  8\n", 8, "has an unreadable line 'GpusPerServer  8'"),
+    ("rail_ocs3", "no_value", "GpusPerServer\n", 8, "has an unreadable line 'GpusPerServer'"),
+]
+
+
+def fabric_cases(cases):
+    return [pytest.param(topology, *rest, id=f"{topology}-{name}") for topology, name, *rest in cases]
+
+
+RAIL_SELECTIONS = ["sender_gpu", "receiver_gpu"]
+
+
+def one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rail_selection):
+    """A raw runner spec of one transfer from GPU 3 of the first server to node 12, and its fabric file."""
+    file_field, text, schedules = FABRIC_FILES[topology]
+    paths = {}
+    for name, schedule in schedules.items():
+        paths[name] = tmp_path / f"{name}.schedule"
+        paths[name].write_text(schedule)
     fabric = tmp_path / "fabric.topo"
-    fabric.write_text("Pods 2\nPodsize 8\nGpusPerServer 8\nServersPerTor 1\n")
-    data = scenario_data(network={"rail_selection": "receiver_gpu"})
-    data["cluster"] = {"servers": NODES // gpus_per_server, "gpus_per_server": gpus_per_server}
-    spec = Scenario.from_dict(data).to_runner_spec()
-    spec["topology"].update({"type": topology, file_field: str(fabric)})
-    return spec, fabric
-
-
-FABRIC_FILES = [("rail3", "rail3_topo_file"), ("rail_ocs", "ocs_topo_file"), ("rail_ocs3", "ocs3_topo_file")]
-
-
-@needs_simulator
-@pytest.mark.parametrize(("topology", "file_field"), FABRIC_FILES)
-def test_a_fabric_file_with_the_server_size_of_the_job_is_accepted(tmp_path, monkeypatch, topology, file_field):
-    spec, _ = fabric_file_spec(tmp_path, topology, file_field, gpus_per_server=8)
-    assert cross_server_pairs(runner_matrix(tmp_path, monkeypatch, spec)) == {(0, 8), (8, 0)}
-
-
-@needs_simulator
-@pytest.mark.parametrize(("topology", "file_field"), FABRIC_FILES)
-def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_a_matrix(
-    tmp_path, topology, file_field,
-):
-    # The same nodes would be on other servers, and so on other rails, in the simulator.
-    spec, fabric = fabric_file_spec(tmp_path, topology, file_field, gpus_per_server=4)
+    fabric.write_text(text.format(size=size, **paths))
+    spec = {
+        "job": {"nodes": NODES, "servers": NODES // gpus_per_server, "gpus_per_server": gpus_per_server},
+        "parallel": {"tp": 1, "ep": NODES},
+        "collective": {"type": "p2p", "domain_dims": ["EP"], "placement_order": ["EP"],
+                       "participant_ranks": [3, 12], "tensor_bytes": 1024},
+        "topology": {"type": topology, "spines": 2, file_field: str(fabric),
+                     "latency_ns": 800, "switch_latency_ns": 800},
+        "runner": {"paths": 1, "heartbeat_s": 0, "print_args": False, "stop_on_finished": True, "build": False},
+        "sim": {"end_us": 200},
+        "network": {"rail_selection": rail_selection},
+    }
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(spec))
-    message = f"topology={topology} file {fabric} has GpusPerServer 8, but the job has gpus_per_server=4"
-    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+    return path, fabric
+
+
+@needs_simulator
+@pytest.mark.parametrize("rail_selection", RAIL_SELECTIONS)
+@pytest.mark.parametrize(("topology", "size"), fabric_cases(ACCEPTED))
+def test_the_runner_reads_the_server_size_of_a_fabric_file_as_the_simulator_does(
+    tmp_path, monkeypatch, topology, size, rail_selection,
+):
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, size, 8, rail_selection)
+    monkeypatch.chdir(tmp_path)
+    assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 0
+    log = (tmp_path / "out" / "run.out").read_text()
+    loaded = re.search(r"topo loaded: .*\bgpus_per_server=(\d+)", log)
+    assert int(loaded.group(1)) == htsim_runner._fabric_file_server_size(topology, str(fabric)) == 8
+    assert len([line for line in log.splitlines() if RECEIVED.match(line)]) == 1
+    source = {"sender_gpu": 3, "receiver_gpu": 4}[rail_selection]
+    assert cross_server_pairs((tmp_path / "out" / "tm.cm").read_text().splitlines()) == {(source, 12)}
+
+
+@pytest.mark.parametrize("rail_selection", RAIL_SELECTIONS)
+@pytest.mark.parametrize(("topology", "size", "gpus_per_server", "reason"), fabric_cases(REJECTED))
+def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_an_input(
+    tmp_path, topology, size, gpus_per_server, reason, rail_selection,
+):
+    # The same nodes would be on other servers, and so on other rails, in the simulator.
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rail_selection)
+    with pytest.raises(ValueError, match=f"^{re.escape(f'topology={topology} file {fabric} {reason}')}$"):
         htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
-    assert not list(tmp_path.rglob("*.cm"))
+    assert not [made for made in (tmp_path / "out").rglob("*") if made.is_file()]
 
 
 @pytest.mark.parametrize("unknown", ["nearest", "", 0])
