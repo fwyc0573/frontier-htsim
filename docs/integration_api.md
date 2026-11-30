@@ -167,8 +167,9 @@ A scenario rejects any other value. In a raw runner spec a `null` in this field 
 default applies unless `--rail-selection` is given; any other unknown value is rejected before the runner
 writes an input. `receiver_gpu` is not defined for the runner's `mixnet` topology, which picks the gateway
 node of a flow itself. With a fabric read from a file (`rail3`, `rail_ocs`, `rail_ocs3`) and either value, the
-runner requires the server size the simulator takes from the file to equal the job's `gpus_per_server`. That
-size comes from the file's last line whose first field is `GpusPerServer`, where a line ends only at a line
+runner requires the server size the simulator takes from the file to equal the job's `gpus_per_server`. The runner
+reads the file before the simulator does, so a file that is not a regular file, such as a pipe, is rejected.
+That size comes from the file's last line whose first field is `GpusPerServer`, where a line ends only at a line
 feed and fields are split at each single space. The line's second field is read as the simulator reads it
 (`(uint32_t)std::stoul`); a line without a second field, or with one that conversion cannot read, is
 rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a `rail3` file without one is
