@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from math import prod
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 
 CollectiveType = str
@@ -58,10 +59,12 @@ class CollectiveConfig:
     #                  Ring traffic per rank = (n-1)*x.
     #
     #   alltoall:      total outgoing data per rank T (bytes), sent evenly to all n peers.
-    #                  Per-peer volume = T/n. Traffic per rank = (n-1)/n * T.
+    #                  Or a square matrix of exact bytes indexed by source and destination
+    #                  in participant_ranks order (first domain dim varies fastest for implicit groups).
+    #                  Matrices require nccl_pairwise and carry no self traffic.
     #
     #   p2p / t2g:     direct transfer size (bytes).
-    tensor_bytes: int = 1 << 20
+    tensor_bytes: int | Sequence[Sequence[int]] = 1 << 20
     # Must be explicitly provided by users because it defines communication scope.
     domain_dims: Optional[Tuple[str, ...]] = None
     # Must be explicitly provided by users because it defines rank/layout mapping.
@@ -193,8 +196,6 @@ class Scenario:
         if self.intra_server.model not in ("legacy_fabric", "ignore", "nvlink_analytic"):
             raise ValueError("intra_server.model must be one of legacy_fabric|ignore|nvlink_analytic")
         validate_rail_selection(self.network.rail_selection)
-        if self.collective.tensor_bytes < 0:
-            raise ValueError("collective.tensor_bytes must be >= 0")
         if self.collective.intra_server_combine_rule is not None and self.collective.intra_server_combine_rule not in (
             "max",
             "sum",
@@ -253,6 +254,13 @@ class Scenario:
                 )
         _dim_sizes = {"TP": self.parallelism.tp, "CP": self.parallelism.cp,
                        "DP": self.parallelism.dp, "EP": self.parallelism.ep}
+        if isinstance(self.collective.tensor_bytes, (int, float)):
+            if self.collective.tensor_bytes < 0:
+                raise ValueError("collective.tensor_bytes must be >= 0")
+        else:
+            ranks = self.collective.participant_ranks
+            n = len(ranks) if ranks is not None else prod(_dim_sizes[d] for d in self.collective.domain_dims)
+            validate_all_to_allv(self.collective.tensor_bytes, n, self.collective.kind, self.collective.alltoall_model)
         _order_set = set(self.collective.placement_order)
         for dim, size in _dim_sizes.items():
             if size > 1 and dim not in _order_set:
@@ -449,6 +457,22 @@ def validate_rail_selection(rail_selection: Any) -> None:
     if rail_selection not in RAIL_SELECTIONS:
         raise ValueError(
             f"network.rail_selection must be one of {'|'.join(RAIL_SELECTIONS)}, got {rail_selection!r}")
+
+
+def validate_all_to_allv(matrix, participants: int, kind: str, model: str) -> None:
+    """A byte matrix is in group order, independently of the ranks' physical placement."""
+    if kind != "alltoall" or model != "nccl_pairwise":
+        raise ValueError("a byte matrix requires collective kind 'alltoall' and schedule 'nccl_pairwise'")
+    if not isinstance(matrix, (list, tuple)) or len(matrix) != participants or not matrix:
+        raise ValueError(f"all-to-allv requires a square byte matrix with one row per participant ({participants})")
+    for src, row in enumerate(matrix):
+        if not isinstance(row, (list, tuple)) or len(row) != participants:
+            raise ValueError(f"all-to-allv row {src} must have {participants} entries (square byte matrix)")
+        for dst, size in enumerate(row):
+            if type(size) is not int or size < 0:
+                raise ValueError(f"all-to-allv bytes[{src}][{dst}] must be a non-negative integer, got {size!r}")
+        if row[src] != 0:
+            raise ValueError(f"all-to-allv diagonal bytes[{src}][{src}] must be zero")
 
 
 def validate_collective_plan(plan: Dict[str, Any]) -> None:

@@ -7,6 +7,7 @@ from .layout import (
     compute_g_in_group as _layout_compute_g,
     compute_n_group as _layout_compute_n,
     domain_groups,
+    pairwise_transfers,
 )
 from .schema import Scenario
 
@@ -91,6 +92,25 @@ def _compute_n_group(scenario: Scenario) -> int:
     )
 
 
+def _local_all_to_allv(scenario: Scenario) -> tuple[int, int]:
+    """Each nonempty local peer round takes one latency and its largest transfer."""
+    c = scenario.collective
+    groups = [c.participant_ranks] if c.participant_ranks else domain_groups(
+        placement_order=c.placement_order, domain_dims=c.domain_dims, dim_sizes=_dim_sizes(scenario))
+    round_sizes = {}
+    for group in groups:
+        by_server = {}
+        for i, rank in enumerate(group):
+            by_server.setdefault(rank // scenario.cluster.gpus_per_server, []).append(i)
+        for members in by_server.values():
+            members.sort(key=group.__getitem__)
+            for shift in range(1, len(members)):
+                size = max(c.tensor_bytes[src][dst] for src, dst in pairwise_transfers([members], 0, shift))
+                if size:
+                    round_sizes[shift] = max(size, round_sizes.get(shift, 0))
+    return len(round_sizes), sum(round_sizes.values())
+
+
 def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]:
     cfg = scenario.intra_server
 
@@ -113,8 +133,11 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
             "note": "htsim times the intra-server hops inside the cross-server nccl_ring chain",
         }
 
-    steps = _estimate_steps(scenario)
-    bytes_per_rank = _estimate_intra_bytes_per_rank(scenario)
+    if isinstance(scenario.collective.tensor_bytes, (list, tuple)):
+        steps, bytes_per_rank = _local_all_to_allv(scenario)
+    else:
+        steps = _estimate_steps(scenario)
+        bytes_per_rank = _estimate_intra_bytes_per_rank(scenario)
     # Each validated term enters the arithmetic and the report as the float it stands for, and
     # the effective bandwidth is the one-way bandwidth times the efficiency, as the runner spec
     # writes it.

@@ -32,8 +32,9 @@ def first_domain_group(
 
     It is the first group of `domain_groups`, built without enumerating the others.
     """
-    domain_set: Set[str] = set(domain_dims)
-    inner = [d for d in placement_order if d in domain_set]
+    # Match the runner's group-local rank order: _iter_coords varies the
+    # first domain dimension fastest, while itertools.product varies the last.
+    inner = [d for d in reversed(domain_dims) if d in placement_order]
     if not inner:
         return ()
     strides = _strides(placement_order, dim_sizes)
@@ -122,3 +123,11 @@ def compute_n_group(
         gpus_per_server=gpus_per_server,
     )
     return max(1, sum(counts.values()))
+
+
+def pairwise_transfers(servers, delta, shift):
+    """Directed GPU pairs in one NCCL round. Each server lists its ranks in physical order."""
+    for server, ranks in enumerate(servers):
+        peers = servers[(server + delta) % len(servers)]
+        for local, src in enumerate(ranks):
+            yield src, peers[(local + shift) % len(peers)]

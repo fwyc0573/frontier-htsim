@@ -24,13 +24,17 @@ import random
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent
 DATACENTER_DIR = REPO_ROOT / "sim" / "datacenter"
 HTSIM_BIN = DATACENTER_DIR / "htsim_ndp"
 MAKE_DIR = REPO_ROOT / "sim"
+
+sys.path.insert(0, str(REPO_ROOT / "python"))
+from collective_sim_core.layout import pairwise_transfers
+from collective_sim_core.schema import validate_all_to_allv
 
 DIM_TP = "TP"
 DIM_CP = "CP"
@@ -449,6 +453,40 @@ def _nccl_delta_order(n_servers: int) -> list[int]:
     return order
 
 
+def _emit_nccl_pairwise(group, node_to_server, payload, flows, triggers):
+    by_server = _group_by_server(group, node_to_server)
+    servers = [by_server[s] for s in sorted(by_server)]
+    width = len(servers[0])
+    matrix = isinstance(payload, (list, tuple))
+    if any(len(ranks) != width for ranks in servers):
+        if matrix:
+            raise ValueError("nccl_pairwise all-to-allv needs the same number of participants on each server")
+        return  # No uniform schedule on this layout in the existing model.
+    if matrix:
+        index = {rank: i for i, rank in enumerate(group)}
+
+    rounds = []
+    for delta in _nccl_delta_order(len(servers)):
+        for shift in range(width):
+            transfers = []
+            for src, dst in pairwise_transfers(servers, delta, shift):
+                size = payload[index[src]][index[dst]] if matrix else payload
+                if size:
+                    transfers.append((src, dst, size))
+            if transfers:
+                rounds.append(transfers)
+
+    previous = None
+    for i, transfers in enumerate(rounds):
+        done = None
+        if i + 1 < len(rounds):
+            done = len(triggers) + 1
+            triggers.append(TriggerDef(id=done, type="barrier", count=len(transfers)))
+        flows.extend(FlowDef(src=src, dst=dst, size=size, start=0 if previous is None else None,
+                             trigger=previous, send_done_trigger=done) for src, dst, size in transfers)
+        previous = done
+
+
 def _make_step_barriers(
     n_steps: int,
     flows_per_step: int,
@@ -616,7 +654,6 @@ def _emit_server_ring_steps(
 
 def lower_collective_plan(spec: CollectiveSpec, groups):
     """Ordered group-local stages in one matrix, exact element channel stripes."""
-    sys.path.insert(0, str(REPO_ROOT / "python"))
     from collective_sim_core.schema import validate_collective_plan
     plan = spec.plan
     validate_collective_plan(plan)
@@ -663,7 +700,7 @@ def _collective_flows(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int,
+    tensor_bytes: int | Sequence[Sequence[int]],
     seed: int,
 ) -> Tuple[list[FlowDef], list[TriggerDef]]:
     _ = seed
@@ -686,7 +723,7 @@ def _collective_flows(
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
     if spec.participant_ranks:
         participant_ranks = tuple(int(rank) for rank in spec.participant_ranks)
-        if len(participant_ranks) < 2:
+        if len(participant_ranks) < 2 and not isinstance(tensor_bytes, (list, tuple)):
             raise ValueError("collective.participant_ranks must contain at least 2 ranks")
         if any(rank < 0 or rank >= nodes for rank in participant_ranks):
             raise ValueError(
@@ -696,6 +733,8 @@ def _collective_flows(
 
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
+    if not isinstance(tensor_bytes, (int, float)):
+        validate_all_to_allv(tensor_bytes, len(groups[0]), spec.collective_type, spec.alltoall_model)
     if spec.plan is not None:
         if spec.collective_type != "plan" or tensor_bytes != 0 or spec.participant_ranks:
             raise ValueError("Plan cannot use scalar payload/participant override")
@@ -711,7 +750,12 @@ def _collective_flows(
             # An empty all-to-all still synchronizes every pair, so it sends the
             # same one byte per peer as any payload of at most n bytes. htsim reads
             # a zero flow size as an unbounded flow.
-            chunk_total = max((tensor_bytes + n - 1) // n, 1)
+            payload = (tensor_bytes if isinstance(tensor_bytes, (list, tuple))
+                       else max((tensor_bytes + n - 1) // n, 1))
+            if spec.alltoall_model == "nccl_pairwise":
+                _emit_nccl_pairwise(g, node_to_server, payload, flows, triggers)
+                continue
+            chunk_total = payload
             # Optional override: split each (src,dst) chunk_total into sub-chunks.
             chunk_bytes = int(getattr(spec, "alltoall_chunk_bytes", 0) or 0)
             if chunk_bytes <= 0:
@@ -839,46 +883,7 @@ def _collective_flows(
                     remaining -= int(sz)
                     cnt += 1
                 return cnt
-            if getattr(spec, "alltoall_model", "pairwise_steps") == "nccl_pairwise":
-                by_server_a2a = _group_by_server(g, node_to_server)
-                server_ids_a2a = sorted(by_server_a2a.keys())
-                S_a2a = len(server_ids_a2a)
-                G_a2a = len(by_server_a2a[server_ids_a2a[0]])
-                if not any(len(by_server_a2a[srv]) != G_a2a for srv in server_ids_a2a):
-                    inter_deltas = _nccl_delta_order(S_a2a)
-                    micro_rounds: list[list[tuple[int, int]]] = []
-                    for delta in inter_deltas:
-                        for sub_step in range(G_a2a):
-                            round_pairs: list[tuple[int, int]] = []
-                            for src_s_idx in range(S_a2a):
-                                dst_s_idx = (src_s_idx + delta) % S_a2a
-                                src_nodes_a2a = by_server_a2a[server_ids_a2a[src_s_idx]]
-                                dst_nodes_a2a = by_server_a2a[server_ids_a2a[dst_s_idx]]
-                                for local_i in range(G_a2a):
-                                    src_node = src_nodes_a2a[local_i]
-                                    dst_node = dst_nodes_a2a[(local_i + sub_step) % G_a2a]
-                                    if spec.exclude_intra_server and node_to_server[src_node] == node_to_server[dst_node]:
-                                        continue
-                                    round_pairs.append((src_node, dst_node))
-                            if round_pairs:
-                                micro_rounds.append(round_pairs)
-                    prev_tid_a2a: Optional[int] = None
-                    for r_idx, round_pairs in enumerate(micro_rounds):
-                        start_time_a2a: Optional[int] = 0 if prev_tid_a2a is None else None
-                        start_trigger_a2a: Optional[int] = prev_tid_a2a
-                        send_done_tid_a2a: Optional[int] = None
-                        if r_idx < len(micro_rounds) - 1:
-                            tid = len(triggers) + 1
-                            triggers.append(TriggerDef(id=tid, type="barrier", count=len(round_pairs)))
-                            send_done_tid_a2a = tid
-                        for src, dst in round_pairs:
-                            flows.append(FlowDef(
-                                src=src, dst=dst, start=start_time_a2a, trigger=start_trigger_a2a,
-                                size=int(chunk_total), send_done_trigger=send_done_tid_a2a,
-                            ))
-                        prev_tid_a2a = send_done_tid_a2a
-                    continue
-            elif getattr(spec, "alltoall_model", "pairwise_steps") == "pairwise_steps":
+            if getattr(spec, "alltoall_model", "pairwise_steps") == "pairwise_steps":
                 # Phase schedule: partition the (n-1) destination offsets into batches of size K,
                 # where K=alltoall_channels. Each batch is one phase, and phases are chained by a
                 # barrier trigger so they don't all start at time 0.
@@ -1362,7 +1367,7 @@ def generate_tm_from_spec(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int,
+    tensor_bytes: int | Sequence[Sequence[int]],
     seed: int,
     rail_selection: str = "sender_gpu",
 ) -> Tuple[Path, int]:
@@ -2102,7 +2107,7 @@ def run_htsim(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int,
+    tensor_bytes: int | Sequence[Sequence[int]],
     linkspeed_mbps: int,
     mtu: int,
     q_pkts: int,
@@ -2363,7 +2368,8 @@ def run_htsim(
     metrics: Dict[str, float] = {}
     if makespan_s > 0:
         # Per-rank “effective” (legacy): tensor_bytes per rank / makespan
-        metrics["effective_GBps"] = (tensor_bytes / makespan_s) / 1e9
+        if not isinstance(tensor_bytes, (list, tuple)):
+            metrics["effective_GBps"] = (tensor_bytes / makespan_s) / 1e9
 
         # Correct onwire throughput computed from tm.cm:
         # - total bytes injected into network across all ranks / makespan
@@ -2707,11 +2713,10 @@ def main(argv: list[str]) -> int:
         print(f"Error: missing required fields: {missing}. Provide via CLI or --spec.", file=sys.stderr)
         return 2
 
-    if args.tensor_bytes < 0:
+    if isinstance(args.tensor_bytes, (int, float)) and args.tensor_bytes < 0:
         print("Error: tensor_bytes must be >= 0.", file=sys.stderr)
         return 2
     # Before any input is generated, so a rejected run leaves the output directory as it was.
-    sys.path.insert(0, str(REPO_ROOT / "python"))
     from collective_sim_core.schema import validate_link_delays, validate_ns_delays, validate_rail_selection
     validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
                          hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
