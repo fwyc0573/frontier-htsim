@@ -1,0 +1,217 @@
+"""`network.rail_selection` names the NIC a server sends a cross-server flow through.
+
+A node is one GPU with its NIC, and the NICs with one index form a rail. With `sender_gpu`,
+the default, a flow leaves through the sending GPU's own NIC. With `receiver_gpu` it leaves
+through the sending server's NIC with the receiving GPU's index, so both ends are on one rail.
+Only the source node of a cross-server flow moves; everything else in the traffic matrix stays.
+The value is a hardware property: a named profile supplies it and an explicit field overrides
+it. The traffic-matrix and scenario cases run without the simulator; the runner and timing
+cases skip unless it has been built (`cd sim && make -j"$(nproc)"`).
+"""
+
+import json
+import re
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+
+REPO = Path(__file__).resolve().parents[1]
+SIMULATOR = REPO / "sim/datacenter/htsim_ndp"
+sys.path.insert(0, str(REPO / "python"))
+sys.path.insert(0, str(REPO))
+
+import htsim_runner  # noqa: E402
+from htsim_runner import CollectiveSpec, generate_tm_from_spec  # noqa: E402
+from collective_sim_core import list_scenario_profiles  # noqa: E402
+from collective_sim_core.predictor import predict_collective_time  # noqa: E402
+from collective_sim_core.schema import NetworkConfig, Scenario  # noqa: E402
+
+
+SERVERS, GPUS = 2, 8
+NODES = SERVERS * GPUS
+needs_simulator = pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
+RECEIVED = re.compile(r"^Flow \S+ flow_id (\d+) received at (\S+)$")
+
+
+def matrix_lines(out_dir, kind, nchannels, **rail_selection):
+    spec = CollectiveSpec(
+        collective_type=kind, domain_dims=("EP",), placement_order=("TP", "CP", "DP", "EP"),
+        exclude_intra_server=True, use_triggers=True, allgather_model="nccl_ring",
+        reducescatter_model="nccl_ring", nchannels=nchannels, nvlink_hop=(1.0, 100.0),
+    )
+    path, _ = generate_tm_from_spec(
+        out_dir, spec=spec, nodes=NODES, servers=SERVERS, gpus_per_server=GPUS,
+        tp=1, cp=1, dp=1, ep=NODES, tensor_bytes=1_000_000 * nchannels, seed=0, **rail_selection)
+    return path.read_text().splitlines()
+
+
+def endpoints(line):
+    """The two nodes of a flow line, or None for any other line of a traffic matrix."""
+    pair = line.split()[0] if line else ""
+    return tuple(map(int, pair.split("->"))) if "->" in pair else None
+
+
+def crosses_servers(pair):
+    return pair is not None and pair[0] // GPUS != pair[1] // GPUS
+
+
+def cross_server_pairs(lines):
+    return {pair for pair in map(endpoints, lines) if crosses_servers(pair)}
+
+
+def scenario_data(profile=None, **sections):
+    data = {
+        "cluster": {"servers": SERVERS, "gpus_per_server": GPUS},
+        "parallelism": {"tp": 1, "cp": 1, "dp": 1, "ep": NODES},
+        "collective": {
+            "kind": "allgather", "tensor_bytes": 1_000_000, "domain_dims": ["EP"],
+            "placement_order": ["TP", "CP", "DP", "EP"], "exclude_intra_server": True,
+            "use_triggers": True, "allgather_model": "nccl_ring", "nchannels": 1,
+        },
+        **sections,
+    }
+    if profile is not None:
+        data["scenario_profile"] = profile
+    return data
+
+
+@pytest.mark.parametrize("kind", ["allgather", "reducescatter", "alltoall"])
+@pytest.mark.parametrize("nchannels", [1, 8])
+def test_the_sender_gpu_matrix_is_the_matrix_without_the_setting(tmp_path, kind, nchannels):
+    assert (matrix_lines(tmp_path / "set", kind, nchannels, rail_selection="sender_gpu")
+            == matrix_lines(tmp_path / "unset", kind, nchannels))
+
+
+@pytest.mark.parametrize("kind", ["allgather", "reducescatter", "alltoall"])
+@pytest.mark.parametrize("nchannels", [1, 8])
+def test_receiver_gpu_moves_only_the_source_of_a_cross_server_flow(tmp_path, kind, nchannels):
+    sender = matrix_lines(tmp_path / "sender", kind, nchannels, rail_selection="sender_gpu")
+    receiver = matrix_lines(tmp_path / "receiver", kind, nchannels, rail_selection="receiver_gpu")
+    assert cross_server_pairs(sender)
+
+    def on_receiver_rail(line):
+        pair = endpoints(line)
+        if not crosses_servers(pair):
+            return line
+        src, dst = pair
+        return line.replace(f"{src}->{dst}", f"{src // GPUS * GPUS + dst % GPUS}->{dst}", 1)
+
+    assert receiver == [on_receiver_rail(line) for line in sender]
+    assert all(src % GPUS == dst % GPUS for src, dst in cross_server_pairs(receiver))
+
+
+def test_an_edge_between_unequal_gpu_indices_takes_the_receiver_rail_in_both_directions(tmp_path):
+    # One ring over two servers crosses between GPU 7 of one server and GPU 0 of the other,
+    # once in each direction.
+    assert cross_server_pairs(matrix_lines(tmp_path / "sender", "allgather", 1,
+                                           rail_selection="sender_gpu")) == {(7, 8), (15, 0)}
+    assert cross_server_pairs(matrix_lines(tmp_path / "receiver", "allgather", 1,
+                                           rail_selection="receiver_gpu")) == {(0, 8), (8, 0)}
+
+
+def test_all_to_all_covers_every_index_pair_and_each_lands_on_the_receiver_rail(tmp_path):
+    sender = cross_server_pairs(matrix_lines(tmp_path / "sender", "alltoall", 1, rail_selection="sender_gpu"))
+    receiver = cross_server_pairs(matrix_lines(tmp_path / "receiver", "alltoall", 1, rail_selection="receiver_gpu"))
+    assert {(src % GPUS, dst % GPUS) for src, dst in sender} == {(s, d) for s in range(GPUS) for d in range(GPUS)}
+    assert receiver == {(server * GPUS + dst % GPUS, dst) for dst in range(NODES)
+                        for server in range(SERVERS) if server != dst // GPUS}
+
+
+def test_the_default_is_sender_gpu_and_only_the_h200_profile_names_receiver_gpu():
+    assert NetworkConfig().rail_selection == "sender_gpu"
+    assert Scenario.from_dict(scenario_data()).network.rail_selection == "sender_gpu"
+    selections = {name: Scenario.from_dict(scenario_data(profile=name)).network.rail_selection
+                  for name in list_scenario_profiles()}
+    assert selections.pop("h200_rail") == "receiver_gpu"
+    assert selections["h800_rail"] == "sender_gpu" and set(selections.values()) == {"sender_gpu"}
+
+
+@pytest.mark.parametrize(("profile", "explicit"), [
+    ("h200_rail", "sender_gpu"), ("h800_rail", "receiver_gpu"), (None, "receiver_gpu"),
+])
+def test_an_explicit_rail_selection_stands_over_the_profile(profile, explicit):
+    sc = Scenario.from_dict(scenario_data(profile=profile, network={"rail_selection": explicit}))
+    assert sc.network.rail_selection == explicit
+    assert sc.to_runner_spec()["network"]["rail_selection"] == explicit
+    if profile is not None:
+        profiled = Scenario.from_dict(scenario_data(profile=profile))
+        assert sc.network == replace(profiled.network, rail_selection=explicit)
+
+
+@pytest.mark.parametrize("unknown", ["nearest", "", None, 0, ["receiver_gpu"]])
+def test_the_scenario_rejects_an_unknown_rail_selection(unknown):
+    sc = Scenario.from_dict(scenario_data(network={"rail_selection": unknown}))
+    with pytest.raises(ValueError, match=r"^network\.rail_selection must be one of sender_gpu\|receiver_gpu, got "):
+        sc.validate()
+
+
+class Launched(Exception):
+    pass
+
+
+def runner_matrix(tmp_path, monkeypatch, spec, *cli):
+    """The traffic matrix the runner writes for `spec` and `cli`, captured before the simulator starts."""
+    spec_path = tmp_path / "scenario.json"
+    spec_path.write_text(json.dumps(spec))
+
+    def launch(cmd, **_):
+        raise Launched(cmd)
+
+    monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", launch)
+    with pytest.raises(Launched):
+        htsim_runner.main(["--spec", str(spec_path), "--out-dir", str(tmp_path / "out"), *cli])
+    return (tmp_path / "out" / "tm.cm").read_text().splitlines()
+
+
+@needs_simulator
+@pytest.mark.parametrize(("profile", "crossings"), [
+    ("h200_rail", {(0, 8), (8, 0)}), ("h800_rail", {(7, 8), (15, 0)}), (None, {(7, 8), (15, 0)}),
+])
+def test_the_runner_takes_the_rail_selection_of_the_scenario(tmp_path, monkeypatch, profile, crossings):
+    spec = Scenario.from_dict(scenario_data(profile=profile)).to_runner_spec()
+    assert cross_server_pairs(runner_matrix(tmp_path, monkeypatch, spec)) == crossings
+
+
+@needs_simulator
+def test_a_command_line_rail_selection_stands_over_the_spec(tmp_path, monkeypatch):
+    spec = Scenario.from_dict(scenario_data(profile="h200_rail")).to_runner_spec()
+    lines = runner_matrix(tmp_path, monkeypatch, spec, "--rail-selection", "sender_gpu")
+    assert cross_server_pairs(lines) == {(7, 8), (15, 0)}
+
+
+@pytest.mark.parametrize("unknown", ["nearest", "", 0])
+def test_the_runner_rejects_an_unknown_rail_selection_before_writing_a_matrix(tmp_path, unknown):
+    spec = Scenario.from_dict(scenario_data()).to_runner_spec()
+    spec["network"]["rail_selection"] = unknown
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match=r"^network\.rail_selection must be one of sender_gpu\|receiver_gpu, got "):
+        htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
+    assert not list(tmp_path.rglob("*.cm"))
+
+
+@needs_simulator
+def test_a_first_crossing_on_one_rail_arrives_before_one_through_a_spine(tmp_path):
+    # The ring's only cross-server hops join GPU 7 and GPU 0. With the sender's rail each
+    # crosses from rail 7 to rail 0 through a spine switch; with the receiver's rail both
+    # ends are on rail 0 and share one switch. The ACK returns on the same two nodes, so
+    # every flow still finishes. Later steps also share that rail's ports with the ACKs of
+    # the opposite crossing, so only the first arrival is ordered by path length alone.
+    def arrivals_us(rail_selection):
+        out_dir = tmp_path / rail_selection
+        result = predict_collective_time(Scenario.from_dict(scenario_data(
+            topology={"kind": "rail", "spines": GPUS}, network={"rail_selection": rail_selection},
+            intra_server={"model": "nvlink_analytic", "nvlink_one_way_bw_GBps": 200.0,
+                          "nvlink_latency_us": 1.0, "nvlink_efficiency": 0.5},
+            runner={"out_dir": str(out_dir)})), repo_root=REPO)
+        assert result["raw_runner_payload"]["rail_selection"] == rail_selection
+        return {int(m.group(1)): float(m.group(2))
+                for m in map(RECEIVED.match, (out_dir / "run.out").read_text().splitlines()) if m}
+
+    sender, receiver = arrivals_us("sender_gpu"), arrivals_us("receiver_gpu")
+    assert len(sender) == len(receiver) == NODES * (NODES - 1)
+    # Flow 8 is position 7's first step, the crossing from GPU 7 to GPU 0 of the next server.
+    assert 0 < receiver[8] < sender[8]
