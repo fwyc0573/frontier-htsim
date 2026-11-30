@@ -1248,24 +1248,40 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
 # `GpusPerServer` of a fabric file that does not state it: `rail_ocs_config.h` and
 # `rail_ocs3_config.h` start from eight, and `rail3_config.cpp` refuses the file.
 _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED = {"rail3": None, "rail_ocs": 8, "rail_ocs3": 8}
+# The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal digits.
+_STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)([0-9]+)")
+
+
+def _stoul_as_uint32(field: bytes) -> Optional[int]:
+    """`(uint32_t)std::stoul(field)` as the fabric readers compute it, or None where `std::stoul` throws.
+
+    A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
+    arithmetic, and the cast keeps the low 32 bits.
+    """
+    number = _STOUL_DECIMAL.match(field)
+    if number is None or int(number.group(2)) >= 2**64:
+        return None
+    value = int(number.group(2))
+    return (-value if number.group(1) == b"-" else value) % 2**32
 
 
 def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     """The `GpusPerServer` the simulator takes from a fabric file, or None when a `rail3` file states none.
 
-    The simulator's readers split a line at each single space, take a line whose first field
-    is the key, and keep the last one, so an indented line is not a declaration there either.
+    The simulator's readers take the file's bytes, end a line only at a line feed, split it at
+    each single space, take a line whose first field is the key, and keep the last one, so an
+    indented line is not a declaration there either.
     """
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
-    for line in Path(fabric_file).read_text().split("\n"):
-        fields = line.split(" ")
-        if fields[0] != "GpusPerServer":
+    for line in Path(fabric_file).read_bytes().split(b"\n"):
+        fields = line.split(b" ")
+        if fields[0] != b"GpusPerServer":
             continue
-        # `std::stoul` reads the leading digits of the field after the key.
-        value = re.match(r"\s*\+?(\d+)", fields[1]) if len(fields) > 1 else None
+        value = _stoul_as_uint32(fields[1]) if len(fields) > 1 else None
         if value is None:
-            raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {line!r}")
-        size = int(value.group(1))
+            raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line "
+                             f"{line.decode(errors='backslashreplace')!r}")
+        size = value
     return size
 
 

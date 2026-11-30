@@ -238,25 +238,47 @@ FABRIC_FILES = {
                   "LinkSpeedGbps 400\nOcsNoDrop 1\nSlotUs 5\n",
                   {"agg": POD_SCHEDULE.split("plane 1")[0], "core": POD_SCHEDULE}),
 }
-STATES_EIGHT = "GpusPerServer 8\n"
-# The simulator's readers take eight from each of these and four from none of them.
+STATES_EIGHT = b"GpusPerServer 8\n"
+# The simulator's readers take eight from each of these: they read bytes, end a line only at a
+# line feed, and convert the value with `(uint32_t)std::stoul`.
 READ_AS_EIGHT = {
     "stated": STATES_EIGHT,
-    "restated": "GpusPerServer 4\n" + STATES_EIGHT,
-    "indented_four": " GpusPerServer 4\n" + STATES_EIGHT,
+    "restated": b"GpusPerServer 4\n" + STATES_EIGHT,
+    "indented_four": b" GpusPerServer 4\n" + STATES_EIGHT,
+    "crlf": b"GpusPerServer 8\r\n",
+    "carriage_return_in_a_comment": STATES_EIGHT + b"# comment\rGpusPerServer 4\n",
+    "non_utf8_comment": b"# caf\xe9\n" + STATES_EIGHT,
+    "plus_sign": b"GpusPerServer +8\n",
+    "tab_before_the_value": b"GpusPerServer \t8\n",
+    "beyond_32_bits": b"GpusPerServer 4294967304\n",
+    "negative": b"GpusPerServer -4294967288\n",
+    "followed_by_a_non_ascii_digit": "GpusPerServer 8\u0660\n".encode(),
 }
-OCS_READ_AS_EIGHT = {"unstated": "", "only_indented_four": " GpusPerServer 4\n"}
-ACCEPTED = [(topology, name, size) for topology in FABRIC_FILES for name, size in READ_AS_EIGHT.items()] + [
-    (topology, name, size) for topology in ("rail_ocs", "rail_ocs3") for name, size in OCS_READ_AS_EIGHT.items()]
+OCS_READ_AS_EIGHT = {
+    "unstated": b"", "only_indented_four": b" GpusPerServer 4\n", "tab_separated_four": b"GpusPerServer\t4\n",
+}
+# (topology, name, file text, the job's gpus_per_server, which is also the size the simulator reads)
+ACCEPTED = [
+    *((topology, name, text, 8) for topology in FABRIC_FILES for name, text in READ_AS_EIGHT.items()),
+    *((topology, name, text, 8) for topology in ("rail_ocs", "rail_ocs3") for name, text in OCS_READ_AS_EIGHT.items()),
+    ("rail3", "four_gpu_job", b"GpusPerServer 4\n", 4),
+]
 REJECTED = [
-    *((topology, f"four_gpu_job_{name}", size, 4, "has GpusPerServer 8, but the job has gpus_per_server=4")
-      for topology, name, size in ACCEPTED),
-    *((topology, "restated_as_four", STATES_EIGHT + "GpusPerServer 4\n", 8,
-       "has GpusPerServer 4, but the job has gpus_per_server=8") for topology in FABRIC_FILES),
-    ("rail3", "unstated", "", 8, "does not state GpusPerServer"),
-    ("rail3", "only_indented", " GpusPerServer 8\n", 8, "does not state GpusPerServer"),
-    ("rail_ocs", "two_spaces", "GpusPerServer  8\n", 8, "has an unreadable line 'GpusPerServer  8'"),
-    ("rail_ocs3", "no_value", "GpusPerServer\n", 8, "has an unreadable line 'GpusPerServer'"),
+    *((topology, f"four_gpu_job_{name}", text, 4, "has GpusPerServer 8, but the job has gpus_per_server=4")
+      for topology, name, text, gpus_per_server in ACCEPTED if gpus_per_server == 8),
+    *((topology, name, text, 8, "has GpusPerServer 4, but the job has gpus_per_server=8")
+      for topology in FABRIC_FILES for name, text in (
+          ("restated_as_four", STATES_EIGHT + b"GpusPerServer 4\n"),
+          ("carriage_return_inside_a_line", b"GpusPerServer 4\rGpusPerServer 8\n"))),
+    ("rail3", "unstated", b"", 8, "does not state GpusPerServer"),
+    ("rail3", "only_indented", b" GpusPerServer 8\n", 8, "does not state GpusPerServer"),
+    ("rail3", "tab_separated", b"GpusPerServer\t8\n", 8, "does not state GpusPerServer"),
+    ("rail_ocs", "two_spaces", b"GpusPerServer  8\n", 8, "has an unreadable line 'GpusPerServer  8'"),
+    ("rail_ocs3", "no_value", b"GpusPerServer\n", 8, "has an unreadable line 'GpusPerServer'"),
+    ("rail3", "full_width_digit", "GpusPerServer \uff18\n".encode(), 8,
+     "has an unreadable line 'GpusPerServer \uff18'"),
+    ("rail_ocs", "beyond_unsigned_long_before_eight", b"GpusPerServer 18446744073709551616\n" + STATES_EIGHT, 8,
+     "has an unreadable line 'GpusPerServer 18446744073709551616'"),
 ]
 
 
@@ -267,7 +289,7 @@ def fabric_cases(cases):
 RAIL_SELECTIONS = ["sender_gpu", "receiver_gpu"]
 
 
-def one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rail_selection):
+def one_transfer_on_a_fabric_file(tmp_path, topology, declaration, gpus_per_server, rail_selection):
     """A raw runner spec of one transfer from GPU 3 of the first server to node 12, and its fabric file."""
     file_field, text, schedules = FABRIC_FILES[topology]
     paths = {}
@@ -275,7 +297,7 @@ def one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rai
         paths[name] = tmp_path / f"{name}.schedule"
         paths[name].write_text(schedule)
     fabric = tmp_path / "fabric.topo"
-    fabric.write_text(text.format(size=size, **paths))
+    fabric.write_bytes(text.format(size="{size}", **paths).encode().replace(b"{size}", declaration))
     spec = {
         "job": {"nodes": NODES, "servers": NODES // gpus_per_server, "gpus_per_server": gpus_per_server},
         "parallel": {"tp": 1, "ep": NODES},
@@ -294,29 +316,31 @@ def one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rai
 
 @needs_simulator
 @pytest.mark.parametrize("rail_selection", RAIL_SELECTIONS)
-@pytest.mark.parametrize(("topology", "size"), fabric_cases(ACCEPTED))
+@pytest.mark.parametrize(("topology", "declaration", "gpus_per_server"), fabric_cases(ACCEPTED))
 def test_the_runner_reads_the_server_size_of_a_fabric_file_as_the_simulator_does(
-    tmp_path, monkeypatch, topology, size, rail_selection,
+    tmp_path, monkeypatch, topology, declaration, gpus_per_server, rail_selection,
 ):
-    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, size, 8, rail_selection)
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, gpus_per_server, rail_selection)
     monkeypatch.chdir(tmp_path)
     assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 0
     log = (tmp_path / "out" / "run.out").read_text()
     loaded = re.search(r"topo loaded: .*\bgpus_per_server=(\d+)", log)
-    assert int(loaded.group(1)) == htsim_runner._fabric_file_server_size(topology, str(fabric)) == 8
+    assert int(loaded.group(1)) == htsim_runner._fabric_file_server_size(topology, str(fabric)) == gpus_per_server
     assert len([line for line in log.splitlines() if RECEIVED.match(line)]) == 1
-    source = {"sender_gpu": 3, "receiver_gpu": 4}[rail_selection]
-    assert cross_server_pairs((tmp_path / "out" / "tm.cm").read_text().splitlines()) == {(source, 12)}
+    # Under receiver_gpu, GPU 3's server sends through its NIC with node 12's local index.
+    source = {"sender_gpu": 3, "receiver_gpu": 12 % gpus_per_server}[rail_selection]
+    flows = (tmp_path / "out" / "tm.cm").read_text().splitlines()
+    assert {pair for pair in map(endpoints, flows) if pair is not None} == {(source, 12)}
 
 
 @needs_simulator
 @pytest.mark.parametrize("rail_selection", RAIL_SELECTIONS)
-@pytest.mark.parametrize(("topology", "size", "gpus_per_server", "reason"), fabric_cases(REJECTED))
+@pytest.mark.parametrize(("topology", "declaration", "gpus_per_server", "reason"), fabric_cases(REJECTED))
 def test_a_fabric_file_with_another_server_size_is_rejected_before_writing_an_input(
-    tmp_path, topology, size, gpus_per_server, reason, rail_selection,
+    tmp_path, topology, declaration, gpus_per_server, reason, rail_selection,
 ):
     # The same nodes would be on other servers, and so on other rails, in the simulator.
-    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, size, gpus_per_server, rail_selection)
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, gpus_per_server, rail_selection)
     with pytest.raises(ValueError, match=f"^{re.escape(f'topology={topology} file {fabric} {reason}')}$"):
         htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
     assert not [made for made in (tmp_path / "out").rglob("*") if made.is_file()]
