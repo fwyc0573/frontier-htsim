@@ -1258,6 +1258,11 @@ _UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
 _QUOTED_LINE_BYTES = 80
 # How much of a line the fabric-file reader takes at a time.
 _READ_CHUNK_BYTES = 1 << 16
+# The part of a field that decides `_stoul_as_uint32` of it, matched against what is kept of the
+# field so far and the next piece: the white space before the sign, the sign, the leading zeroes,
+# the digits after them and the character that ends them. Of a field, only the sign, one leading
+# zero, at most one digit more than `_UNSIGNED_LONG_DIGITS` and the ending character are kept.
+_STOUL_PREFIX = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(0*)([0-9]*)(.?)")
 
 
 def _stoul_as_uint32(field: bytes) -> Optional[int]:
@@ -1280,15 +1285,17 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
 def _declared_value(lines, start: bytes) -> Tuple[Optional[int], bytes, int]:
     """`_stoul_as_uint32` of the field after `start`, a line's key and a space, up to the next space;
     the line's first `_QUOTED_LINE_BYTES` bytes; and the line's length without its line feed. The
-    rest of the line is read past and not kept."""
-    field, quoted, length, in_field = bytearray(), start, len(start), True
+    field is kept only as far as `_STOUL_PREFIX` needs it, and the rest of the line is read past."""
+    field, quoted, length, in_field = b"", start, len(start), True
     while True:
         chunk = lines.readline(_READ_CHUNK_BYTES)
         end = len(chunk) - chunk.endswith(b"\n")
         if in_field:
             space = chunk.find(b" ", 0, end)
-            field += chunk[:end if space < 0 else space]
-            in_field = space < 0
+            piece = chunk[:end if space < 0 else space]
+            sign, zeroes, digits, after = _STOUL_PREFIX.match(field + piece).groups()
+            field = sign + zeroes[:1] + digits[:_UNSIGNED_LONG_DIGITS + 1] + after
+            in_field = space < 0 and not after
         quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
         length += end
         if end < len(chunk) or not chunk:
@@ -1301,7 +1308,7 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     The simulator's readers take the file's bytes one line at a time, end a line only at a line
     feed, split it at each single space, take a line whose first field is the key, and keep the
     last one, so an indented line is not a declaration there either. Like them, this reader keeps
-    only the key and its value, and reads past the rest of every line.
+    only the key and as much of its value as decides the number, and reads past the rest of every line.
     """
     key = b"GpusPerServer"
     size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]

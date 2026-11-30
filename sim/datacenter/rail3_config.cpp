@@ -29,27 +29,27 @@ bool load_rail3_config(std::istream& in, Rail3Config& out_cfg) {
                     return false;
                 }
             } else if (lines.key_is("Pods")) {
-                cfg.pods = (uint32_t)std::stoul(lines.value());
+                cfg.pods = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("Podsize")) {
-                cfg.podsize = (uint32_t)std::stoul(lines.value());
+                cfg.podsize = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("GpusPerServer")) {
-                cfg.gpus_per_server = (uint32_t)std::stoul(lines.value());
+                cfg.gpus_per_server = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("ServersPerTor")) {
-                cfg.servers_per_tor = (uint32_t)std::stoul(lines.value());
+                cfg.servers_per_tor = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("TorUp")) {
-                cfg.tor_up = (uint32_t)std::stoul(lines.value());
+                cfg.tor_up = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("AggCount")) {
-                cfg.agg_count = (uint32_t)std::stoul(lines.value());
+                cfg.agg_count = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("AggUp")) {
-                cfg.agg_up = (uint32_t)std::stoul(lines.value());
+                cfg.agg_up = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("UseSwitchNodes")) {
-                cfg.use_switch_nodes = (std::stoul(lines.value()) != 0);
+                cfg.use_switch_nodes = (lines.unsigned_value() != 0);
             } else if (lines.key_is("LinkSpeedGbps")) {
                 cfg.link_speed_gbps = std::stod(lines.value());
             } else if (lines.key_is("LinkLatencyNs")) {
-                cfg.link_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.link_latency_ns = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("SwitchLatencyNs")) {
-                cfg.switch_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.switch_latency_ns = (uint32_t)lines.unsigned_value();
             } else {
                 // Unknown keys are ignored to keep the format extensible.
                 continue;

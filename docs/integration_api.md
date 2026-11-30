@@ -176,11 +176,15 @@ rejected. A `rail_ocs` or `rail_ocs3` file without such a line has eight, and a 
 rejected. A run rejected by the rail selection or server size check may create a missing `--out-dir`,
 writes no input, and leaves existing files there as they are. The simulator checks the rest of the file
 after the runner has written its input. It exits with status 1 and a message naming its reader when a key it
-knows has no value, when conversion cannot read a value, when a value is longer than its memory can hold, or
-when a read fails before the end of the file; a file it rejects can still replace an earlier input. The runner
-and the simulator keep only a line's key and the value of a key they know and read past the rest, so a comment
-or other text of any length costs them no memory. Both checks assume the file does not change while the run
-reads it.
+knows has no value, when conversion cannot read a value, when a text or decimal-fraction value is longer than
+its memory can hold, or when a read fails before the end of the file; a file it rejects can still replace an
+earlier input. A key has no value when nothing, or a single space, follows it on its line. Two spaces after a key
+give an empty value and leave the rest of the line unread: conversion cannot read an empty number, and an empty
+`OcsQueueType` replaces any earlier one and selects the default queue, `fifo`. The runner and the simulator keep
+only a line's key, the whole value of a known key whose value is text or a decimal fraction, and the part of an
+unsigned value that decides the number; they read past the rest, so a comment, other text or an unsigned value
+of any length costs them no memory. Memory the run needs after the file is read, including for a value it
+kept, is outside these checks. Both checks assume the file does not change while the run reads it.
 
 To model 800G NICs, set `linkspeed_mbps=800000`.
 

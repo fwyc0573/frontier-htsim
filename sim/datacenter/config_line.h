@@ -9,8 +9,9 @@
 #include <string>
 // The lines of a fabric config file, read one setting at a time. A line's fields are separated by
 // single spaces, and a reader uses the first two, a key and its value. Of a line, only as much of
-// the first field as the longest key asked about and the value of a key the reader knows are kept;
-// the rest is read past, so a comment or an unused field of any length costs no memory.
+// the first field as the longest key asked about and a text or decimal-fraction value of a key the
+// reader knows are kept; an unsigned value is computed as it is read, and the rest is read past, so
+// a comment, an unused field or an unsigned value of any length costs no memory.
 class ConfigLines {
   public:
     explicit ConfigLines(std::istream& in) : _in(in) {}
@@ -44,16 +45,45 @@ class ConfigLines {
     }
     // The field after the key, up to the next space. Called once, after `key_is` matched.
     std::string value() {
-        if (_after_key != ' ' || _in.peek() == '\n' || _in.peek() == EOF) {
-            throw std::invalid_argument(_key + " requires a value");
-        }
+        require_value();
         std::string field;
         for (int c = _in.peek(); c != ' ' && c != '\n' && c != EOF; c = _in.peek()) {
             field.push_back((char)_in.get());
         }
         return field;
     }
+    // `std::stoul` of the field after the key, computed as the field is read: C-locale white space,
+    // an optional sign and decimal digits, negated in unsigned arithmetic after a minus sign; the
+    // rest of the field is read past with the line. Called once, after `key_is` matched.
+    unsigned long unsigned_value() {
+        require_value();
+        int c = _in.peek();
+        while (c == '\t' || c == '\v' || c == '\f' || c == '\r') c = next();
+        const bool negative = c == '-';
+        if (c == '+' || c == '-') c = next();
+        if (c < '0' || c > '9') throw std::invalid_argument("stoul");
+        const unsigned long largest = std::numeric_limits<unsigned long>::max();
+        unsigned long value = 0;
+        bool overflow = false;
+        for (; c >= '0' && c <= '9'; c = next()) {
+            const unsigned long digit = (unsigned long)(c - '0');
+            overflow = overflow || value > (largest - digit) / 10;
+            value = value * 10 + digit;
+        }
+        if (overflow) throw std::out_of_range("stoul");
+        return negative ? 0UL - value : value;
+    }
   private:
+    void require_value() {
+        if (_after_key != ' ' || _in.peek() == '\n' || _in.peek() == EOF) {
+            throw std::invalid_argument(_key + " requires a value");
+        }
+    }
+    // Takes the character looked at and looks at the next one.
+    int next() {
+        _in.get();
+        return _in.peek();
+    }
     void skip_line() { _in.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); }
     std::istream& _in;
     std::string _key;

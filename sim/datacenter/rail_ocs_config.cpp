@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <utility>
 
 static std::string to_lower_local(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
@@ -28,31 +29,31 @@ bool load_rail_ocs_config(std::istream& in, RailOcsConfig& out_cfg) {
                     return false;
                 }
             } else if (lines.key_is("Servers")) {
-                cfg.servers = (uint32_t)std::stoul(lines.value());
+                cfg.servers = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("GpusPerServer")) {
-                cfg.gpus_per_server = (uint32_t)std::stoul(lines.value());
+                cfg.gpus_per_server = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("Planes")) {
-                cfg.planes = (uint32_t)std::stoul(lines.value());
+                cfg.planes = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("ServersPerTor")) {
-                cfg.servers_per_tor = (uint32_t)std::stoul(lines.value());
+                cfg.servers_per_tor = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("LinkSpeedGbps")) {
                 cfg.link_speed_gbps = std::stod(lines.value());
             } else if (lines.key_is("OcsQueuePkts")) {
-                cfg.ocs_queue_pkts = (uint32_t)std::stoul(lines.value());
+                cfg.ocs_queue_pkts = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("OcsNoDrop")) {
-                cfg.ocs_no_drop = (std::stoul(lines.value()) != 0);
+                cfg.ocs_no_drop = (lines.unsigned_value() != 0);
             } else if (lines.key_is("OcsQueueType")) {
                 cfg.ocs_queue_type = to_lower_local(lines.value());
             } else if (lines.key_is("OcsCutThrough")) {
-                cfg.ocs_cut_through = (std::stoul(lines.value()) != 0);
+                cfg.ocs_cut_through = (lines.unsigned_value() != 0);
             } else if (lines.key_is("LinkLatencyNs")) {
-                cfg.link_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.link_latency_ns = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("SwitchLatencyNs")) {
-                cfg.switch_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.switch_latency_ns = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("OcsLinkLatencyNs")) {
-                cfg.ocs_link_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.ocs_link_latency_ns = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("OcsSwitchLatencyNs")) {
-                cfg.ocs_switch_latency_ns = (uint32_t)std::stoul(lines.value());
+                cfg.ocs_switch_latency_ns = (uint32_t)lines.unsigned_value();
             } else if (lines.key_is("SlotUs")) {
                 cfg.slot_us = std::stod(lines.value());
             } else if (lines.key_is("ReconfigUs")) {
@@ -98,12 +99,11 @@ bool load_rail_ocs_config(std::istream& in, RailOcsConfig& out_cfg) {
         return false;
     }
     if (!cfg.ocs_queue_type.empty()) {
-        std::string qt = to_lower_local(cfg.ocs_queue_type);
+        const std::string& qt = cfg.ocs_queue_type;
         if (!(qt == "fifo" || qt == "composite" || qt == "random")) {
             std::cerr << "RailOCS config: invalid OcsQueueType (supported: fifo|composite|random)\n";
             return false;
         }
-        cfg.ocs_queue_type = qt;
     }
     if (cfg.slot_us <= 0.0) {
         std::cerr << "RailOCS config: missing SlotUs\n";
@@ -118,7 +118,7 @@ bool load_rail_ocs_config(std::istream& in, RailOcsConfig& out_cfg) {
         return false;
     }
 
-    out_cfg = cfg;
+    out_cfg = std::move(cfg);
     return true;
 }
 

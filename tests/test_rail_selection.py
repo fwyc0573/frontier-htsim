@@ -380,6 +380,12 @@ IGNORED_LINES = {
     "declaration_tail": lambda length: b"GpusPerServer 4 " + b"x" * length,
     "declaration_of_many_fields": lambda length: b"GpusPerServer 4" + b" xy" * (length // 3),
 }
+# Declarations of eight whose value the readers compute as they read it, so a value of any length
+# is a valid file.
+LONG_VALUES = {
+    "zero_padded": lambda length: b"GpusPerServer " + b"0" * length + b"8",
+    "followed_by_nul_bytes": lambda length: b"GpusPerServer 8" + bytes(length),
+}
 
 
 @pytest.mark.parametrize("kind", IGNORED_LINES)
@@ -387,6 +393,16 @@ def test_the_runner_keeps_only_the_key_and_value_of_a_line(tmp_path, kind):
     line = IGNORED_LINES[kind](8 << 20)
     fabric = tmp_path / "fabric.topo"
     fabric.write_bytes(b"GpusPerServer 4\n" + (line + b"\n") * 2 + STATES_EIGHT)
+    size, peak = read_peak(fabric)
+    assert size == 8
+    assert peak < len(line) // 10
+
+
+@pytest.mark.parametrize("kind", LONG_VALUES)
+def test_the_runner_reads_a_value_without_keeping_it(tmp_path, kind):
+    line = LONG_VALUES[kind](8 << 20)
+    fabric = tmp_path / "fabric.topo"
+    fabric.write_bytes(b"GpusPerServer 4\n" + line + b"\n")
     size, peak = read_peak(fabric)
     assert size == 8
     assert peak < len(line) // 10
@@ -443,9 +459,10 @@ def test_the_simulator_rejects_a_fabric_file_it_cannot_read_to_the_end(tmp_path,
 
 @needs_simulator
 @pytest.mark.parametrize("topology", FABRIC_FILES)
-def test_the_simulator_names_a_value_longer_than_its_address_space(tmp_path, topology):
+def test_the_simulator_names_a_kept_value_longer_than_its_address_space(tmp_path, topology):
+    # A reader keeps a decimal-fraction or text value whole.
     _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, STATES_EIGHT, 8, "sender_gpu")
-    append_line(fabric, b"GpusPerServer ", LINE_BEYOND_THE_ADDRESS_SPACE, b"\n")
+    append_line(fabric, b"LinkSpeedGbps ", LINE_BEYOND_THE_ADDRESS_SPACE, b"\n")
     stopped = load_in_the_simulator(tmp_path, topology, fabric)
     assert stopped.returncode == 1
     name = SIMULATOR_FABRIC_FILE[topology][1]
@@ -473,20 +490,27 @@ def test_the_simulator_rejects_a_known_key_without_a_value(tmp_path, topology):
 
 @needs_simulator
 @pytest.mark.parametrize("topology", FABRIC_FILES)
-def test_the_simulator_loads_a_long_value_or_names_why_it_cannot(tmp_path, topology):
-    # A reader keeps the value of a key it knows. Whether a value this close to the address space
-    # fits is up to the allocator, so the run loads the last declaration or ends with the reader's
-    # message, never with a signal.
+@pytest.mark.parametrize("kind", LONG_VALUES)
+def test_the_simulator_reads_an_unsigned_value_longer_than_its_address_space(tmp_path, topology, kind):
+    declaration = b"GpusPerServer 4\n" + LONG_VALUES[kind](SIMULATOR_ADDRESS_SPACE) + b"\n"
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, 8, "sender_gpu")
+    run = load_in_the_simulator(tmp_path, topology, fabric)
+    assert run.returncode == 0
+    assert re.search(r"topo loaded: .*\bgpus_per_server=8\b", run.stdout)
+
+
+@needs_simulator
+@pytest.mark.parametrize("topology", ["rail_ocs", "rail_ocs3"])
+def test_the_simulator_names_why_it_rejects_a_long_queue_type(tmp_path, topology):
+    # Whether a value this close to the address space fits is up to the allocator, so the run ends
+    # with the queue type rejected or with the reader's message, never with a signal.
     name = SIMULATOR_FABRIC_FILE[topology][1]
     for length in (8 << 20, 24 << 20, 32 << 20):
-        declaration = b"GpusPerServer 4\nGpusPerServer " + b"0" * length + b"8\n"
+        declaration = STATES_EIGHT + b"OcsQueueType " + b"x" * length + b"\n"
         _, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, declaration, 8, "sender_gpu")
         run = load_in_the_simulator(tmp_path, topology, fabric)
-        if run.returncode == 0:
-            assert re.search(r"topo loaded: .*\bgpus_per_server=8\b", run.stdout)
-        else:
-            assert length > 8 << 20 and run.returncode == 1 and "topo loaded" not in run.stdout
-            assert [line for line in run.stderr.splitlines() if line.startswith(f"{name} config: ")]
+        assert run.returncode == 1 and "topo loaded" not in run.stdout
+        assert [line for line in run.stderr.splitlines() if line.startswith(f"{name} config: ")]
 
 
 @needs_simulator
