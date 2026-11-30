@@ -1,5 +1,6 @@
 // -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
 #include "connection_matrix.h"
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
 #include <iostream>
@@ -630,7 +631,7 @@ bool ConnectionMatrix::save(FILE* f){
         return false;
 
     for (uint32_t i = 0; i < conns->size(); i++){
-        if (fprintf(f,"%u->%u start %f size %u\n", conns->at(i)->src, conns->at(i)->dst,
+        if (fprintf(f,"%u->%u start %f size %" PRIu64 "\n", conns->at(i)->src, conns->at(i)->dst,
                     timeAsUs(conns->at(i)->start), conns->at(i)->size) < 0)
             return false;
     }
@@ -756,8 +757,17 @@ bool ConnectionMatrix::load(istream& file){
                     double start = stof(tokens[i]);
                     c->start = start; // start is in picoseconds already
                 } else if (tokens[i] == "size") {
-                    i++;
-                    c->size = stoi(tokens[i]);
+                    if (++i == tokens.size()) {
+                        cerr << "Missing flow size at line " << linecount << endl;
+                        exit(1);
+                    }
+                    istringstream bytes(tokens[i]);
+                    bytes >> ws;
+                    if (bytes.peek() == '-' || !(bytes >> c->size) || !(bytes >> ws).eof()) {
+                        cerr << "Flow size must be an unsigned 64-bit byte count at line "
+                             << linecount << ": " << tokens[i] << endl;
+                        exit(1);
+                    }
                 } else if (tokens[i] == "id") {
                     i++;
                     c->flowid = stoi(tokens[i]);

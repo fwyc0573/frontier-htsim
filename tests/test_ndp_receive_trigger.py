@@ -52,6 +52,29 @@ CHAIN = [
 
 
 @needs_simulator
+def test_native_senders_read_back_wide_flow_sizes_and_fire_the_barrier(tmp_path):
+    # NDP reports cumulative ACKs in whole packets. Align sizes so the logged counts are exact.
+    mtu = 9216
+    sizes = [(threshold // mtu + 1) * mtu for threshold in (2**31, 2**32)]
+    finished, out = run(tmp_path, ["Nodes 16", "Connections 2", "Triggers 1",
+        f"0->8 id 1 start 0 size {sizes[0]} send_done_trigger 1",
+        f"8->0 id 2 trigger 1 size {sizes[1]}\r", "trigger id 1 barrier count 1"], end_us=400_000)
+    acknowledged = re.findall(r"flow_id (\d+) finished at \S+ total bytes (\d+)", out)
+    assert acknowledged == [(str(i), str(size)) for i, size in enumerate(sizes, 1)]
+    started = {m.group(1): float(m.group(2)) for m in STARTED.finditer(out)}
+    assert out.count("Trigger 1 fired") == 1
+    assert started["ndp_8_0"] == finished[1] < finished[2]
+
+
+@needs_simulator
+@pytest.mark.parametrize("size", [str(1 << 64), "-1", "123oops"])
+def test_native_reader_rejects_invalid_unsigned_flow_sizes(tmp_path, size):
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        run(tmp_path, ["Nodes 16", "Connections 1", f"0->8 id 1 start 0 size {size}"])
+    assert f"unsigned 64-bit byte count at line 3: {size}" in exc.value.stderr
+
+
+@needs_simulator
 def test_a_receive_completion_fires_its_trigger_once_and_starts_the_next_flow(tmp_path):
     finished, out = run(tmp_path, CHAIN)
     assert out.count("Trigger 1 fired") == 1

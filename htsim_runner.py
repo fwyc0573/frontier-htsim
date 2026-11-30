@@ -34,7 +34,7 @@ MAKE_DIR = REPO_ROOT / "sim"
 
 sys.path.insert(0, str(REPO_ROOT / "python"))
 from collective_sim_core.layout import pairwise_transfers
-from collective_sim_core.schema import validate_all_to_allv
+from collective_sim_core.schema import unique_dims, validate_all_to_allv, validate_all_to_allv_schedule
 
 DIM_TP = "TP"
 DIM_CP = "CP"
@@ -154,6 +154,10 @@ class CollectiveSpec:
     # - "pairwise_same_ep": 1->1 traffic: for e in [0,train_gpus), send (train_pod,e)->(gen_pod,e).
     t2g_mode: str = "grouped"
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
+        object.__setattr__(self, "placement_order", unique_dims(self.placement_order))
+
 
 def _parse_dim_list(s: str) -> Tuple[str, ...]:
     parts = [p.strip().upper() for p in s.replace(",", " ").split() if p.strip()]
@@ -162,11 +166,7 @@ def _parse_dim_list(s: str) -> Tuple[str, ...]:
     for p in parts:
         if p not in KNOWN_DIMS:
             raise ValueError(f"unknown dim {p!r}, must be one of {KNOWN_DIMS}")
-    out: list[str] = []
-    for p in parts:
-        if p not in out:
-            out.append(p)
-    return tuple(out)
+    return tuple(parts)
 
 
 def _parse_rank_list(raw: Any) -> Tuple[int, ...]:
@@ -457,7 +457,7 @@ def _emit_nccl_pairwise(group, node_to_server, payload, flows, triggers):
     by_server = _group_by_server(group, node_to_server)
     servers = [by_server[s] for s in sorted(by_server)]
     width = len(servers[0])
-    matrix = isinstance(payload, (list, tuple))
+    matrix = isinstance(payload, Sequence)
     if any(len(ranks) != width for ranks in servers):
         if matrix:
             raise ValueError("nccl_pairwise all-to-allv needs the same number of participants on each server")
@@ -723,7 +723,7 @@ def _collective_flows(
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
     if spec.participant_ranks:
         participant_ranks = tuple(int(rank) for rank in spec.participant_ranks)
-        if len(participant_ranks) < 2 and not isinstance(tensor_bytes, (list, tuple)):
+        if len(participant_ranks) < 2 and not isinstance(tensor_bytes, Sequence):
             raise ValueError("collective.participant_ranks must contain at least 2 ranks")
         if any(rank < 0 or rank >= nodes for rank in participant_ranks):
             raise ValueError(
@@ -734,7 +734,8 @@ def _collective_flows(
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
     if not isinstance(tensor_bytes, (int, float)):
-        validate_all_to_allv(tensor_bytes, len(groups[0]), spec.collective_type, spec.alltoall_model)
+        validate_all_to_allv(tensor_bytes, len(groups[0]))
+        validate_all_to_allv_schedule(spec.collective_type, spec.alltoall_model)
     if spec.plan is not None:
         if spec.collective_type != "plan" or tensor_bytes != 0 or spec.participant_ranks:
             raise ValueError("Plan cannot use scalar payload/participant override")
@@ -750,7 +751,7 @@ def _collective_flows(
             # An empty all-to-all still synchronizes every pair, so it sends the
             # same one byte per peer as any payload of at most n bytes. htsim reads
             # a zero flow size as an unbounded flow.
-            payload = (tensor_bytes if isinstance(tensor_bytes, (list, tuple))
+            payload = (tensor_bytes if isinstance(tensor_bytes, Sequence)
                        else max((tensor_bytes + n - 1) // n, 1))
             if spec.alltoall_model == "nccl_pairwise":
                 _emit_nccl_pairwise(g, node_to_server, payload, flows, triggers)
@@ -2368,7 +2369,7 @@ def run_htsim(
     metrics: Dict[str, float] = {}
     if makespan_s > 0:
         # Per-rank “effective” (legacy): tensor_bytes per rank / makespan
-        if not isinstance(tensor_bytes, (list, tuple)):
+        if not isinstance(tensor_bytes, Sequence):
             metrics["effective_GBps"] = (tensor_bytes / makespan_s) / 1e9
 
         # Correct onwire throughput computed from tm.cm:

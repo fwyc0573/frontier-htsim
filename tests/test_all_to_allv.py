@@ -1,4 +1,5 @@
 """NCCL pairwise All-to-Allv: byte matrices, sparse rounds and completed CPU timings."""
+from collections import UserList
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -36,6 +37,7 @@ def price(out, payload, **kwargs):
 @pytest.mark.parametrize('matrix,error', [({'0': [0]}, 'square byte matrix'), ([], 'one row per participant'), (uniform(3, 1), 'participant'),
     ([0] * 4, 'row 0'), ([[0, 1, 2]] * 4, 'row 0'), ([[0, -1, 2, 3]] * 4, 'non-negative integer'),
     ([[0, 1.0, 2, 3]] * 4, 'non-negative integer'), ([[0, True, 2, 3]] * 4, 'non-negative integer'),
+    ([[0, 1 << 64, 2, 3]] * 4, 'unsigned 64-bit'),
     ([[0, '1', 2, 3]] * 4, 'non-negative integer'), ([[1, 2, 3, 4]] * 4, 'diagonal')])
 def test_invalid_matrix_rejected_by_scenario_and_flow_generator(tmp_path, matrix, error):
     with pytest.raises(ValueError, match=error):
@@ -51,6 +53,16 @@ def test_invalid_matrix_rejected_by_scenario_and_flow_generator(tmp_path, matrix
 def test_matrix_only_has_one_schedule(tmp_path, kind, model):
     with pytest.raises(ValueError, match='alltoall.*nccl_pairwise'):
         scenario(tmp_path, uniform(4, 1), kind=kind, alltoall_model=model).to_runner_spec()
+
+
+def test_direct_runner_spec_counts_a_repeated_domain_dimension_once():
+    spec = CollectiveSpec('alltoall', ('EP', 'EP'), ('EP',), True, alltoall_model='nccl_pairwise')
+    matrix = UserList(UserList(row) for row in uniform(4, 2))
+    flows, barriers = _collective_flows(spec=spec, nodes=4, servers=2, gpus_per_server=2, tp=1, cp=1,
+                                        dp=1, ep=4, tensor_bytes=matrix, seed=1)
+    assert sorted((f.src, f.dst, f.size) for f in flows) == [
+        (src, dst, 2) for src in range(4) for dst in range(4) if src // 2 != dst // 2]
+    assert barriers == [TriggerDef(1, 'barrier', 4)]
 
 
 def test_sparse_rounds_use_group_indices_and_only_wait_for_present_pairs():
@@ -70,16 +82,47 @@ def test_sparse_rounds_use_group_indices_and_only_wait_for_present_pairs():
 
 
 @needs_binary
-@pytest.mark.parametrize('scalar', [0, 32767, 32768])
-def test_uniform_network_time_and_serialized_flows_are_identical(tmp_path, scalar):
+@pytest.mark.parametrize('scalar', [0, 5, 8, 32767, 32768])
+def test_uniform_network_flows_and_time_are_exact_combined_time_requires_matching_local_bytes(tmp_path, scalar):
+    """Within native range on balanced placements, matching effective peer bytes gives identical network
+    flows and time. Combined times agree to floating-point precision when local traffic also matches.
+    Scalars 5 and 8 both send 2 bytes per peer here, but only 8 matches the matrix's local traffic.
+    """
     pair_bytes = max(1, (scalar + 3) // 4)
-    old = price(tmp_path / 'scalar', scalar)
-    new = price(tmp_path / 'matrix', uniform(4, pair_bytes))
+    old = price(tmp_path / 'scalar', scalar, intra_server_combine_rule='sum')
+    new = price(tmp_path / 'matrix', uniform(4, pair_bytes), intra_server_combine_rule='sum')
     assert (tmp_path / 'matrix/tm.cm').read_bytes() == (tmp_path / 'scalar/tm.cm').read_bytes()
     assert new['breakdown']['network_ms'] == old['breakdown']['network_ms'] > 0
-    assert new['predicted_time_ms'] == old['predicted_time_ms']
     if scalar == 4 * pair_bytes:
-        assert new['breakdown'] == old['breakdown']
+        assert new['predicted_time_ms'] == pytest.approx(old['predicted_time_ms'], rel=1e-14, abs=0)
+
+
+@needs_binary
+def test_matching_local_bytes_can_round_differently_in_a_sum(tmp_path):
+    def predict(label, payload):
+        sc = scenario(tmp_path / label, payload, n=24, gpus=8, intra_server_combine_rule='sum')
+        intra = replace(sc.intra_server, nvlink_one_way_bw_GBps=1e-5, nvlink_efficiency=1.0)
+        return predict_collective_time(replace(sc, intra_server=intra), repo_root=REPO)
+
+    old, new = predict('scalar', 216), predict('matrix', uniform(24, 9))
+    assert (tmp_path / 'matrix/tm.cm').read_bytes() == (tmp_path / 'scalar/tm.cm').read_bytes()
+    assert new['breakdown']['network_ms'] == old['breakdown']['network_ms'] > 0
+    assert new['assumptions']['estimated_bytes_per_rank'] == 63
+    assert new['predicted_time_ms'] == pytest.approx(old['predicted_time_ms'], rel=1e-14, abs=0)
+
+
+@needs_binary
+def test_repeated_domain_dimension_preserves_scalar_breakdown_and_four_rank_matrix(tmp_path):
+    repeated = dict(domain_dims=['EP', 'EP'], intra_server_combine_rule='sum')
+    scalar = price(tmp_path / 'scalar', 8, **repeated)
+    assert scalar['breakdown'] == {'network_ms': 0.0117018, 'raw_network_ms': 0.0117018,
+                                   'intra_server_ms': 0.0005000055555555556,
+                                   'combined_ms': 0.012201805555555556, 'combine_rule': 'sum'}
+    matrix = UserList(UserList(row) for row in uniform(4, 2))
+    a = price(tmp_path / 'duplicate', matrix, **repeated)
+    b = price(tmp_path / 'single', matrix, intra_server_combine_rule='sum')
+    assert a['breakdown'] == b['breakdown']
+    assert (tmp_path / 'duplicate/tm.cm').read_bytes() == (tmp_path / 'single/tm.cm').read_bytes()
 
 
 @needs_binary
@@ -99,7 +142,8 @@ def test_local_and_network_use_the_same_implicit_multidimensional_group(tmp_path
     # TP is physically innermost, but EP is the first domain dim: group [0, 2, 1, 3].
     matrix = uniform(4, 0)
     matrix[0][1], matrix[1][3] = 500, 300  # 0->2 crosses servers, 2->3 stays local
-    sc = scenario(tmp_path, matrix, domain_dims=['EP', 'TP'], placement_order=['TP', 'EP'])
+    sc = scenario(tmp_path, matrix, domain_dims=['EP', 'TP', 'EP'], placement_order=['TP', 'EP'])
+    assert sc.collective.domain_dims == ('EP', 'TP')
     sc = replace(sc, parallelism=replace(sc.parallelism, tp=2, ep=2))
     result = predict_collective_time(sc, repo_root=REPO)
     assert result['assumptions']['estimated_bytes_per_rank'] == 300

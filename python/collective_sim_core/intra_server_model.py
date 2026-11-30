@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Sequence, Tuple
 
 from .layout import (
     compute_g_in_group as _layout_compute_g,
@@ -133,7 +133,7 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
             "note": "htsim times the intra-server hops inside the cross-server nccl_ring chain",
         }
 
-    if isinstance(scenario.collective.tensor_bytes, (list, tuple)):
+    if isinstance(scenario.collective.tensor_bytes, Sequence):
         steps, bytes_per_rank = _local_all_to_allv(scenario)
     else:
         steps = _estimate_steps(scenario)

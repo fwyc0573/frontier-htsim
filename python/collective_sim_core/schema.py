@@ -12,6 +12,11 @@ IntraServerModel = str
 CombineRule = str
 SUPPORTED_TOPOLOGY_KINDS = ("rail", "rail3", "fattree", "fattree3")
 RAIL_SELECTIONS = ("sender_gpu", "receiver_gpu")
+MAX_FLOW_BYTES = (1 << 64) - 1  # connection::size and NdpSrc::set_flowsize
+
+
+def unique_dims(dims: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(dims))
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,10 @@ class CollectiveConfig:
     participant_ranks: Optional[Tuple[int, ...]] = None
     plan: Optional[Dict[str, Any]] = None
     local_parameters: Optional[Dict[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        if self.domain_dims is not None:
+            object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
 
 
 @dataclass(frozen=True)
@@ -260,7 +269,11 @@ class Scenario:
         else:
             ranks = self.collective.participant_ranks
             n = len(ranks) if ranks is not None else prod(_dim_sizes[d] for d in self.collective.domain_dims)
-            validate_all_to_allv(self.collective.tensor_bytes, n, self.collective.kind, self.collective.alltoall_model)
+            validate_all_to_allv(self.collective.tensor_bytes, n)
+            validate_all_to_allv_schedule(self.collective.kind, self.collective.alltoall_model)
+            if self.intra_server.model == "legacy_fabric" and not self.collective.exclude_intra_server:
+                raise ValueError("all-to-allv with legacy_fabric requires exclude_intra_server=True: "
+                                 "the matrix schedule sends only cross-server flows")
         _order_set = set(self.collective.placement_order)
         for dim, size in _dim_sizes.items():
             if size > 1 and dim not in _order_set:
@@ -330,7 +343,8 @@ class Scenario:
             "collective": {
                 **({"plan": self.collective.plan} if self.collective.plan is not None else {}),
                 "type": self.collective.kind,
-                "tensor_bytes": self.collective.tensor_bytes,
+                "tensor_bytes": ([list(row) for row in self.collective.tensor_bytes]
+                                 if isinstance(self.collective.tensor_bytes, Sequence) else self.collective.tensor_bytes),
                 "domain_dims": list(self.collective.domain_dims or ()),
                 "placement_order": list(self.collective.placement_order or ()),
                 "exclude_intra_server": self.collective.exclude_intra_server,
@@ -459,18 +473,24 @@ def validate_rail_selection(rail_selection: Any) -> None:
             f"network.rail_selection must be one of {'|'.join(RAIL_SELECTIONS)}, got {rail_selection!r}")
 
 
-def validate_all_to_allv(matrix, participants: int, kind: str, model: str) -> None:
-    """A byte matrix is in group order, independently of the ranks' physical placement."""
+def validate_all_to_allv_schedule(kind: str, model: str) -> None:
     if kind != "alltoall" or model != "nccl_pairwise":
         raise ValueError("a byte matrix requires collective kind 'alltoall' and schedule 'nccl_pairwise'")
-    if not isinstance(matrix, (list, tuple)) or len(matrix) != participants or not matrix:
-        raise ValueError(f"all-to-allv requires a square byte matrix with one row per participant ({participants})")
+
+
+def validate_all_to_allv(matrix: Sequence[Sequence[int]], participants: int | None = None) -> None:
+    """A byte matrix is in group order, independently of the ranks' physical placement."""
+    if not isinstance(matrix, Sequence) or not matrix or (participants is not None and len(matrix) != participants):
+        raise ValueError("all-to-allv requires a nonempty square byte matrix with one row per participant")
+    participants = len(matrix)
     for src, row in enumerate(matrix):
-        if not isinstance(row, (list, tuple)) or len(row) != participants:
+        if not isinstance(row, Sequence) or len(row) != participants:
             raise ValueError(f"all-to-allv row {src} must have {participants} entries (square byte matrix)")
         for dst, size in enumerate(row):
             if type(size) is not int or size < 0:
                 raise ValueError(f"all-to-allv bytes[{src}][{dst}] must be a non-negative integer, got {size!r}")
+            if size > MAX_FLOW_BYTES:
+                raise ValueError(f"all-to-allv bytes[{src}][{dst}] exceeds the unsigned 64-bit flow size: {size}")
         if row[src] != 0:
             raise ValueError(f"all-to-allv diagonal bytes[{src}][{src}] must be zero")
 

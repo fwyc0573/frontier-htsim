@@ -14,7 +14,8 @@
 #define NO_START ((simtime_picosec)0xffffffffffffffff)
 
 struct connection{
-    int src, dst, size;
+    int src, dst;
+    uint64_t size;
     flowid_t flowid; 
     triggerid_t send_start_trigger = 0;  // activated when the flow starts sending
     triggerid_t send_done_trigger;
