@@ -10,9 +10,16 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import htsim_runner as runner
-from collective_sim_core import Scenario, predict_collective_time
+from collective_sim_core import (
+    Scenario,
+    get_scenario_profile_builder,
+    predict_collective_time,
+    scenario_profile_h200_rail,
+    scenario_profile_h800_rail,
+)
 from collective_sim_core.allgather_plan import channel_work, plan_allgather
-from collective_sim_core.scenario_profiles import ring_allgather_record
+from collective_sim_core.scenario_profiles import _RING_ALLGATHER_RECORDS, ring_allgather_record
+from collective_sim_core.schema import CollectiveConfig, NetworkConfig, ParallelismConfig, RunnerConfig
 
 
 def data(payload, n=16, servers=2, profile='h200_rail', **collective):
@@ -117,14 +124,18 @@ def test_one_plan_bound_and_flat_serialization(payload):
     assert type(spec['collective']['tensor_bytes']) is list
 
 
-@pytest.mark.parametrize('n,servers,profile,speed,source,overrides', [
-    (16,2,'h200_rail',None,'tuning_record',[]), (16,2,'h200_rail',400000,'tuning_record',[]),
-    (16,2,'h200_rail',200000,'tuning_record',['network.linkspeed_mbps']),
-    (8,1,'h200_rail',None,'ll_only',[]), (16,2,None,None,'ll_only',[]), (16,2,'h800_rail',None,'ll_only',[])])
-def test_profile_and_effective_overrides(n, servers, profile, speed, source, overrides):
+@pytest.mark.parametrize('n,servers,profile,network_override,source,overrides', [
+    (16,2,'h200_rail',None,'tuning_record',[]),
+    (16,2,'h200_rail',{'linkspeed_mbps':400000},'tuning_record',[]),
+    (16,2,'h200_rail',{'linkspeed_mbps':200000},'tuning_record',['network.cwnd','network.linkspeed_mbps']),
+    (16,2,'h200_rail',{'linkspeed_mbps':200000,'cwnd':64},'tuning_record',['network.linkspeed_mbps']),
+    (8,1,'h200_rail',None,'ll_only',[]),
+    (16,2,None,None,'ll_only',[]),
+    (16,2,'h800_rail',None,'ll_only',[])])
+def test_profile_and_effective_overrides(n, servers, profile, network_override, source, overrides):
     source_data = data([1,2], n, servers, profile)
-    if speed:
-        source_data['network'] = {'linkspeed_mbps':speed}
+    if network_override:
+        source_data['network'] = network_override
     sc = Scenario.from_dict(source_data)
     spec = sc.to_runner_spec()['collective']
     assert sc.allgather_group_diagnostics() == dict(protocol_source=source, overridden_hardware_fields=overrides)
@@ -247,3 +258,151 @@ def test_one_server_legacy_price_is_the_completed_flow_makespan(tmp_path):
         assert result['predicted_time_ms'] == raw['makespan_us'] / 1000 > 0
         results.append(((out/'tm.cm').read_bytes(), result['predicted_time_ms']))
     assert results[1] == results[2] and results[0] != results[1]
+
+
+def _run_cli(spec_dict, extra_args, tmp_path, label, capsys):
+    spec_path = tmp_path / f'{label}.json'
+    out_dir = tmp_path / f'out_{label}'
+    spec_path.write_text(json.dumps(spec_dict))
+    rc = runner.main(['--spec', str(spec_path), '--no-build', '--out-dir', str(out_dir),
+                      '--stop-on-finished', *extra_args])
+    captured = capsys.readouterr()
+    return rc, out_dir, captured.out, captured.err
+
+
+def test_tuning_record_registry_is_isolated_from_spec_and_caller_mutation():
+    sc = Scenario.from_dict(data([163840, 480, 960], 16, 2, 'h200_rail'))
+    expected = {'LL': (23.3, 41.6), 'LL128': (0, 0), 'Simple': (70.0, 204.8)}
+    assert sc.ring_tuning_record == expected
+    spec = sc.to_runner_spec()
+    spec['collective']['ring_tuning_record']['Simple'] = [0, 0]
+    spec['collective']['ring_tuning_record']['LL'][0] = 999.0
+    fetched = ring_allgather_record('h200_rail', 16, 2, 16)
+    fetched['Simple'] = (0, 0)
+    with pytest.raises(TypeError):
+        _RING_ALLGATHER_RECORDS['h200_rail'][(16, 2, 16)]['Simple'] = (0, 0)
+
+    fresh = Scenario.from_dict(data([163840, 480, 960], 16, 2, 'h200_rail'))
+    assert sc.ring_tuning_record == expected
+    assert fresh.ring_tuning_record == expected
+    assert limits(plan_allgather([163840, 480, 960], 16, 16, fresh.ring_tuning_record)) == [
+        ('LL', 0, 0), ('LL', 0, 0), ('Simple', 0, 13),
+    ]
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('n,servers', [(16, 2), (32, 4)])
+def test_named_profile_builders_match_from_dict_on_h200_and_keep_h800_ll_only(tmp_path, n, servers):
+    sizes = [163840, 480, 960]
+    coll = CollectiveConfig(kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+                            placement_order=('EP',), allgather_model='nccl_ring', nchannels=16)
+    par = ParallelismConfig(ep=n)
+    from_dict_sc = Scenario.from_dict(dict(data(sizes, n, servers, 'h200_rail'),
+                                           runner={'out_dir': str(tmp_path / 'dict'), 'stop_on_finished': True}))
+    direct_sc = scenario_profile_h200_rail(servers=servers, collective=coll, parallelism=par,
+                                           runner=RunnerConfig(out_dir=str(tmp_path / 'direct'), stop_on_finished=True))
+    reg_sc = get_scenario_profile_builder('h200_rail')(
+        servers=servers, collective=coll, parallelism=par,
+        runner=RunnerConfig(out_dir=str(tmp_path / 'registry'), stop_on_finished=True))
+    assert direct_sc.ring_tuning_record == reg_sc.ring_tuning_record == from_dict_sc.ring_tuning_record
+    assert direct_sc.allgather_group_diagnostics() == reg_sc.allgather_group_diagnostics() == from_dict_sc.allgather_group_diagnostics()
+    assert direct_sc.allgather_group_diagnostics() == {'protocol_source': 'tuning_record', 'overridden_hardware_fields': []}
+
+    outs = [predict_collective_time(sc) for sc in (from_dict_sc, direct_sc, reg_sc)]
+    tms = [(tmp_path / label / 'tm.cm').read_bytes() for label in ('dict', 'direct', 'registry')]
+    assert tms[0] == tms[1] == tms[2]
+    assert outs[0]['predicted_time_ms'] == outs[1]['predicted_time_ms'] == outs[2]['predicted_time_ms']
+    assert outs[0]['assumptions']['protocol_source'] == outs[1]['assumptions']['protocol_source'] == 'tuning_record'
+
+    h800_sc = scenario_profile_h800_rail(servers=servers, collective=coll, parallelism=par)
+    assert h800_sc.ring_tuning_record is None
+    assert h800_sc.allgather_group_diagnostics() == {'protocol_source': 'll_only', 'overridden_hardware_fields': []}
+
+    overridden = scenario_profile_h200_rail(
+        servers=servers, collective=coll, parallelism=par,
+        network=NetworkConfig(linkspeed_mbps=200_000, rail_selection='receiver_gpu'))
+    assert overridden.allgather_group_diagnostics() == {
+        'protocol_source': 'tuning_record',
+        'overridden_hardware_fields': ['network.cwnd', 'network.linkspeed_mbps'],
+    }
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_cli_overrides_resolve_effective_communicator_and_hardware_diagnostics(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    stock_c16 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    stock_c8 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=8)).to_runner_spec()
+    direct_one_srv = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16,
+                                             participant_ranks=list(range(8)))).to_runner_spec()
+    direct_one_srv_legacy = Scenario.from_dict(dict(
+        data(sizes, 16, 2, 'h200_rail', nchannels=16, participant_ranks=list(range(8)), exclude_intra_server=False),
+        intra_server={'model': 'legacy_fabric'},
+    )).to_runner_spec()
+    stock_c16_legacy = Scenario.from_dict(dict(
+        data(sizes, 16, 2, 'h200_rail', nchannels=16, exclude_intra_server=False),
+        intra_server={'model': 'legacy_fabric'},
+    )).to_runner_spec()
+    direct_200g_cwnd64 = Scenario.from_dict(dict(data(sizes, 16, 2, 'h200_rail', nchannels=16),
+                                                 network={'linkspeed_mbps': 200_000, 'cwnd': 64})).to_runner_spec()
+    direct_200g_cwnd32 = Scenario.from_dict(dict(data(sizes, 16, 2, 'h200_rail', nchannels=16),
+                                                 network={'linkspeed_mbps': 200_000})).to_runner_spec()
+
+    pairs = [
+        ('c8_direct', stock_c8, [], 'c16_to_c8', stock_c16, ['--nchannels', '8'], 'll_only', []),
+        ('c16_direct', stock_c16, [], 'c8_to_c16', stock_c8, ['--nchannels', '16'], 'tuning_record', []),
+        ('one_srv_direct', direct_one_srv, [], 'one_srv_cli', stock_c16,
+         ['--participant-ranks', '0,1,2,3,4,5,6,7'], 'll_only', []),
+        ('one_srv_leg_direct', direct_one_srv_legacy, [], 'one_srv_leg_cli', stock_c16_legacy,
+         ['--participant-ranks', '0,1,2,3,4,5,6,7'], 'll_only', ['intra_server.model']),
+        ('hw_cwnd64_direct', direct_200g_cwnd64, [], 'hw_cwnd64_cli', stock_c16,
+         ['--linkspeed-mbps', '200000'], 'tuning_record', ['network.linkspeed_mbps']),
+        ('hw_cwnd32_direct', direct_200g_cwnd32, [], 'hw_cwnd32_cli', stock_c16,
+         ['--linkspeed-mbps', '200000', '--cwnd', '32'], 'tuning_record', ['network.cwnd', 'network.linkspeed_mbps']),
+    ]
+    for d_label, d_spec, d_args, o_label, o_spec, o_args, exp_proto, exp_overrides in pairs:
+        rc_d, out_d, stdout_d, _ = _run_cli(d_spec, d_args, tmp_path, d_label, capsys)
+        rc_o, out_o, stdout_o, _ = _run_cli(o_spec, o_args, tmp_path, o_label, capsys)
+        assert rc_d == 0 and rc_o == 0
+        res_d, res_o = json.loads(stdout_d), json.loads(stdout_o)
+        assert res_d['protocol_source'] == res_o['protocol_source'] == exp_proto
+        assert res_d['overridden_hardware_fields'] == res_o['overridden_hardware_fields'] == exp_overrides
+        assert res_d['finished_flows'] == res_o['finished_flows'] == res_d['expected_flows'] > 0
+        assert res_d['makespan_us'] == res_o['makespan_us']
+        assert (out_d / 'tm.cm').read_bytes() == (out_o / 'tm.cm').read_bytes()
+
+    # Spec carrying a tuning record without scenario_profile rejects binding/hardware overrides before output.
+    profileless = dict(stock_c16)
+    profileless.pop('scenario_profile')
+    for idx, bad_args in enumerate((['--nchannels', '8'], ['--participant-ranks', '0,1,2,3,4,5,6,7'],
+                                    ['--linkspeed-mbps', '200000'])):
+        rc, out_bad, _, err = _run_cli(profileless, bad_args, tmp_path, f'profileless_{idx}', capsys)
+        assert rc == 2 and not out_bad.exists() and 'scenario_profile' in err
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_scalar_and_singleton_nchannels_zero_preserve_spec_channels_while_group_rejects(tmp_path, capsys):
+    scalar_spec = Scenario.from_dict(data(163840, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    singleton_spec = Scenario.from_dict(data([163840], 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    group_spec = Scenario.from_dict(data([163840, 480, 960], 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+
+    rc_base, out_base, stdout_base, _ = _run_cli(scalar_spec, [], tmp_path, 'scalar_base', capsys)
+    rc_zero, out_zero, stdout_zero, _ = _run_cli(scalar_spec, ['--nchannels', '0'], tmp_path, 'scalar_zero', capsys)
+    rc_sing, out_sing, stdout_sing, _ = _run_cli(singleton_spec, ['--nchannels', '0'], tmp_path, 'sing_zero', capsys)
+    assert rc_base == rc_zero == rc_sing == 0
+    res_base, res_zero, res_sing = map(json.loads, (stdout_base, stdout_zero, stdout_sing))
+    assert res_base['finished_flows'] == res_zero['finished_flows'] == res_sing['finished_flows'] == 3840
+    assert res_base['makespan_us'] == res_zero['makespan_us'] == res_sing['makespan_us']
+    assert (out_base / 'tm.cm').read_bytes() == (out_zero / 'tm.cm').read_bytes() == (out_sing / 'tm.cm').read_bytes()
+
+    rc_grp, out_grp, _, err_grp = _run_cli(group_spec, ['--nchannels', '0'], tmp_path, 'group_zero', capsys)
+    assert rc_grp == 2 and not out_grp.exists() and '1..64' in err_grp
+
+
+def test_runner_nchannels_help_distinguishes_scalar_and_grouped_payloads(capsys):
+    with pytest.raises(SystemExit) as exc:
+        runner.main(['--help'])
+    assert exc.value.code == 0
+    help_text = ' '.join(capsys.readouterr().out.split()).replace('byte- vector', 'byte-vector')
+    assert 'For scalar payloads, each channel independently carries 1/nchannels of the data.' in help_text
+    assert 'For grouped allgather byte-vector payloads, nchannels is the pool of available channels' in help_text
+    assert 'unused channels carry no traffic' in help_text

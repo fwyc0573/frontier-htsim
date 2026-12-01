@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from typing import Callable, Dict, Tuple
+from dataclasses import asdict
+from types import MappingProxyType
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
+from .layout import first_domain_group
 from .schema import (
     ClusterConfig,
     CollectiveConfig,
@@ -11,6 +14,9 @@ from .schema import (
     RunnerConfig,
     Scenario,
     TopologyConfig,
+    copy_ring_tuning_record,
+    diff_hardware_fields,
+    is_byte_vector,
 )
 
 ScenarioProfileBuilder = Callable[..., Scenario]
@@ -187,6 +193,9 @@ def scenario_template(
     network: NetworkConfig | None = None,
     runner: RunnerConfig | None = None,
     intra_server: IntraServerConfig | None = None,
+    scenario_profile: Optional[str] = None,
+    ring_tuning_record: Optional[Mapping[str, Sequence[float]]] = None,
+    overridden_hardware_fields: Sequence[str] = (),
 ) -> Scenario:
     """
     Build a Scenario from reusable config templates.
@@ -199,6 +208,51 @@ def scenario_template(
         network=network or NetworkConfig(),
         runner=runner or RunnerConfig(),
         intra_server=intra_server or IntraServerConfig(),
+        scenario_profile=scenario_profile,
+        ring_tuning_record=copy_ring_tuning_record(ring_tuning_record),
+        overridden_hardware_fields=tuple(overridden_hardware_fields),
+    )
+
+
+def _named_profile_scenario(
+    profile_name: str,
+    *,
+    cluster: ClusterConfig,
+    topology: TopologyConfig,
+    collective: CollectiveConfig,
+    parallelism: ParallelismConfig,
+    stock_network: NetworkConfig,
+    network: NetworkConfig | None,
+    runner: RunnerConfig | None,
+    intra_server: IntraServerConfig,
+    stock_topology: TopologyConfig | None = None,
+) -> Scenario:
+    eff_network = network or stock_network
+    record = resolve_ring_tuning_record(
+        profile_name,
+        gpus_per_server=cluster.gpus_per_server,
+        collective=collective,
+        parallelism=parallelism,
+    )
+    overrides = diff_hardware_fields(
+        topology=topology,
+        network=eff_network,
+        intra_server=intra_server,
+        stock_topology=stock_topology or topology,
+        stock_network=stock_network,
+        stock_intra_server=intra_server,
+    )
+    return scenario_template(
+        cluster=cluster,
+        topology=topology,
+        collective=collective,
+        parallelism=parallelism,
+        network=eff_network,
+        runner=runner,
+        intra_server=intra_server,
+        scenario_profile=profile_name,
+        ring_tuning_record=record,
+        overridden_hardware_fields=overrides,
     )
 
 
@@ -213,11 +267,13 @@ def scenario_profile_h100_rail(
     """Scenario profile: H100 8-GPU servers + rail-optimized topology + H100 NVLink."""
     cluster = cluster_h100_8gpu(servers)
     topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
-    return scenario_template(
+    return _named_profile_scenario(
+        "h100_rail",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_h100_nvlink(),
@@ -235,19 +291,27 @@ def scenario_profile_h800_fattree(
 ) -> Scenario:
     """Scenario profile: H800 8-GPU servers + fat-tree topology + H800 NVLink."""
     cluster = cluster_h800_8gpu(servers)
-    topology = topology_fat_tree(
+    stock_topology = topology_fat_tree(
+        servers=cluster.servers,
+        gpus_per_server=cluster.gpus_per_server,
+        oversub=2,
+    )
+    topology = stock_topology if oversub == 2 else topology_fat_tree(
         servers=cluster.servers,
         gpus_per_server=cluster.gpus_per_server,
         oversub=oversub,
     )
-    return scenario_template(
+    return _named_profile_scenario(
+        "h800_fattree",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network or network_h800_ib(),
+        stock_network=network_h800_ib(),
+        network=network,
         runner=runner,
         intra_server=intra_h800_nvlink(),
+        stock_topology=stock_topology,
     )
 
 
@@ -262,12 +326,14 @@ def scenario_profile_h800_rail(
     """Scenario profile: H800 8-GPU servers + rail-optimized topology + H800 NVLink."""
     cluster = cluster_h800_8gpu(servers)
     topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
-    return scenario_template(
+    return _named_profile_scenario(
+        "h800_rail",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network or network_h800_ib(),
+        stock_network=network_h800_ib(),
+        network=network,
         runner=runner,
         intra_server=intra_h800_nvlink(),
     )
@@ -284,12 +350,14 @@ def scenario_profile_h200_rail(
     """Scenario profile: H200 8-GPU servers + rail-optimized topology + H200 NVLink."""
     cluster = cluster_h200_8gpu(servers)
     topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
-    return scenario_template(
+    return _named_profile_scenario(
+        "h200_rail",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=network or network_h200_ib(),
+        stock_network=network_h200_ib(),
+        network=network,
         runner=runner,
         intra_server=intra_h200_nvlink(),
     )
@@ -306,19 +374,27 @@ def scenario_profile_h100_fattree(
 ) -> Scenario:
     """Scenario profile: H100 8-GPU servers + fat-tree topology + H100 NVLink."""
     cluster = cluster_h100_8gpu(servers)
-    topology = topology_fat_tree(
+    stock_topology = topology_fat_tree(
+        servers=cluster.servers,
+        gpus_per_server=cluster.gpus_per_server,
+        oversub=2,
+    )
+    topology = stock_topology if oversub == 2 else topology_fat_tree(
         servers=cluster.servers,
         gpus_per_server=cluster.gpus_per_server,
         oversub=oversub,
     )
-    return scenario_template(
+    return _named_profile_scenario(
+        "h100_fattree",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_h100_nvlink(),
+        stock_topology=stock_topology,
     )
 
 
@@ -333,11 +409,13 @@ def scenario_profile_a100_rail(
     """Scenario profile: A100 8-GPU servers + rail-optimized topology + A100 NVLink."""
     cluster = cluster_a100_8gpu(servers)
     topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
-    return scenario_template(
+    return _named_profile_scenario(
+        "a100_rail",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_a100_nvlink(),
@@ -355,19 +433,27 @@ def scenario_profile_a100_fattree(
 ) -> Scenario:
     """Scenario profile: A100 8-GPU servers + fat-tree topology + A100 NVLink."""
     cluster = cluster_a100_8gpu(servers)
-    topology = topology_fat_tree(
+    stock_topology = topology_fat_tree(
+        servers=cluster.servers,
+        gpus_per_server=cluster.gpus_per_server,
+        oversub=2,
+    )
+    topology = stock_topology if oversub == 2 else topology_fat_tree(
         servers=cluster.servers,
         gpus_per_server=cluster.gpus_per_server,
         oversub=oversub,
     )
-    return scenario_template(
+    return _named_profile_scenario(
+        "a100_fattree",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_a100_nvlink(),
+        stock_topology=stock_topology,
     )
 
 
@@ -382,11 +468,13 @@ def scenario_profile_a800_rail(
     """Scenario profile: A800 8-GPU servers + rail-optimized topology + A800 NVLink."""
     cluster = cluster_a800_8gpu(servers)
     topology = topology_rail_optimized(servers=cluster.servers, gpus_per_server=cluster.gpus_per_server)
-    return scenario_template(
+    return _named_profile_scenario(
+        "a800_rail",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_a800_nvlink(),
@@ -404,34 +492,85 @@ def scenario_profile_a800_fattree(
 ) -> Scenario:
     """Scenario profile: A800 8-GPU servers + fat-tree topology + A800 NVLink."""
     cluster = cluster_a800_8gpu(servers)
-    topology = topology_fat_tree(
+    stock_topology = topology_fat_tree(
+        servers=cluster.servers,
+        gpus_per_server=cluster.gpus_per_server,
+        oversub=2,
+    )
+    topology = stock_topology if oversub == 2 else topology_fat_tree(
         servers=cluster.servers,
         gpus_per_server=cluster.gpus_per_server,
         oversub=oversub,
     )
-    return scenario_template(
+    return _named_profile_scenario(
+        "a800_fattree",
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
+        stock_network=NetworkConfig(),
         network=network,
         runner=runner,
         intra_server=intra_a800_nvlink(),
+        stock_topology=stock_topology,
     )
 
 
 # Rank-zero ring all-gather tuning observations from the H200 EP dispatch communicators.
 # Entries are (latency in us, bandwidth in GB/s); zero bandwidth disables a protocol.
-_RING_ALLGATHER_RECORDS = {
-    "h200_rail": {
-        (16, 2, 16): {"LL": (23.3, 41.6), "LL128": (0, 0), "Simple": (70.0, 204.8)},
-        (32, 4, 16): {"LL": (42.7, 21.1), "LL128": (0, 0), "Simple": (145.6, 198.2)},
-    },
-}
+_RING_ALLGATHER_RECORDS = MappingProxyType({
+    "h200_rail": MappingProxyType({
+        (16, 2, 16): MappingProxyType({"LL": (23.3, 41.6), "LL128": (0, 0), "Simple": (70.0, 204.8)}),
+        (32, 4, 16): MappingProxyType({"LL": (42.7, 21.1), "LL128": (0, 0), "Simple": (145.6, 198.2)}),
+    }),
+})
 
 
 def ring_allgather_record(profile, num_ranks, num_servers, nchannels):
-    return _RING_ALLGATHER_RECORDS.get(profile, {}).get((num_ranks, num_servers, nchannels))
+    return copy_ring_tuning_record(_RING_ALLGATHER_RECORDS.get(profile, {}).get((num_ranks, num_servers, nchannels)))
+
+
+def resolve_ring_tuning_record(
+    profile_name: Optional[str],
+    *,
+    gpus_per_server: int,
+    collective: CollectiveConfig,
+    parallelism: ParallelismConfig,
+) -> Optional[Dict[str, Tuple[float, float]]]:
+    """Resolve the recorded ring all-gather tuning table for an effective named-profile group."""
+    if (
+        profile_name is None
+        or collective.kind != "allgather"
+        or collective.allgather_model != "nccl_ring"
+        or not (is_byte_vector(collective.tensor_bytes) and len(collective.tensor_bytes) > 1)
+    ):
+        return None
+    if collective.participant_ranks:
+        ranks = collective.participant_ranks
+    else:
+        valid_dims = {"TP", "CP", "DP", "EP"}
+        if (
+            not collective.domain_dims
+            or not collective.placement_order
+            or not all(d in valid_dims for d in collective.domain_dims)
+            or not all(d in valid_dims for d in collective.placement_order)
+            or len(set(collective.placement_order)) != len(collective.placement_order)
+            or not all(d in collective.placement_order for d in collective.domain_dims)
+        ):
+            return None
+        ranks = first_domain_group(
+            placement_order=collective.placement_order,
+            domain_dims=collective.domain_dims,
+            dim_sizes={k.upper(): v for k, v in asdict(parallelism).items()},
+        )
+    if not ranks or not all(type(r) is int and r >= 0 for r in ranks) or gpus_per_server <= 0:
+        return None
+    return ring_allgather_record(
+        profile_name,
+        len(ranks),
+        len({r // gpus_per_server for r in ranks}),
+        collective.nchannels,
+    )
 
 
 _SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = {

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from math import inf, prod
 import re
 import sys
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 
 CollectiveType = str
@@ -40,6 +40,40 @@ def is_byte_matrix(payload) -> bool:
 def is_byte_vector(payload) -> bool:
     # Callers inspect a normalized payload; mixed and malformed forms never reach pricing.
     return isinstance(payload, (tuple, list)) and not is_byte_matrix(payload)
+
+
+def diff_hardware_fields(
+    *,
+    topology: "TopologyConfig",
+    network: "NetworkConfig",
+    intra_server: "IntraServerConfig",
+    stock_topology: "TopologyConfig",
+    stock_network: "NetworkConfig",
+    stock_intra_server: "IntraServerConfig",
+) -> tuple[str, ...]:
+    """List every effective hardware dataclass field that differs from a stock profile."""
+    diffs = [
+        f"{section}.{f.name}"
+        for section, effective, stock in (
+            ("topology", topology, stock_topology),
+            ("network", network, stock_network),
+            ("intra_server", intra_server, stock_intra_server),
+        )
+        for f in fields(effective)
+        if getattr(effective, f.name) != getattr(stock, f.name)
+    ]
+    return tuple(sorted(diffs))
+
+
+def copy_ring_tuning_record(
+    record: Optional[Mapping[str, Sequence[float]]],
+    *,
+    json_ready: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if record is None:
+        return None
+    seq = list if json_ready else tuple
+    return {str(k): seq(v) for k, v in record.items()}
 
 
 def group_diagnostics(payload, record, overrides):
@@ -303,8 +337,14 @@ class Scenario:
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     intra_server: IntraServerConfig = field(default_factory=IntraServerConfig)
 
+    scenario_profile: Optional[str] = None
     ring_tuning_record: Optional[dict] = None
     overridden_hardware_fields: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.ring_tuning_record is not None:
+            object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
+        object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
 
     def allgather_group_diagnostics(self):
         return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)
@@ -448,6 +488,7 @@ class Scenario:
         diagnostics = self.allgather_group_diagnostics()
         # htsim_runner.py reads `seed` from top-level spec["seed"] (primary path).
         return {
+            **({"scenario_profile": self.scenario_profile} if self.scenario_profile is not None else {}),
             "seed": self.runner.seed,
             "topology": {
                 "type": self.topology.kind,
@@ -482,7 +523,8 @@ class Scenario:
                                  if is_byte_matrix(self.collective.tensor_bytes) else
                                  list(self.collective.tensor_bytes) if is_byte_vector(self.collective.tensor_bytes)
                                  else self.collective.tensor_bytes),
-                **({"ring_tuning_record": self.ring_tuning_record, **diagnostics} if diagnostics else {}),
+                **({"ring_tuning_record": copy_ring_tuning_record(self.ring_tuning_record, json_ready=True),
+                    **diagnostics} if diagnostics else {}),
                 "domain_dims": list(self.collective.domain_dims or ()),
                 "placement_order": list(self.collective.placement_order or ()),
                 "exclude_intra_server": self.collective.exclude_intra_server,
@@ -539,7 +581,7 @@ class Scenario:
         record = None
         if profile_name is not None:
             # A named profile supplies the hardware sections; an explicit field overrides it.
-            from .scenario_profiles import get_scenario_profile_builder, ring_allgather_record
+            from .scenario_profiles import get_scenario_profile_builder, resolve_ring_tuning_record
 
             profile = get_scenario_profile_builder(profile_name)(
                 servers=cluster.servers, collective=collective, parallelism=parallelism
@@ -549,14 +591,12 @@ class Scenario:
                     f"scenario profile {profile_name!r} describes servers with "
                     f"{profile.cluster.gpus_per_server} GPUs; the cluster has {cluster.gpus_per_server}"
                 )
-            if is_byte_vector(collective.tensor_bytes) and len(collective.tensor_bytes) > 1:
-                from .layout import first_domain_group
-
-                ranks = collective.participant_ranks or first_domain_group(
-                    placement_order=collective.placement_order, domain_dims=collective.domain_dims,
-                    dim_sizes={k.upper(): v for k, v in asdict(parallelism).items()})
-                record = ring_allgather_record(profile_name, len(ranks),
-                    len({r // cluster.gpus_per_server for r in ranks}), collective.nchannels)
+            record = resolve_ring_tuning_record(
+                profile_name,
+                gpus_per_server=cluster.gpus_per_server,
+                collective=collective,
+                parallelism=parallelism,
+            )
             if "linkspeed_mbps" in network_raw and "cwnd" not in network_raw:
                 # The profile's window belongs to its own link speed.
                 network_raw["cwnd"] = None
@@ -567,13 +607,22 @@ class Scenario:
         network = NetworkConfig(**network_raw)
         runner = RunnerConfig(**data.get("runner", {}))
         intra_server = IntraServerConfig(**intra_server_raw)
-        overrides = tuple(sorted(
-            f"{section}.{key}" for section, effective in (("topology", topology), ("network", network),
-                                                          ("intra_server", intra_server))
-            for key in data.get(section, {}) if getattr(effective, key) != getattr(getattr(profile, section), key)
-        )) if profile_name is not None else ()
+        overrides = (
+            diff_hardware_fields(
+                topology=topology,
+                network=network,
+                intra_server=intra_server,
+                stock_topology=profile.topology,
+                stock_network=profile.network,
+                stock_intra_server=profile.intra_server,
+            )
+            if profile_name is not None
+            else ()
+        )
         return Scenario(
-            ring_tuning_record=record, overridden_hardware_fields=overrides,
+            scenario_profile=profile_name,
+            ring_tuning_record=record,
+            overridden_hardware_fields=overrides,
             cluster=cluster,
             parallelism=parallelism,
             topology=topology,
