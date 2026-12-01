@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from math import inf, prod
-from numbers import Real
-from operator import index
 import re
 import sys
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -35,34 +33,49 @@ def is_byte_matrix(payload) -> bool:
     return isinstance(payload, Sequence)
 
 
+def _number_kind(value) -> Optional[str]:
+    """`"i"` for a Python int or a NumPy integer scalar, `"f"` for a Python or NumPy float, else None.
+
+    The list is closed: a bool, a duration, a tensor or any other number-like type names no rank
+    and counts no bytes, although several of them convert through `int()` or `__index__`.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return "i"
+    if isinstance(value, float):
+        return "f"
+    if getattr(value, "ndim", None) != 0:
+        return None
+    return {"i": "i", "u": "i", "f": "f"}.get(getattr(getattr(value, "dtype", None), "kind", None))
+
+
 def normalize_tensor_bytes(payload):
     if is_byte_matrix(payload):
         return payload
-    try:
-        payload = index(payload)
-    except TypeError as exc:
-        if not isinstance(payload, Real):
-            raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix") from exc
-        # A narrow floating type would round the per-peer split in its own precision,
-        # and a whole count above 2**53 is only exact as an integer.
-        payload = float(payload)
-        if payload.is_integer():
-            payload = int(payload)
-    if not 0 <= payload < inf:
+    kind = _number_kind(payload)
+    if kind is None:
+        raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix")
+    count = int(payload) if kind == "i" else float(payload)
+    if not 0 <= count < inf:
         raise ValueError("tensor_bytes must be >= 0 and finite")
-    return payload
+    if kind == "f":
+        # Every later division runs in Python precision: a narrow floating type would round the
+        # per-peer split, an extended one may hold a value that no Python float does, and a
+        # whole count above 2**53 is exact only as an integer.
+        if count != payload:
+            raise ValueError(f"tensor_bytes must be exactly representable as a Python float, got {payload!r}")
+        if count.is_integer():
+            count = int(count)
+    return count
 
 
 def parse_participant_ranks(items: Sequence[int | str]) -> tuple[int, ...]:
     def parse_rank(item):
         if isinstance(item, str) and re.fullmatch(r"[+-]?\d+", item):
             return int(item, 10)
-        # Both bool and some array-library boolean scalars implement __index__.
-        if not isinstance(item, bool) and getattr(getattr(item, "dtype", None), "kind", None) != "b":
-            try:
-                return index(item)
-            except TypeError:
-                pass
+        if _number_kind(item) == "i":
+            return int(item)
         raise ValueError(f"collective.participant_ranks requires integer IDs or decimal integer strings, got {item!r}")
 
     # The matrix rows follow this order, which a mapping, a set or a bare string does not define.

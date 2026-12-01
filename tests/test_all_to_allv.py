@@ -2,6 +2,7 @@
 from collections import UserList
 from dataclasses import replace
 from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
@@ -29,6 +30,13 @@ RAIL_RUN = dict(topology='rail', linkspeed_mbps=400000, mtu=4096, q_pkts=64, cwn
                 oversub=1, latency_ns=800, switch_latency_ns=800, hop_latency_us=None, switch_latency_us=None, paths=8,
                 queue_type='composite', rail_selection='sender_gpu', progress=False, print_args=False,
                 heartbeat_s=5, stop_on_finished=False)
+
+
+class IndexOnly:
+    """Converts through `__index__`, as a boolean tensor does, without being an integer type."""
+
+    def __index__(self):
+        return 1
 
 
 def uniform(n, size):
@@ -121,6 +129,10 @@ def test_numeric_scalars_preserve_traffic_and_runner_spec(tmp_path):
     assert traffic('wide-numpy', np.int64(maximum)) == traffic('wide-int', int(maximum))
     # Adding n-1 to this whole count rounds up in a double.
     assert traffic('wide-float', float(2 ** 53)) == traffic('wide-exact', 2 ** 53)
+    # An odd count above 2**53 has no float; it stays exact as an integer of either kind.
+    odd = traffic('odd-int', 2 ** 53 + 1)
+    assert re.findall(rb' size (\d+)', odd) == [b'2251799813685249'] * 8
+    assert traffic('odd-numpy', np.uint64(2 ** 53 + 1)) == odd
     payload = scenario(tmp_path, np.int64(8)).to_runner_spec()['collective']['tensor_bytes']
     assert type(payload) is int and payload == 8
     assert scenario(tmp_path, 8.5).to_runner_spec()['collective']['tensor_bytes'] == 8.5
@@ -141,10 +153,30 @@ def test_direct_calls_reject_negative_scalar_before_writing_traffic(tmp_path, nu
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('payload', [math.inf, math.nan, Decimal('8.5')])
-def test_direct_generation_rejects_nonfinite_and_decimal_scalars(tmp_path, payload):
+@pytest.mark.parametrize('payload', [math.inf, math.nan, -0.5, True, None, Decimal('8.5'), Fraction(17, 2),
+                                     Fraction(-1, 10 ** 400), IndexOnly()])
+def test_scalar_byte_count_is_a_finite_int_or_float(tmp_path, payload):
     with pytest.raises(ValueError, match='tensor_bytes must be'):
         generate_tm_from_spec(tmp_path, spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload)
+    with pytest.raises(ValueError, match='tensor_bytes must be'):
+        scenario(tmp_path, payload)
+    assert not list(tmp_path.iterdir())
+
+
+def test_numpy_byte_count_is_dimensionless_and_exact_as_a_python_float(tmp_path):
+    np = pytest.importorskip('numpy')
+    refused = [np.timedelta64(2048, 'ns'), np.timedelta64(2048000, 'ps'), np.timedelta64(2, 'us'), np.bool_(True),
+               np.array([8]), np.float32(-0.5)]
+    if np.finfo(np.longdouble).nmant > 52:
+        # No Python float holds these: an odd count above 2**53, a negative below the smallest float, a longer
+        # fraction, a value above the largest float.
+        refused += [np.longdouble(2 ** 53) + 1, np.longdouble('-1e-400'), np.longdouble('0.1'),
+                    np.longdouble('1e4000')]
+    for payload in refused:
+        with pytest.raises(ValueError, match='tensor_bytes must be'):
+            generate_tm_from_spec(tmp_path, spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload)
+        with pytest.raises(ValueError, match='tensor_bytes must be'):
+            scenario(tmp_path, payload)
     assert not list(tmp_path.iterdir())
 
 
@@ -163,6 +195,7 @@ def test_equal_byte_counts_price_alike_in_every_scalar_type(tmp_path, count, mtu
     assert re.findall(rb' size (\d+)', exact[0]) == [b'%d' % (count // 4)] * 8
     assert math.isfinite(exact[2]['effective_GBps'])
     assert run('float', float(count)) == run('narrow', getattr(np, narrow)(count)) == exact
+    assert run('extended', np.longdouble(count)) == exact
 
 
 @needs_binary
@@ -185,7 +218,8 @@ def test_dictionary_rank_override_must_be_nonempty_and_distinct(tmp_path, ranks,
 
 
 @pytest.mark.parametrize('ranks', [[3.9, 2, 1, 0], [-0.5, 1, 2, 3], [True, 0, 2, 3],
-                                   [1.0, 0, 2, 3], ['1.0', 0, 2, 3], ['0_1', 0, 2, 3], [b'1', 0, 2, 3]])
+                                   [1.0, 0, 2, 3], ['1.0', 0, 2, 3], ['0_1', 0, 2, 3], [b'1', 0, 2, 3],
+                                   [IndexOnly(), 0, 2, 3]])
 def test_dictionary_ranks_require_exact_integers(tmp_path, ranks):
     matrix = uniform(4, 0)
     matrix[0][1] = 65536
@@ -199,11 +233,36 @@ def test_rank_collection_must_be_a_list_or_tuple(tmp_path, ranks):
         scenario(tmp_path, uniform(4, 0), ranks=ranks)
 
 
-def runner_with_spec_ranks(tmp_path, ranks, *cli):
+@pytest.mark.parametrize('ranks', [{}, set(), b'', '', range(0), False, 0, None])
+def test_direct_calls_check_an_empty_rank_container(tmp_path, ranks):
+    matrix = uniform(4, 0)
+    matrix[0][2] = 65536
+    job = dict(EP4_JOB, tensor_bytes=matrix)
+    with pytest.raises(ValueError, match='participant_ranks must be a list of rank IDs'):
+        generate_tm_from_spec(tmp_path, spec=replace(REVERSED_EP4, participant_ranks=ranks), **job)
+    with pytest.raises(ValueError, match='participant_ranks must be a list of rank IDs'):
+        run_htsim(tmp_path, collective_spec=replace(REVERSED_EP4, participant_ranks=ranks), **job, **RAIL_RUN)
+    assert not list(tmp_path.iterdir())
+    tm, _ = generate_tm_from_spec(tmp_path, spec=replace(REVERSED_EP4, participant_ranks=()), **job)
+    assert re.findall(rb'(\d+)->(\d+) .* size (\d+)', tm.read_bytes()) == [(b'0', b'2', b'65536')]
+
+
+def top_level_ranks(spec):
+    spec['participant_ranks'] = spec['collective'].pop('participant_ranks')
+
+
+def generated_rail_ocs(spec):
+    spec['topology'].update(type='rail_ocs', servers_per_tor=2,
+                            rail_ocs={'generate': True, 'schedule': {'pairs': [[0, 1]]}})
+
+
+def runner_with_spec_ranks(tmp_path, ranks, *cli, payload=None, edit=None):
     matrix = uniform(4, 0)
     matrix[0][1] = 65536
-    spec = scenario(tmp_path, matrix, ranks=[3, 0, 1, 2]).to_runner_spec()
+    spec = scenario(tmp_path, payload or matrix, ranks=[3, 0, 1, 2]).to_runner_spec()
     spec['collective']['participant_ranks'] = ranks
+    if edit:
+        edit(spec)
     (tmp_path / 'scenario.json').write_text(json.dumps(spec))
     return subprocess.run([sys.executable, str(REPO / 'htsim_runner.py'), '--spec', str(tmp_path / 'scenario.json'),
                            '--out-dir', str(tmp_path / 'runner'), *cli], capture_output=True, text=True, timeout=120)
@@ -214,6 +273,38 @@ def test_runner_spec_keeps_rank_array_elements_apart(tmp_path, ranks):
     result = runner_with_spec_ranks(tmp_path, ranks)
     assert result.returncode == 2 and 'Error: collective.participant_ranks' in result.stderr
     assert not (tmp_path / 'runner').exists()
+
+
+@pytest.mark.parametrize('ranks', ['3,0 1,2', '', ' '])
+@pytest.mark.parametrize('edit', [None, top_level_ranks])
+def test_runner_spec_ranks_are_an_array_never_text(tmp_path, ranks, edit):
+    result = runner_with_spec_ranks(tmp_path, ranks, edit=edit)
+    assert result.returncode == 2 and 'participant_ranks must be a list of rank IDs' in result.stderr
+    assert not (tmp_path / 'runner').exists()
+
+
+@pytest.mark.parametrize('ranks,cli,payload', [([3, 4, 1, 2], (), None), ([3], (), 2048),
+                                               (None, ('--participant-ranks', '3,4,1,2'), None),
+                                               (None, ('--participant-ranks', '3'), 2048)])
+def test_runner_checks_rank_range_and_count_before_it_generates_a_topology(tmp_path, ranks, cli, payload):
+    out = tmp_path / 'runner'
+    out.mkdir()
+    generated = [out / 'rail_ocs.schedule', out / 'rail_ocs.topo']
+    for path in generated:
+        path.write_text('earlier run\n')
+    result = runner_with_spec_ranks(tmp_path, ranks, *cli, payload=payload, edit=generated_rail_ocs)
+    assert result.returncode == 2 and 'Error: collective.participant_ranks must' in result.stderr
+    assert sorted(out.iterdir()) == generated and all(path.read_text() == 'earlier run\n' for path in generated)
+
+
+@needs_binary
+@pytest.mark.parametrize('text', ['', ' ', ','])
+def test_an_empty_rank_option_selects_the_domain_group_over_the_spec(tmp_path, text):
+    result = runner_with_spec_ranks(tmp_path, [3, 0, 1, 2], '--participant-ranks', text)
+    assert result.returncode == 0
+    report = json.loads(result.stdout[result.stdout.index('{'):])
+    # Ranks 0 and 1 of the domain's own group share a server, so the one pair needs no network flow.
+    assert (report['participant_ranks'], report['finished_flows'], report['makespan_us']) == ([], 0, 0.0)
 
 
 @needs_binary
@@ -230,8 +321,10 @@ def test_numpy_integer_rank_is_exact_and_boolean_rank_is_rejected(tmp_path):
     np = pytest.importorskip('numpy')
     ranks = scenario(tmp_path, uniform(4, 0), ranks=[np.int64(3), 2, 1, 0]).collective.participant_ranks
     assert ranks == (3, 2, 1, 0) and type(ranks[0]) is int
-    with pytest.raises(ValueError, match='participant_ranks requires integer IDs'):
-        scenario(tmp_path, uniform(4, 0), ranks=[np.bool_(True), 0, 2, 3])
+    assert scenario(tmp_path, uniform(4, 0), ranks=[np.array(3), 2, 1, 0]).collective.participant_ranks == ranks
+    for item in (np.bool_(True), np.array(True), np.timedelta64(1, 'ns'), np.float64(1.0)):
+        with pytest.raises(ValueError, match='participant_ranks requires integer IDs'):
+            scenario(tmp_path, uniform(4, 0), ranks=[item, 0, 2, 3])
 
 
 def test_direct_matrix_requires_distinct_ranks_and_preserves_their_order(tmp_path):

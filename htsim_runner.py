@@ -172,12 +172,20 @@ def _parse_dim_list(s: str) -> Tuple[str, ...]:
     return tuple(parts)
 
 
-def _parse_rank_list(raw: Any) -> Tuple[int, ...]:
-    if raw is None:
-        return tuple()
-    if isinstance(raw, str):
-        raw = raw.replace(",", " ").split()
-    return parse_participant_ranks(raw)
+def _split_rank_text(text: str) -> list[str]:
+    """Rank IDs of the command-line option. A spec carries them as an array, never as text."""
+    return text.replace(",", " ").split()
+
+
+def _participant_override(raw: Any, *, nodes: int, tensor_bytes: Any) -> Tuple[int, ...]:
+    """The explicit participant group in matrix row order, or () when the domain's own groups apply."""
+    ranks = parse_participant_ranks(raw)
+    if ranks:
+        if len(ranks) < 2 and not is_byte_matrix(tensor_bytes):
+            raise ValueError("collective.participant_ranks must contain at least 2 ranks")
+        if any(rank < 0 or rank >= nodes for rank in ranks):
+            raise ValueError(f"collective.participant_ranks must be within [0, {nodes - 1}], got {ranks}")
+    return ranks
 
 
 def _parse_p2p_direction(v: Any) -> str:
@@ -708,14 +716,8 @@ def _collective_flows(
     )
 
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
-    if spec.participant_ranks:
-        participant_ranks = parse_participant_ranks(spec.participant_ranks)
-        if len(participant_ranks) < 2 and not is_byte_matrix(tensor_bytes):
-            raise ValueError("collective.participant_ranks must contain at least 2 ranks")
-        if any(rank < 0 or rank >= nodes for rank in participant_ranks):
-            raise ValueError(
-                f"collective.participant_ranks must be within [0, {nodes - 1}], got {participant_ranks}"
-            )
+    participant_ranks = _participant_override(spec.participant_ranks, nodes=nodes, tensor_bytes=tensor_bytes)
+    if participant_ranks:
         groups = [list(participant_ranks)]
 
     flows: list[FlowDef] = []
@@ -724,7 +726,7 @@ def _collective_flows(
         validate_all_to_allv(tensor_bytes, len(groups[0]))
         validate_all_to_allv_schedule(spec.collective_type, spec.alltoall_model)
     if spec.plan is not None:
-        if spec.collective_type != "plan" or tensor_bytes != 0 or spec.participant_ranks:
+        if spec.collective_type != "plan" or tensor_bytes != 0 or participant_ranks:
             raise ValueError("Plan cannot use scalar payload/participant override")
         if (nodes, servers, gpus_per_server, tp, cp, dp, ep) != (16, 2, 8, 8, 1, 2, 1):
             raise ValueError("Step plan requires two-node TP8/DP2")
@@ -1723,7 +1725,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("p2p_direction", _spec_get(spec, "collective.direction", _spec_get(spec, "p2p_direction", None)))
     args.plan = _spec_get(spec, "collective.plan", None)
     participant_ranks = _spec_get(spec, "collective.participant_ranks", _spec_get(spec, "participant_ranks", None))
-    set_if_none_or_empty("participant_ranks", participant_ranks)
+    set_if_none("participant_ranks", participant_ranks)
 
     # t2g (optional)
     # Nested under collective.t2g.* (preferred) or top-level t2g_* keys for convenience.
@@ -2477,7 +2479,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--p2p-direction", type=str, default=None, help="For collective=p2p: 0->1 | 1->0 | bidir (default: 0->1)")
     ap.add_argument(
         "--participant-ranks",
-        type=str,
+        type=_split_rank_text,
         default=None,
         help="Optional explicit participant ranks (comma-separated global ids), e.g. 0,8,16,24",
     )
@@ -2705,7 +2707,10 @@ def main(argv: list[str]) -> int:
 
     try:
         args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
-        args.participant_ranks = _parse_rank_list(args.participant_ranks)
+        # With the node count, so a rank outside the job is refused before any input is generated too.
+        args.participant_ranks = _participant_override(
+            () if args.participant_ranks is None else args.participant_ranks,
+            nodes=args.nodes, tensor_bytes=args.tensor_bytes)
     except ValueError as exc:
         print(f"Error: {exc}.", file=sys.stderr)
         return 2
