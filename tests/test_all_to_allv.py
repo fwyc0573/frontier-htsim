@@ -1,8 +1,13 @@
 """NCCL pairwise All-to-Allv: byte matrices, sparse rounds and completed CPU timings."""
 from collections import UserList
 from dataclasses import replace
+from decimal import Decimal
 from hashlib import sha256
+import json
+import math
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 import pytest
@@ -13,6 +18,17 @@ from htsim_runner import CollectiveSpec, FlowDef, TriggerDef, _collective_flows,
 from collective_sim_core import Scenario, predict_collective_time
 
 needs_binary = pytest.mark.skipif(not (REPO / 'sim/datacenter/htsim_ndp').is_file(), reason='build htsim_ndp')
+REVERSED_EP4 = CollectiveSpec('alltoall', ('EP',), ('EP',), True, alltoall_model='nccl_pairwise',
+                              participant_ranks=(3, 2, 1, 0))
+EP4_JOB = dict(nodes=4, servers=2, gpus_per_server=2, tp=1, cp=1, dp=1, ep=4, seed=0)
+RAIL_RUN = dict(topology='rail', linkspeed_mbps=400000, mtu=4096, q_pkts=64, cwnd_pkts=64, end_us=1000, spines=8,
+                servers_per_tor=16, ocs_topo_file='', rail3_topo_file='', ocs3_topo_file='', ocs3_dump_reach_file='',
+                mixnet_eps_topo_file='', mixnet_ocs_schedule_file='', mixnet_ocs_planes=1,
+                mixnet_ocs_link_speed_gbps=400, mixnet_ocs_queue_pkts=64, mixnet_ocs_no_drop=True,
+                mixnet_ocs_link_latency_ns=0, mixnet_ocs_switch_latency_ns=0, podsize=0, tor_down=16, tor_up=0,
+                oversub=1, latency_ns=800, switch_latency_ns=800, hop_latency_us=None, switch_latency_us=None, paths=8,
+                queue_type='composite', rail_selection='sender_gpu', progress=False, print_args=False,
+                heartbeat_s=5, stop_on_finished=False)
 
 
 def uniform(n, size):
@@ -103,9 +119,13 @@ def test_numeric_scalars_preserve_traffic_and_runner_spec(tmp_path):
     # A fixed-width ceil division would overflow when adding n-1 to this scalar.
     maximum = np.iinfo(np.int64).max
     assert traffic('wide-numpy', np.int64(maximum)) == traffic('wide-int', int(maximum))
+    # Adding n-1 to this whole count rounds up in a double.
+    assert traffic('wide-float', float(2 ** 53)) == traffic('wide-exact', 2 ** 53)
     payload = scenario(tmp_path, np.int64(8)).to_runner_spec()['collective']['tensor_bytes']
     assert type(payload) is int and payload == 8
     assert scenario(tmp_path, 8.5).to_runner_spec()['collective']['tensor_bytes'] == 8.5
+    payload = scenario(tmp_path, np.float32(8.5)).to_runner_spec()['collective']['tensor_bytes']
+    assert type(payload) is float and payload == 8.5
 
 
 @pytest.mark.parametrize('numpy_scalar', [False, True])
@@ -117,16 +137,32 @@ def test_direct_calls_reject_negative_scalar_before_writing_traffic(tmp_path, nu
     with pytest.raises(ValueError, match='tensor_bytes must be >= 0'):
         generate_tm_from_spec(tmp_path, spec=spec, **job)
     with pytest.raises(ValueError, match='tensor_bytes must be >= 0'):
-        run_htsim(tmp_path, collective_spec=spec, **job, topology='rail', linkspeed_mbps=400000, mtu=4096,
-                  q_pkts=64, cwnd_pkts=64, end_us=1000, spines=8, servers_per_tor=16, ocs_topo_file='',
-                  rail3_topo_file='', ocs3_topo_file='', ocs3_dump_reach_file='', mixnet_eps_topo_file='',
-                  mixnet_ocs_schedule_file='', mixnet_ocs_planes=1, mixnet_ocs_link_speed_gbps=400,
-                  mixnet_ocs_queue_pkts=64, mixnet_ocs_no_drop=True, mixnet_ocs_link_latency_ns=0,
-                  mixnet_ocs_switch_latency_ns=0, podsize=0, tor_down=16, tor_up=0, oversub=1, latency_ns=800,
-                  switch_latency_ns=800, hop_latency_us=None, switch_latency_us=None, paths=8,
-                  queue_type='composite', rail_selection='sender_gpu', progress=False, print_args=False,
-                  heartbeat_s=5, stop_on_finished=False)
+        run_htsim(tmp_path, collective_spec=spec, **job, **RAIL_RUN)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('payload', [math.inf, math.nan, Decimal('8.5')])
+def test_direct_generation_rejects_nonfinite_and_decimal_scalars(tmp_path, payload):
+    with pytest.raises(ValueError, match='tensor_bytes must be'):
+        generate_tm_from_spec(tmp_path, spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload)
+    assert not list(tmp_path.iterdir())
+
+
+@needs_binary
+@pytest.mark.parametrize('count,mtu,narrow', [(16_777_216, 4096, 'float32'), (2048, 512, 'float16')])
+def test_equal_byte_counts_price_alike_in_every_scalar_type(tmp_path, count, mtu, narrow):
+    np = pytest.importorskip('numpy')
+
+    def run(label, payload):
+        result = run_htsim(tmp_path / label, collective_spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload,
+                           **{**RAIL_RUN, 'mtu': mtu})
+        assert result.finished_flows == result.expected_flows == 8
+        return (tmp_path / label / 'tm.cm').read_bytes(), result.makespan_us, result.metrics
+
+    exact = run('int', count)
+    assert re.findall(rb' size (\d+)', exact[0]) == [b'%d' % (count // 4)] * 8
+    assert math.isfinite(exact[2]['effective_GBps'])
+    assert run('float', float(count)) == run('narrow', getattr(np, narrow)(count)) == exact
 
 
 @needs_binary
@@ -157,9 +193,37 @@ def test_dictionary_ranks_require_exact_integers(tmp_path, ranks):
         scenario(tmp_path, matrix, ranks=ranks)
 
 
-def test_rank_list_given_as_one_string_is_rejected(tmp_path):
+@pytest.mark.parametrize('ranks', ['3210', b'\x03\x00\x01\x02', {'0': 3, '1': 0, '2': 1, '3': 2}, {3, 0, 1, 2}, range(4)])
+def test_rank_collection_must_be_a_list_or_tuple(tmp_path, ranks):
     with pytest.raises(ValueError, match='participant_ranks must be a list of rank IDs'):
-        scenario(tmp_path, uniform(4, 0), ranks='3210')
+        scenario(tmp_path, uniform(4, 0), ranks=ranks)
+
+
+def runner_with_spec_ranks(tmp_path, ranks, *cli):
+    matrix = uniform(4, 0)
+    matrix[0][1] = 65536
+    spec = scenario(tmp_path, matrix, ranks=[3, 0, 1, 2]).to_runner_spec()
+    spec['collective']['participant_ranks'] = ranks
+    (tmp_path / 'scenario.json').write_text(json.dumps(spec))
+    return subprocess.run([sys.executable, str(REPO / 'htsim_runner.py'), '--spec', str(tmp_path / 'scenario.json'),
+                           '--out-dir', str(tmp_path / 'runner'), *cli], capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.parametrize('ranks', [['3,0', 1, 2], ['3', '', '0', 1, 2], {'0': 3, '1': 0, '2': 1, '3': 2}])
+def test_runner_spec_keeps_rank_array_elements_apart(tmp_path, ranks):
+    result = runner_with_spec_ranks(tmp_path, ranks)
+    assert result.returncode == 2 and 'Error: collective.participant_ranks' in result.stderr
+    assert not (tmp_path / 'runner').exists()
+
+
+@needs_binary
+@pytest.mark.parametrize('ranks,cli', [([3, 0, 1, 2], ()), (None, ('--participant-ranks', '3,0 1,2'))])
+def test_runner_reads_a_rank_array_and_rank_text_alike(tmp_path, ranks, cli):
+    result = runner_with_spec_ranks(tmp_path, ranks, *cli)
+    assert result.returncode == 0
+    report = json.loads(result.stdout[result.stdout.index('{'):])
+    assert report['participant_ranks'] == [3, 0, 1, 2]
+    assert (report['finished_flows'], report['makespan_us']) == (1, 7.6416)
 
 
 def test_numpy_integer_rank_is_exact_and_boolean_rank_is_rejected(tmp_path):

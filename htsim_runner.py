@@ -175,15 +175,9 @@ def _parse_dim_list(s: str) -> Tuple[str, ...]:
 def _parse_rank_list(raw: Any) -> Tuple[int, ...]:
     if raw is None:
         return tuple()
-    if isinstance(raw, (list, tuple)):
-        items = raw
-    else:
-        text = str(raw).strip()
-        if not text:
-            return tuple()
-        items = [part for part in text.replace(",", " ").split() if part]
-
-    return parse_participant_ranks(items)
+    if isinstance(raw, str):
+        raw = raw.replace(",", " ").split()
+    return parse_participant_ranks(raw)
 
 
 def _parse_p2p_direction(v: Any) -> str:
@@ -1729,8 +1723,6 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("p2p_direction", _spec_get(spec, "collective.direction", _spec_get(spec, "p2p_direction", None)))
     args.plan = _spec_get(spec, "collective.plan", None)
     participant_ranks = _spec_get(spec, "collective.participant_ranks", _spec_get(spec, "participant_ranks", None))
-    if isinstance(participant_ranks, (list, tuple)):
-        participant_ranks = ",".join(str(rank) for rank in participant_ranks)
     set_if_none_or_empty("participant_ranks", participant_ranks)
 
     # t2g (optional)
@@ -2669,8 +2661,6 @@ def main(argv: list[str]) -> int:
         args.p2p_dst_index = 1
     if args.p2p_direction is None:
         args.p2p_direction = "0->1"
-    if getattr(args, "participant_ranks", None) is None:
-        args.participant_ranks = ""
 
     # t2g defaults (after spec merge)
     if getattr(args, "t2g_train_pod", None) is None:
@@ -2715,6 +2705,7 @@ def main(argv: list[str]) -> int:
 
     try:
         args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
+        args.participant_ranks = _parse_rank_list(args.participant_ranks)
     except ValueError as exc:
         print(f"Error: {exc}.", file=sys.stderr)
         return 2
@@ -2831,7 +2822,7 @@ def main(argv: list[str]) -> int:
         p2p_src_index=int(args.p2p_src_index),
         p2p_dst_index=int(args.p2p_dst_index),
         p2p_direction=_parse_p2p_direction(args.p2p_direction),
-        participant_ranks=_parse_rank_list(getattr(args, "participant_ranks", "")),
+        participant_ranks=args.participant_ranks,
         t2g_train_pod=int(getattr(args, "t2g_train_pod", 0) or 0),
         t2g_gen_pod=int(getattr(args, "t2g_gen_pod", 1) or 1),
         t2g_train_gpus=int(getattr(args, "t2g_train_gpus", 0) or 0),

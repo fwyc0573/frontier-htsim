@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from math import prod
+from math import inf, prod
 from numbers import Real
 from operator import index
 import re
 import sys
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 
 CollectiveType = str
@@ -43,12 +43,17 @@ def normalize_tensor_bytes(payload):
     except TypeError as exc:
         if not isinstance(payload, Real):
             raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix") from exc
-    if not payload >= 0:
-        raise ValueError("tensor_bytes must be >= 0")
+        # A narrow floating type would round the per-peer split in its own precision,
+        # and a whole count above 2**53 is only exact as an integer.
+        payload = float(payload)
+        if payload.is_integer():
+            payload = int(payload)
+    if not 0 <= payload < inf:
+        raise ValueError("tensor_bytes must be >= 0 and finite")
     return payload
 
 
-def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
+def parse_participant_ranks(items: Sequence[int | str]) -> tuple[int, ...]:
     def parse_rank(item):
         if isinstance(item, str) and re.fullmatch(r"[+-]?\d+", item):
             return int(item, 10)
@@ -60,7 +65,8 @@ def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
                 pass
         raise ValueError(f"collective.participant_ranks requires integer IDs or decimal integer strings, got {item!r}")
 
-    if isinstance(items, str):
+    # The matrix rows follow this order, which a mapping, a set or a bare string does not define.
+    if not isinstance(items, (list, tuple)):
         raise ValueError(f"collective.participant_ranks must be a list of rank IDs, got {items!r}")
     ranks = tuple(parse_rank(item) for item in items)
     if len(ranks) != len(set(ranks)):
