@@ -359,6 +359,8 @@ def test_cli_overrides_resolve_effective_communicator_and_hardware_diagnostics(t
         ('hw_cwnd32_direct', direct_200g_cwnd32, [], 'hw_cwnd32_cli', stock_c16,
          ['--linkspeed-mbps', '200000', '--cwnd', '32'], 'tuning_record', ['network.cwnd', 'network.linkspeed_mbps']),
     ]
+    stock_makespan = None
+    stock_tm = None
     for d_label, d_spec, d_args, o_label, o_spec, o_args, exp_proto, exp_overrides in pairs:
         rc_d, out_d, stdout_d, _ = _run_cli(d_spec, d_args, tmp_path, d_label, capsys)
         rc_o, out_o, stdout_o, _ = _run_cli(o_spec, o_args, tmp_path, o_label, capsys)
@@ -369,6 +371,34 @@ def test_cli_overrides_resolve_effective_communicator_and_hardware_diagnostics(t
         assert res_d['finished_flows'] == res_o['finished_flows'] == res_d['expected_flows'] > 0
         assert res_d['makespan_us'] == res_o['makespan_us']
         assert (out_d / 'tm.cm').read_bytes() == (out_o / 'tm.cm').read_bytes()
+        if d_label == 'c16_direct':
+            stock_makespan = res_d['makespan_us']
+            stock_tm = (out_d / 'tm.cm').read_bytes()
+
+    # Microsecond delay overrides: zero delay must be reported, stock-equal 0.8 us must not.
+    for label, extra, exp_ov, differs_from_stock in (
+        ('hop0', ['--hop-latency-us', '0'], ['topology.hop_latency_us'], True),
+        ('sw0', ['--switch-latency-us', '0'], ['topology.switch_latency_us'], True),
+        ('hop_stock', ['--hop-latency-us', '0.8'], [], False),
+        ('sw_stock', ['--switch-latency-us', '0.8'], [], False),
+    ):
+        rc, _, stdout, _ = _run_cli(stock_c16, extra, tmp_path, label, capsys)
+        assert rc == 0
+        res = json.loads(stdout)
+        assert res['protocol_source'] == 'tuning_record'
+        assert res['overridden_hardware_fields'] == exp_ov
+        assert (res['makespan_us'] != stock_makespan) is differs_from_stock
+
+    # Restoring stock H200 NVLink via CLI on a legacy_fabric spec clears stale intra_server.model.
+    rc_rest, out_rest, stdout_rest, _ = _run_cli(
+        stock_c16_legacy, ['--nvlink_bw_GBps', '360', '--nvlink_latency_us', '0.5', '--exclude-intra-server'],
+        tmp_path, 'restore_nvlink', capsys)
+    assert rc_rest == 0
+    res_rest = json.loads(stdout_rest)
+    assert res_rest['protocol_source'] == 'tuning_record'
+    assert res_rest['overridden_hardware_fields'] == []
+    assert res_rest['makespan_us'] == stock_makespan
+    assert (out_rest / 'tm.cm').read_bytes() == stock_tm
 
     # Spec carrying a tuning record without scenario_profile rejects binding/hardware overrides before output.
     profileless = dict(stock_c16)

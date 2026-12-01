@@ -2463,8 +2463,6 @@ def _resolve_runner_group_profile(
         ("topology.tor_down", int(args.tor_down), stock.topology.tor_down),
         ("topology.tor_up", int(args.tor_up), stock.topology.tor_up),
         ("topology.fattree_oversub", int(args.fattree_oversub), stock.topology.fattree_oversub),
-        ("topology.latency_ns", int(args.latency_ns), stock.topology.latency_ns),
-        ("topology.switch_latency_ns", int(args.switch_latency_ns), stock.topology.switch_latency_ns),
         ("network.linkspeed_mbps", int(args.linkspeed_mbps), stock.network.linkspeed_mbps),
         ("network.mtu", int(args.mtu), stock.network.mtu),
         ("network.q", int(args.q), stock.network.q),
@@ -2473,9 +2471,21 @@ def _resolve_runner_group_profile(
     ):
         if eff != base:
             diffs.add(field_name)
+    if args.hop_latency_us is not None:
+        if float(args.hop_latency_us) != stock.topology.latency_ns / 1000.0:
+            diffs.add("topology.hop_latency_us")
+        if str(args.topology) != "rail" and int(args.latency_ns) != stock.topology.latency_ns:
+            diffs.add("topology.latency_ns")
+    elif int(args.latency_ns) != stock.topology.latency_ns:
+        diffs.add("topology.latency_ns")
+    if args.switch_latency_us is not None:
+        if float(args.switch_latency_us) != stock.topology.switch_latency_ns / 1000.0:
+            diffs.add("topology.switch_latency_us")
+        if str(args.topology) != "rail" and int(args.switch_latency_ns) != stock.topology.switch_latency_ns:
+            diffs.add("topology.switch_latency_ns")
+    elif int(args.switch_latency_ns) != stock.topology.switch_latency_ns:
+        diffs.add("topology.switch_latency_ns")
     for field_name, attr in (
-        ("topology.hop_latency_us", "hop_latency_us"),
-        ("topology.switch_latency_us", "switch_latency_us"),
         ("topology.ocs_topo_file", "ocs_topo_file"),
         ("topology.rail3_topo_file", "rail3_topo_file"),
         ("topology.ocs3_topo_file", "ocs3_topo_file"),
@@ -2498,7 +2508,7 @@ def _resolve_runner_group_profile(
     for item in spec_overrides:
         if not item.startswith("intra_server."):
             continue
-        if item in ("intra_server.nvlink_latency_us", "intra_server.nvlink_bw_GBps"):
+        if item in ("intra_server.model", "intra_server.nvlink_latency_us", "intra_server.nvlink_bw_GBps"):
             continue
         if cli_nvlink_bw_GBps is not None and item in bw_spec_keys:
             continue
