@@ -1243,9 +1243,48 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
 # `GpusPerServer` of a fabric file that does not state it: `rail_ocs_config.h` and
 # `rail_ocs3_config.h` start from eight, and `rail3_config.cpp` refuses the file.
 _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED = {"rail3": None, "rail_ocs": 8, "rail_ocs3": 8}
+# Native defaults from rail3_config.h, rail_ocs_config.h, and rail_ocs3_config.h.
+_FABRIC_FILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "rail3": {"gpus_per_server": None, "link_speed_gbps": 0.0, "link_latency_ns": 0, "switch_latency_ns": 0},
+    "rail_ocs": {
+        "gpus_per_server": 8, "link_speed_gbps": 0.0, "link_latency_ns": 1000, "switch_latency_ns": 0,
+        "ocs_link_latency_ns": 0, "ocs_switch_latency_ns": 0,
+    },
+    "rail_ocs3": {
+        "gpus_per_server": 8, "link_speed_gbps": 0.0, "link_latency_ns": 1000, "switch_latency_ns": 0,
+        "ocs_link_latency_ns": 0, "ocs_switch_latency_ns": 0,
+    },
+}
+_FABRIC_HARDWARE_KEYS: Dict[str, Dict[bytes, Tuple[str, str]]] = {
+    "rail3": {
+        b"GpusPerServer": ("gpus_per_server", "uint32"),
+        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
+        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
+        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
+    },
+    "rail_ocs": {
+        b"GpusPerServer": ("gpus_per_server", "uint32"),
+        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
+        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
+        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
+        b"OcsLinkLatencyNs": ("ocs_link_latency_ns", "uint32"),
+        b"OcsSwitchLatencyNs": ("ocs_switch_latency_ns", "uint32"),
+    },
+    "rail_ocs3": {
+        b"GpusPerServer": ("gpus_per_server", "uint32"),
+        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
+        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
+        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
+        b"OcsLinkLatencyNs": ("ocs_link_latency_ns", "uint32"),
+        b"OcsSwitchLatencyNs": ("ocs_switch_latency_ns", "uint32"),
+    },
+}
 # The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal
 # digits; the second group holds the digits after the leading zeroes.
 _STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(?=[0-9])0*([0-9]*)")
+# The finite decimal floating-point prefix `std::stod` accepts in the C locale.
+_STOD_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
+_STOD_KEEP_BYTES = 512
 # The most decimal digits of a value of `unsigned long` (64 bits).
 _UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
 # How much of an unreadable line an error message quotes.
@@ -1257,6 +1296,7 @@ _READ_CHUNK_BYTES = 1 << 16
 # the digits after them and the character that ends them. Of a field, only the sign, one leading
 # zero, at most one digit more than `_UNSIGNED_LONG_DIGITS` and the ending character are kept.
 _STOUL_PREFIX = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(0*)([0-9]*)(.?)")
+_C_WHITESPACE = b" \t\n\v\f\r"
 
 
 def _stoul_as_uint32(field: bytes) -> Optional[int]:
@@ -1276,15 +1316,40 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
     return (-value if number.group(1) == b"-" else value) % 2**32
 
 
-def _declared_value(lines, start: bytes) -> Tuple[Optional[int], bytes, int]:
+def _stod_finite(field: bytes) -> Optional[float]:
+    """Finite C-locale decimal prefix `std::stod` of a field, or None when unparseable/non-finite."""
+    number = _STOD_DECIMAL.match(field)
+    if number is None:
+        return None
+    try:
+        value = float(number.group(1))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _declared_value(
+    lines,
+    start: bytes,
+    *,
+    prefix: bytes = b"",
+    line_done: bool = False,
+) -> Tuple[Optional[int], bytes, int]:
     """`_stoul_as_uint32` of the field after `start`, a line's key and a space, up to the next space;
     the line's first `_QUOTED_LINE_BYTES` bytes; and the line's length without its line feed. The
     field is kept only as far as `_STOUL_PREFIX` needs it, and the rest of the line is read past."""
     field, quoted, length, in_field = b"", start, len(start), True
+    first = True
     while True:
-        chunk = lines.readline(_READ_CHUNK_BYTES)
+        if first:
+            first = False
+            chunk = prefix if prefix or line_done else lines.readline(_READ_CHUNK_BYTES)
+            from_prefix = bool(prefix or line_done)
+        else:
+            chunk = lines.readline(_READ_CHUNK_BYTES)
+            from_prefix = False
         end = len(chunk) - chunk.endswith(b"\n")
-        if in_field:
+        if in_field and end > 0:
             space = chunk.find(b" ", 0, end)
             piece = chunk[:end if space < 0 else space]
             sign, zeroes, digits, after = _STOUL_PREFIX.match(field + piece).groups()
@@ -1292,8 +1357,109 @@ def _declared_value(lines, start: bytes) -> Tuple[Optional[int], bytes, int]:
             in_field = space < 0 and not after
         quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
         length += end
-        if end < len(chunk) or not chunk:
+        if (from_prefix and line_done) or end < len(chunk) or (not from_prefix and not chunk):
             return _stoul_as_uint32(field), quoted, length
+
+
+def _declared_double_value(
+    lines,
+    start: bytes,
+    *,
+    prefix: bytes = b"",
+    line_done: bool = False,
+) -> Tuple[Optional[float], bytes, int]:
+    """Bounded-memory C-locale `std::stod` of the field after `start`, draining the rest of the line."""
+    field, quoted, length, in_field = b"", start, len(start), True
+    seen_sign = False
+    seen_nonzero_or_dot = False
+    first = True
+    while True:
+        if first:
+            first = False
+            chunk = prefix if prefix or line_done else lines.readline(_READ_CHUNK_BYTES)
+            from_prefix = bool(prefix or line_done)
+        else:
+            chunk = lines.readline(_READ_CHUNK_BYTES)
+            from_prefix = False
+        end = len(chunk) - chunk.endswith(b"\n")
+        if in_field and end > 0:
+            space = chunk.find(b" ", 0, end)
+            piece = chunk[:end if space < 0 else space]
+            if not field:
+                piece = piece.lstrip(_C_WHITESPACE)
+            if piece:
+                if not seen_sign and not field and piece[:1] in (b"+", b"-"):
+                    field += piece[:1]
+                    piece = piece[1:]
+                    seen_sign = True
+                if not seen_nonzero_or_dot and piece:
+                    stripped = piece.lstrip(b"0")
+                    if len(stripped) < len(piece):
+                        if not field or field in (b"+", b"-"):
+                            field += b"0"
+                        piece = stripped
+                    if piece:
+                        seen_nonzero_or_dot = True
+                if piece and len(field) < _STOD_KEEP_BYTES:
+                    field += piece[:_STOD_KEEP_BYTES - len(field)]
+            if space >= 0 or len(field) >= _STOD_KEEP_BYTES:
+                in_field = False
+        quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
+        length += end
+        if (from_prefix and line_done) or end < len(chunk) or (not from_prefix and not chunk):
+            return _stod_finite(field), quoted, length
+
+
+def _read_fabric_keys(
+    topology: str,
+    fabric_file: str,
+    keys: Dict[bytes, Tuple[str, str]],
+) -> Dict[str, Any]:
+    """Read selected `ConfigLines` keys from a fabric file in bounded memory using native semantics."""
+    values = dict(_FABRIC_FILE_DEFAULTS[topology])
+    max_prefix = max(len(k) for k in keys) + 1
+    with open(fabric_file, "rb") as lines:
+        while True:
+            start = lines.readline(max_prefix)
+            if not start:
+                return values
+            line_done = start.endswith(b"\n")
+            if start[0:1] in (b" ", b"#", b"\n"):
+                if not line_done:
+                    while True:
+                        chunk = lines.readline(_READ_CHUNK_BYTES)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                continue
+            space_idx = start.find(b" ")
+            if space_idx >= 0:
+                key = start[:space_idx]
+                remainder = start[space_idx + 1:]
+                has_space = True
+            else:
+                key = start[:-1] if line_done else start
+                remainder = b""
+                has_space = False
+            spec = keys.get(key)
+            if spec is None:
+                if not line_done:
+                    while True:
+                        chunk = lines.readline(_READ_CHUNK_BYTES)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                continue
+            field_name, kind = spec
+            if not has_space:
+                value, quoted, length = None, key, len(key)
+            else:
+                parser = _declared_double_value if kind == "double" else _declared_value
+                value, quoted, length = parser(lines, key + b" ", prefix=remainder, line_done=line_done)
+            if value is None:
+                quoted_str = repr(quoted.decode(errors="backslashreplace"))
+                if length > _QUOTED_LINE_BYTES:
+                    quoted_str += f" (the first {_QUOTED_LINE_BYTES} of {length} bytes)"
+                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {quoted_str}")
+            values[field_name] = value
 
 
 def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
@@ -1304,27 +1470,14 @@ def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
     last one, so an indented line is not a declaration there either. Like them, this reader keeps
     only the key and as much of its value as decides the number, and reads past the rest of every line.
     """
-    key = b"GpusPerServer"
-    size = _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED[topology]
-    with open(fabric_file, "rb") as lines:
-        while True:
-            start = lines.readline(len(key) + 1)
-            if not start:
-                return size
-            if start == key + b" ":
-                value, quoted, length = _declared_value(lines, start)
-            elif start in (key, key + b"\n"):
-                value, quoted, length = None, key, len(key)
-            else:
-                while start and not start.endswith(b"\n"):
-                    start = lines.readline(_READ_CHUNK_BYTES)
-                continue
-            if value is None:
-                quoted = repr(quoted.decode(errors="backslashreplace"))
-                if length > _QUOTED_LINE_BYTES:
-                    quoted += f" (the first {_QUOTED_LINE_BYTES} of {length} bytes)"
-                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {quoted}")
-            size = value
+    return _read_fabric_keys(topology, fabric_file, {b"GpusPerServer": ("gpus_per_server", "uint32")})["gpus_per_server"]
+
+
+def _read_fabric_file_settings(topology: str, fabric_file: str) -> Dict[str, Any]:
+    """Validate regular-file status and read native hardware settings for rail3/rail_ocs/rail_ocs3."""
+    if not stat.S_ISREG(os.stat(fabric_file).st_mode):
+        raise ValueError(f"topology={topology} file {fabric_file} is not a regular file")
+    return _read_fabric_keys(topology, fabric_file, _FABRIC_HARDWARE_KEYS[topology])
 
 
 def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
@@ -2400,7 +2553,7 @@ _SHARED_HARDWARE_CLI_FLAGS = (
 _TOPOLOGY_HARDWARE_CLI_FLAGS = {
     "rail": ("spines", "servers_per_tor", "latency_ns", "switch_latency_ns", "hop_latency_us", "switch_latency_us"),
     "rail3": ("rail3_topo_file", "hop_latency_us", "switch_latency_us"),
-    "rail_ocs": ("ocs_topo_file",),
+    "rail_ocs": ("spines", "servers_per_tor", "ocs_topo_file", "latency_ns", "switch_latency_ns"),
     "rail_ocs3": ("ocs3_topo_file",),
     "mixnet": (
         "mixnet_eps_topo_file", "mixnet_ocs_schedule_file", "mixnet_ocs_planes",
@@ -2419,193 +2572,220 @@ _TRACKED_CLI_FLAGS = tuple(dict.fromkeys((
 )))
 
 
-def _parse_config_line_topo(path: Optional[str]) -> Dict[str, Any]:
-    """Parse native LinkSpeedGbps/LinkLatencyNs/SwitchLatencyNs settings matching ConfigLines."""
-    if not path:
-        return {}
-    parsed: Dict[str, Any] = {}
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for raw_line in fh:
-                line = raw_line.rstrip("\r\n")
-                if not line or line[0] in (" ", "#"):
-                    continue
-                parts = line.split(" ")
-                if len(parts) < 2 or not parts[1]:
-                    continue
-                key, val = parts[0], parts[1].strip()
-                if key == "LinkSpeedGbps":
-                    parsed["link_speed_gbps"] = float(val)
-                elif key == "LinkLatencyNs":
-                    parsed["link_latency_ns"] = int(val)
-                elif key == "SwitchLatencyNs":
-                    parsed["switch_latency_ns"] = int(val)
-    except (OSError, ValueError):
-        return {}
-    return parsed
-
-
-def _active_hardware_cli_flags(args: argparse.Namespace) -> set[str]:
-    """Return CLI hardware flags that affect native execution for the active topology and topo file."""
-    topo_kind = str(args.topology)
-    active = set(_SHARED_HARDWARE_CLI_FLAGS) | set(_TOPOLOGY_HARDWARE_CLI_FLAGS.get(topo_kind, ()))
-    if topo_kind == "rail3":
-        cfg = _parse_config_line_topo(getattr(args, "rail3_topo_file", None))
-        if cfg.get("link_speed_gbps", 0.0) > 0.0:
-            active.discard("linkspeed_mbps")
-        if cfg.get("link_latency_ns", 0) > 0:
-            active.discard("hop_latency_us")
-        if cfg.get("switch_latency_ns", 0) > 0:
-            active.discard("switch_latency_us")
-    elif topo_kind in ("rail_ocs", "rail_ocs3"):
-        active.discard("linkspeed_mbps")
-    elif topo_kind == "mixnet":
-        if float(getattr(args, "mixnet_ocs_link_speed_gbps", 0.0) or 0.0) > 0.0:
-            active.discard("linkspeed_mbps")
-    return active
-
-
 def _stock_effective_delays_us(stock_topo: Dict[str, Any]) -> Tuple[float, float]:
     """Return effective (hop_latency_us, switch_latency_us) of a stock topology snapshot."""
     kind = str(stock_topo["kind"])
     if kind in ("rail", "fattree", "fattree3"):
         return int(stock_topo["latency_ns"]) / 1000.0, int(stock_topo["switch_latency_ns"]) / 1000.0
     if kind == "rail3":
-        cfg = _parse_config_line_topo(stock_topo.get("rail3_topo_file"))
-        hop = cfg["link_latency_ns"] / 1000.0 if cfg.get("link_latency_ns", 0) > 0 else 1.0
-        sw = cfg["switch_latency_ns"] / 1000.0 if cfg.get("switch_latency_ns", 0) > 0 else 0.0
-        return hop, sw
+        rail3_file = stock_topo.get("rail3_topo_file")
+        if rail3_file:
+            cfg = _read_fabric_file_settings("rail3", rail3_file)
+            hop = cfg["link_latency_ns"] / 1000.0 if cfg["link_latency_ns"] > 0 else 1.0
+            sw = cfg["switch_latency_ns"] / 1000.0 if cfg["switch_latency_ns"] > 0 else 0.0
+            return hop, sw
+        return 1.0, 0.0
     if kind in ("rail_ocs", "rail_ocs3"):
         file_key = "ocs_topo_file" if kind == "rail_ocs" else "ocs3_topo_file"
-        cfg = _parse_config_line_topo(stock_topo.get(file_key))
-        hop = cfg["link_latency_ns"] / 1000.0 if "link_latency_ns" in cfg else 1.0
-        sw = cfg["switch_latency_ns"] / 1000.0 if "switch_latency_ns" in cfg else 0.0
-        return hop, sw
+        topo_file = stock_topo.get(file_key)
+        if topo_file:
+            cfg = _read_fabric_file_settings(kind, topo_file)
+            return cfg["link_latency_ns"] / 1000.0, cfg["switch_latency_ns"] / 1000.0
+        return 1.0, 0.0
     return 1.0, 0.0
+
+
+def _resolve_effective_runner_hardware(
+    args: argparse.Namespace,
+    *,
+    cwnd_was_derived: bool,
+    paths_was_derived: bool,
+    rail_ocs_gen: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Resolve effective native hardware values and active CLI hardware flags once for both diffing and guards."""
+    topo_kind = str(args.topology)
+    active = set(_SHARED_HARDWARE_CLI_FLAGS)
+    eff: Dict[str, Any] = {
+        "topo_kind": topo_kind,
+        "paths": int(args.paths),
+        "linkspeed_mbps": int(args.linkspeed_mbps),
+        "compare_linkspeed": True,
+        "hop_latency_us": None,
+        "hop_diff_key": "topology.latency_ns",
+        "switch_latency_us": None,
+        "switch_diff_key": "topology.switch_latency_ns",
+        "topo_fields": (),
+        "topo_file_attr": None,
+        "topo_file_val": None,
+        "mixnet_values": {},
+        "active_cli_flags": active,
+    }
+
+    if topo_kind == "rail":
+        active.update(("spines", "servers_per_tor", "latency_ns", "switch_latency_ns", "hop_latency_us", "switch_latency_us"))
+        eff["topo_fields"] = (
+            ("spines", int(args.spines or 0)),
+            ("servers_per_tor", int(args.servers_per_tor or 0)),
+        )
+        if args.hop_latency_us is not None:
+            eff["hop_latency_us"], eff["hop_diff_key"] = float(args.hop_latency_us), "topology.hop_latency_us"
+        else:
+            eff["hop_latency_us"], eff["hop_diff_key"] = int(args.latency_ns) / 1000.0, "topology.latency_ns"
+        if args.switch_latency_us is not None:
+            eff["switch_latency_us"], eff["switch_diff_key"] = float(args.switch_latency_us), "topology.switch_latency_us"
+        else:
+            eff["switch_latency_us"], eff["switch_diff_key"] = int(args.switch_latency_ns) / 1000.0, "topology.switch_latency_ns"
+    elif topo_kind == "fattree":
+        active.update(("tor_down", "fattree_oversub", "latency_ns", "switch_latency_ns"))
+        eff["topo_fields"] = (
+            ("tor_down", int(args.tor_down)),
+            ("fattree_oversub", int(args.fattree_oversub)),
+        )
+        eff["hop_latency_us"] = int(args.latency_ns) / 1000.0
+        eff["switch_latency_us"] = int(args.switch_latency_ns) / 1000.0
+    elif topo_kind == "fattree3":
+        active.update(("podsize", "tor_down", "tor_up", "fattree_oversub", "latency_ns", "switch_latency_ns"))
+        eff_tor_up = effective_fattree3_tor_up(
+            int(args.tor_up), int(args.tor_down), int(args.fattree_oversub)
+        )
+        eff["topo_fields"] = (
+            ("podsize", int(args.podsize)),
+            ("tor_down", int(args.tor_down)),
+            ("tor_up", eff_tor_up),
+            ("fattree_oversub", int(args.fattree_oversub)),
+        )
+        eff["hop_latency_us"] = int(args.latency_ns) / 1000.0
+        eff["switch_latency_us"] = int(args.switch_latency_ns) / 1000.0
+    elif topo_kind == "rail3":
+        rail3_file = getattr(args, "rail3_topo_file", None)
+        active.add("rail3_topo_file")
+        eff["topo_file_attr"], eff["topo_file_val"] = "rail3_topo_file", rail3_file
+        cfg = _read_fabric_file_settings("rail3", rail3_file)
+        if cfg["link_speed_gbps"] > 0.0:
+            eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+            if not cwnd_was_derived:
+                active.discard("linkspeed_mbps")
+        if cfg["link_latency_ns"] > 0:
+            eff["hop_latency_us"], eff["hop_diff_key"] = cfg["link_latency_ns"] / 1000.0, "topology.latency_ns"
+        else:
+            active.add("hop_latency_us")
+            eff["hop_latency_us"] = float(args.hop_latency_us) if args.hop_latency_us is not None else 1.0
+            eff["hop_diff_key"] = "topology.hop_latency_us"
+        if cfg["switch_latency_ns"] > 0:
+            eff["switch_latency_us"], eff["switch_diff_key"] = cfg["switch_latency_ns"] / 1000.0, "topology.switch_latency_ns"
+        else:
+            active.add("switch_latency_us")
+            eff["switch_latency_us"] = float(args.switch_latency_us) if args.switch_latency_us is not None else 0.0
+            eff["switch_diff_key"] = "topology.switch_latency_us"
+    elif topo_kind == "rail_ocs":
+        if rail_ocs_gen is not None:
+            active.update(("spines", "servers_per_tor"))
+            if rail_ocs_gen["speed_is_yaml_pinned"] and not cwnd_was_derived:
+                active.discard("linkspeed_mbps")
+            if not rail_ocs_gen["link_latency_is_yaml_pinned"]:
+                active.add("latency_ns")
+            if not rail_ocs_gen["switch_latency_is_yaml_pinned"]:
+                active.add("switch_latency_ns")
+            eff["linkspeed_mbps"] = int(round(rail_ocs_gen["link_speed_gbps"] * 1000.0))
+            eff["hop_latency_us"] = rail_ocs_gen["link_latency_ns"] / 1000.0
+            eff["switch_latency_us"] = rail_ocs_gen["switch_latency_ns"] / 1000.0
+            eff["topo_fields"] = (
+                ("spines", int(rail_ocs_gen["planes"])),
+                ("servers_per_tor", int(rail_ocs_gen["servers_per_tor"])),
+            )
+        else:
+            ocs_file = getattr(args, "ocs_topo_file", None)
+            if not ocs_file:
+                raise ValueError("topology=rail_ocs requires --ocs-topo-file")
+            active.add("ocs_topo_file")
+            if paths_was_derived:
+                active.add("spines")
+            if not cwnd_was_derived:
+                active.discard("linkspeed_mbps")
+            eff["topo_file_attr"], eff["topo_file_val"] = "ocs_topo_file", ocs_file
+            cfg = _read_fabric_file_settings("rail_ocs", ocs_file)
+            if cfg["link_speed_gbps"] > 0.0:
+                eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+            else:
+                eff["compare_linkspeed"] = False
+            eff["hop_latency_us"] = cfg["link_latency_ns"] / 1000.0
+            eff["switch_latency_us"] = cfg["switch_latency_ns"] / 1000.0
+    elif topo_kind == "rail_ocs3":
+        ocs3_file = getattr(args, "ocs3_topo_file", None)
+        active.add("ocs3_topo_file")
+        if not cwnd_was_derived:
+            active.discard("linkspeed_mbps")
+        eff["topo_file_attr"], eff["topo_file_val"] = "ocs3_topo_file", ocs3_file
+        cfg = _read_fabric_file_settings("rail_ocs3", ocs3_file)
+        if cfg["link_speed_gbps"] > 0.0:
+            eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+        else:
+            eff["compare_linkspeed"] = False
+        eff["hop_latency_us"] = cfg["link_latency_ns"] / 1000.0
+        eff["switch_latency_us"] = cfg["switch_latency_ns"] / 1000.0
+    elif topo_kind == "mixnet":
+        # main_ndp.cpp:1014 always sizes NdpPullPacer from CLI -linkspeed, so linkspeed_mbps stays active.
+        active.update(_TOPOLOGY_HARDWARE_CLI_FLAGS["mixnet"])
+        eff["mixnet_values"] = {
+            attr: getattr(args, attr, None)
+            for attr in _TOPOLOGY_HARDWARE_CLI_FLAGS["mixnet"]
+            if attr not in ("hop_latency_us", "switch_latency_us")
+        }
+        eff["hop_latency_us"] = float(args.hop_latency_us) if args.hop_latency_us is not None else 1.0
+        eff["hop_diff_key"] = "topology.hop_latency_us"
+        eff["switch_latency_us"] = float(args.switch_latency_us) if args.switch_latency_us is not None else 0.0
+        eff["switch_diff_key"] = "topology.switch_latency_us"
+
+    return eff
 
 
 def _runner_hardware_diffs(
     args: argparse.Namespace,
+    eff: Dict[str, Any],
     stock_hw: Dict[str, Any],
     *,
     spec_overrides: Sequence[str],
     cli_nvlink_bw_GBps: Optional[float],
+    exported_nvlink_bw_GBps: Optional[float],
 ) -> Tuple[str, ...]:
     """Compare effective runner hardware consumed by the active topology against stock hardware."""
     stock_topo = stock_hw["topology"]
     stock_net = stock_hw["network"]
     stock_intra = stock_hw["intra_server"]
-    topo_kind = str(args.topology)
+    topo_kind = eff["topo_kind"]
     diffs: set[str] = set()
-    eff_linkspeed_mbps = int(args.linkspeed_mbps)
-    compare_linkspeed = True
 
     if topo_kind != str(stock_topo["kind"]):
         diffs.add("topology.kind")
-    if int(args.paths) != int(stock_topo["paths"]):
+    if eff["paths"] != int(stock_topo["paths"]):
         diffs.add("topology.paths")
 
-    if topo_kind == "rail":
-        for field_name, eff, base in (
-            ("topology.spines", int(args.spines or 0), int(stock_topo["spines"])),
-            ("topology.servers_per_tor", int(args.servers_per_tor or 0), int(stock_topo["servers_per_tor"])),
-        ):
-            if eff != base:
-                diffs.add(field_name)
-        if args.hop_latency_us is not None:
-            if float(args.hop_latency_us) != int(stock_topo["latency_ns"]) / 1000.0:
-                diffs.add("topology.hop_latency_us")
-        elif int(args.latency_ns) != int(stock_topo["latency_ns"]):
-            diffs.add("topology.latency_ns")
-        if args.switch_latency_us is not None:
-            if float(args.switch_latency_us) != int(stock_topo["switch_latency_ns"]) / 1000.0:
-                diffs.add("topology.switch_latency_us")
-        elif int(args.switch_latency_ns) != int(stock_topo["switch_latency_ns"]):
-            diffs.add("topology.switch_latency_ns")
-    elif topo_kind == "fattree":
-        for field_name, eff, base in (
-            ("topology.tor_down", int(args.tor_down), int(stock_topo["tor_down"])),
-            ("topology.fattree_oversub", int(args.fattree_oversub), int(stock_topo["fattree_oversub"])),
-            ("topology.latency_ns", int(args.latency_ns), int(stock_topo["latency_ns"])),
-            ("topology.switch_latency_ns", int(args.switch_latency_ns), int(stock_topo["switch_latency_ns"])),
-        ):
-            if eff != base:
-                diffs.add(field_name)
-    elif topo_kind == "fattree3":
-        eff_tor_up = effective_fattree3_tor_up(
-            int(args.tor_up), int(args.tor_down), int(args.fattree_oversub)
-        )
-        stock_tor_up = effective_fattree3_tor_up(
-            int(stock_topo["tor_up"]), int(stock_topo["tor_down"]), int(stock_topo["fattree_oversub"])
-        )
-        for field_name, eff, base in (
-            ("topology.podsize", int(args.podsize), int(stock_topo["podsize"])),
-            ("topology.tor_down", int(args.tor_down), int(stock_topo["tor_down"])),
-            ("topology.tor_up", eff_tor_up, stock_tor_up),
-            ("topology.fattree_oversub", int(args.fattree_oversub), int(stock_topo["fattree_oversub"])),
-            ("topology.latency_ns", int(args.latency_ns), int(stock_topo["latency_ns"])),
-            ("topology.switch_latency_ns", int(args.switch_latency_ns), int(stock_topo["switch_latency_ns"])),
-        ):
-            if eff != base:
-                diffs.add(field_name)
-    elif topo_kind == "rail3":
-        rail3_file = getattr(args, "rail3_topo_file", None)
-        if rail3_file and rail3_file != stock_topo.get("rail3_topo_file"):
-            diffs.add("topology.rail3_topo_file")
-        cfg = _parse_config_line_topo(rail3_file)
-        if cfg.get("link_speed_gbps", 0.0) > 0.0:
-            eff_linkspeed_mbps = int(round(cfg["link_speed_gbps"] * 1000.0))
-        stock_hop_us, stock_sw_us = _stock_effective_delays_us(stock_topo)
-        if cfg.get("link_latency_ns", 0) > 0:
-            eff_hop_us, hop_key = cfg["link_latency_ns"] / 1000.0, "topology.latency_ns"
-        else:
-            eff_hop_us = float(args.hop_latency_us) if args.hop_latency_us is not None else 1.0
-            hop_key = "topology.hop_latency_us"
-        if eff_hop_us != stock_hop_us:
-            diffs.add(hop_key)
-        if cfg.get("switch_latency_ns", 0) > 0:
-            eff_sw_us, sw_key = cfg["switch_latency_ns"] / 1000.0, "topology.switch_latency_ns"
-        else:
-            eff_sw_us = float(args.switch_latency_us) if args.switch_latency_us is not None else 0.0
-            sw_key = "topology.switch_latency_us"
-        if eff_sw_us != stock_sw_us:
-            diffs.add(sw_key)
-    elif topo_kind in ("rail_ocs", "rail_ocs3"):
-        file_attr = "ocs_topo_file" if topo_kind == "rail_ocs" else "ocs3_topo_file"
-        topo_file = getattr(args, file_attr, None)
-        if topo_file and topo_file != stock_topo.get(file_attr):
-            diffs.add(f"topology.{file_attr}")
-        cfg = _parse_config_line_topo(topo_file)
-        if "link_speed_gbps" in cfg:
-            eff_linkspeed_mbps = int(round(cfg["link_speed_gbps"] * 1000.0))
-        else:
-            compare_linkspeed = False
-        stock_hop_us, stock_sw_us = _stock_effective_delays_us(stock_topo)
-        if "link_latency_ns" in cfg and cfg["link_latency_ns"] / 1000.0 != stock_hop_us:
-            diffs.add("topology.latency_ns")
-        if "switch_latency_ns" in cfg and cfg["switch_latency_ns"] / 1000.0 != stock_sw_us:
-            diffs.add("topology.switch_latency_ns")
-    elif topo_kind == "mixnet":
-        for attr in _TOPOLOGY_HARDWARE_CLI_FLAGS["mixnet"]:
-            if attr in ("hop_latency_us", "switch_latency_us"):
-                continue
-            val = getattr(args, attr, None)
-            if val not in (None, "", 0, False):
-                diffs.add(f"topology.{attr}")
-        stock_hop_us, stock_sw_us = _stock_effective_delays_us(stock_topo)
-        eff_hop_us = float(args.hop_latency_us) if args.hop_latency_us is not None else 1.0
-        eff_sw_us = float(args.switch_latency_us) if args.switch_latency_us is not None else 0.0
-        if eff_hop_us != stock_hop_us:
-            diffs.add("topology.hop_latency_us")
-        if eff_sw_us != stock_sw_us:
-            diffs.add("topology.switch_latency_us")
-        if float(getattr(args, "mixnet_ocs_link_speed_gbps", 0.0) or 0.0) > 0.0:
-            compare_linkspeed = False
+    for name, eff_val in eff["topo_fields"]:
+        base_val = int(stock_topo[name])
+        if topo_kind == "fattree3" and name == "tor_up":
+            base_val = effective_fattree3_tor_up(
+                int(stock_topo["tor_up"]), int(stock_topo["tor_down"]), int(stock_topo["fattree_oversub"])
+            )
+        if eff_val != base_val:
+            diffs.add(f"topology.{name}")
 
-    for field_name, eff, base in (
+    if eff["topo_file_attr"] and eff["topo_file_val"] and eff["topo_file_val"] != stock_topo.get(eff["topo_file_attr"]):
+        diffs.add(f"topology.{eff['topo_file_attr']}")
+
+    for attr, val in eff["mixnet_values"].items():
+        if val not in (None, "", 0, False):
+            diffs.add(f"topology.{attr}")
+
+    stock_hop_us, stock_sw_us = _stock_effective_delays_us(stock_topo)
+    if eff["hop_latency_us"] is not None and eff["hop_latency_us"] != stock_hop_us:
+        diffs.add(eff["hop_diff_key"])
+    if eff["switch_latency_us"] is not None and eff["switch_latency_us"] != stock_sw_us:
+        diffs.add(eff["switch_diff_key"])
+
+    for field_name, eff_val, base_val in (
         *(
-            (("network.linkspeed_mbps", eff_linkspeed_mbps, int(stock_net["linkspeed_mbps"])),)
-            if compare_linkspeed
+            (("network.linkspeed_mbps", eff["linkspeed_mbps"], int(stock_net["linkspeed_mbps"])),)
+            if eff["compare_linkspeed"]
             else ()
         ),
         ("network.mtu", int(args.mtu), int(stock_net["mtu"])),
@@ -2613,24 +2793,28 @@ def _runner_hardware_diffs(
         ("network.cwnd", int(args.cwnd), int(stock_net["cwnd"])),
         ("network.rail_selection", str(args.rail_selection), str(stock_net["rail_selection"])),
     ):
-        if eff != base:
+        if eff_val != base_val:
             diffs.add(field_name)
     if str(args.queue_type) != "composite":
         diffs.add("network.queue_type")
 
     stock_has_nvlink = stock_intra["model"] == "nvlink_analytic"
     eff_has_nvlink = args.nvlink_bw_GBps is not None
-    stock_bw = float(stock_intra["nvlink_one_way_bw_GBps"] * stock_intra["nvlink_efficiency"])
+    stock_bw = (
+        float(stock_intra["nvlink_one_way_bw_GBps"] * stock_intra["nvlink_efficiency"])
+        if stock_has_nvlink
+        else None
+    )
     bw_spec_keys = {"intra_server.nvlink_one_way_bw_GBps", "intra_server.nvlink_efficiency"}
+    spec_bw_diffs = [item for item in spec_overrides if item in bw_spec_keys]
     for item in spec_overrides:
         if not item.startswith("intra_server."):
             continue
-        if item in ("intra_server.model", "intra_server.nvlink_latency_us", "intra_server.nvlink_bw_GBps"):
-            continue
-        if item in bw_spec_keys and (
-            cli_nvlink_bw_GBps is not None
-            or not (stock_has_nvlink and eff_has_nvlink)
-            or float(args.nvlink_bw_GBps) == stock_bw
+        if item in (
+            "intra_server.model",
+            "intra_server.nvlink_latency_us",
+            "intra_server.nvlink_bw_GBps",
+            *bw_spec_keys,
         ):
             continue
         diffs.add(item)
@@ -2640,11 +2824,17 @@ def _runner_hardware_diffs(
         stock_lat = float(stock_intra["nvlink_latency_us"])
         if float(args.nvlink_latency_us) != stock_lat:
             diffs.add("intra_server.nvlink_latency_us")
-        if cli_nvlink_bw_GBps is not None:
-            if float(args.nvlink_bw_GBps) != stock_bw:
+        eff_bw = float(args.nvlink_bw_GBps)
+        if eff_bw != stock_bw:
+            if (
+                cli_nvlink_bw_GBps is None
+                and spec_bw_diffs
+                and exported_nvlink_bw_GBps is not None
+                and eff_bw == float(exported_nvlink_bw_GBps)
+            ):
+                diffs.update(spec_bw_diffs)
+            else:
                 diffs.add("intra_server.nvlink_bw_GBps")
-        elif float(args.nvlink_bw_GBps) != stock_bw and not (diffs & bw_spec_keys):
-            diffs.add("intra_server.nvlink_bw_GBps")
 
     return tuple(sorted(diffs))
 
@@ -2655,17 +2845,26 @@ def _resolve_runner_group_profile(
     *,
     cli_flags: set[str],
     cli_nvlink_bw_GBps: Optional[float],
+    cwnd_was_derived: bool,
+    paths_was_derived: bool,
+    rail_ocs_gen: Optional[Dict[str, Any]],
 ) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...]]:
     """Resolve effective ring tuning record and hardware override diagnostics for multi-tensor all-gather."""
     if not (is_byte_vector(args.tensor_bytes) and len(args.tensor_bytes) > 1):
         return None, ()
 
+    eff_hw = _resolve_effective_runner_hardware(
+        args,
+        cwnd_was_derived=cwnd_was_derived,
+        paths_was_derived=paths_was_derived,
+        rail_ocs_gen=rail_ocs_gen,
+    )
     binding_cli = sorted(name for name in _ALLGATHER_BINDING_CLI_FLAGS if name in cli_flags)
-    active_hw_names = _active_hardware_cli_flags(args)
-    hw_cli = sorted(name for name in cli_flags if name in active_hw_names)
+    hw_cli = sorted(name for name in cli_flags if name in eff_hw["active_cli_flags"])
     spec_coll = spec.get("collective") if isinstance(spec.get("collective"), dict) else {}
     spec_record = copy_ring_tuning_record(_spec_get(spec, "collective.ring_tuning_record", None))
     spec_overrides = tuple(_spec_get(spec, "collective.overridden_hardware_fields", ()) or ())
+    exported_nvlink_bw = spec.get("scenario_profile_exported_nvlink_bw_GBps")
     has_profile_key = bool(spec) and ("scenario_profile" in spec)
     profile_name = spec.get("scenario_profile") if has_profile_key else None
 
@@ -2700,7 +2899,12 @@ def _resolve_runner_group_profile(
                     f"{stock_hw['gpus_per_server']} GPUs; the cluster has {args.gpus_per_server}"
                 )
             return spec_record, _runner_hardware_diffs(
-                args, stock_hw, spec_overrides=spec_overrides, cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+                args,
+                eff_hw,
+                stock_hw,
+                spec_overrides=spec_overrides,
+                cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+                exported_nvlink_bw_GBps=exported_nvlink_bw,
             )
         if hw_cli:
             raise ValueError(
@@ -2737,7 +2941,12 @@ def _resolve_runner_group_profile(
         parallelism=parallelism,
     )
     diffs = _runner_hardware_diffs(
-        args, stock_hardware_snapshot(stock), spec_overrides=spec_overrides, cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+        args,
+        eff_hw,
+        stock_hardware_snapshot(stock),
+        spec_overrides=spec_overrides,
+        cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+        exported_nvlink_bw_GBps=exported_nvlink_bw,
     )
     return record, diffs
 
@@ -2928,6 +3137,7 @@ def main(argv: list[str]) -> int:
         args.mtu = 9216
     if args.q is None:
         args.q = 64
+    cwnd_was_derived = args.cwnd is None
     if args.cwnd is None:
         args.cwnd = max(8, args.linkspeed_mbps // 6250)
     if args.end_us is None:
@@ -2962,6 +3172,7 @@ def main(argv: list[str]) -> int:
             if inferred_spt:
                 args.servers_per_tor = int(inferred_spt)
     # paths default (after spec merge + after topology-related defaults)
+    paths_was_derived = args.paths is None
     if args.paths is None:
         if args.topology == "rail":
             # If user explicitly provided spines/servers_per_tor, infer paths from spines.
@@ -3175,14 +3386,52 @@ def main(argv: list[str]) -> int:
         print(f"Error: heartbeat_s must be an integer >= 0 s; got {args.heartbeat_s!r}.", file=sys.stderr)
         return 2
 
+    rail_ocs_gen: Optional[Dict[str, Any]] = None
+    if args.topology == "rail_ocs":
+        rail_ocs_cfg = _spec_get(spec, "topology.rail_ocs", {})
+        if not isinstance(rail_ocs_cfg, dict):
+            rail_ocs_cfg = {}
+        if _as_bool(rail_ocs_cfg.get("generate", False), default=False):
+            # Checked before group resolution or file creation, so a rejected delay leaves outputs untouched.
+            rail_ocs_defaults_ns = {
+                "link_latency_ns": args.latency_ns,
+                "switch_latency_ns": args.switch_latency_ns,
+                "ocs_link_latency_ns": 50,
+                "ocs_switch_latency_ns": 0,
+            }
+            rail_ocs_delays_ns = {
+                name: default if rail_ocs_cfg.get(name) is None else rail_ocs_cfg[name]
+                for name, default in rail_ocs_defaults_ns.items()
+            }
+            validate_ns_delays({f"rail_ocs.{name}": delay for name, delay in rail_ocs_delays_ns.items()})
+            yaml_link_speed_gbps = _as_float(rail_ocs_cfg.get("link_speed_gbps", 0.0), default=0.0)
+            speed_is_yaml_pinned = yaml_link_speed_gbps > 0.0
+            eff_link_speed_gbps = yaml_link_speed_gbps if speed_is_yaml_pinned else float(int(args.linkspeed_mbps)) / 1000.0
+            rail_ocs_gen = {
+                "cfg": rail_ocs_cfg,
+                "planes": int(args.spines),
+                "servers_per_tor": int(args.servers_per_tor) if args.servers_per_tor not in (None, 0) else int(args.servers),
+                "link_speed_gbps": eff_link_speed_gbps,
+                "speed_is_yaml_pinned": speed_is_yaml_pinned,
+                "link_latency_ns": int(rail_ocs_delays_ns["link_latency_ns"]),
+                "link_latency_is_yaml_pinned": rail_ocs_cfg.get("link_latency_ns") is not None,
+                "switch_latency_ns": int(rail_ocs_delays_ns["switch_latency_ns"]),
+                "switch_latency_is_yaml_pinned": rail_ocs_cfg.get("switch_latency_ns") is not None,
+                "ocs_link_latency_ns": int(rail_ocs_delays_ns["ocs_link_latency_ns"]),
+                "ocs_switch_latency_ns": int(rail_ocs_delays_ns["ocs_switch_latency_ns"]),
+            }
+
     try:
         ring_tuning_record, overridden_hardware_fields = _resolve_runner_group_profile(
             args,
             spec,
             cli_flags=cli_flags,
             cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+            cwnd_was_derived=cwnd_was_derived,
+            paths_was_derived=paths_was_derived,
+            rail_ocs_gen=rail_ocs_gen,
         )
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError, OSError) as exc:
         print(f"Error: {exc}.", file=sys.stderr)
         return 2
 
@@ -3228,91 +3477,73 @@ def main(argv: list[str]) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # YAML-as-truth: auto-generate RailOCS topo/schedule into out_dir when enabled.
-    if args.topology == "rail_ocs":
-        rail_ocs_cfg = _spec_get(spec, "topology.rail_ocs", {})
-        if not isinstance(rail_ocs_cfg, dict):
-            rail_ocs_cfg = {}
-        gen_enabled = _as_bool(rail_ocs_cfg.get("generate", False), default=False)
-        if gen_enabled:
-            # Checked before the schedule is written, so a rejected delay leaves both inputs as they were.
-            rail_ocs_defaults_ns = {"link_latency_ns": args.latency_ns, "switch_latency_ns": args.switch_latency_ns,
-                                    "ocs_link_latency_ns": 50, "ocs_switch_latency_ns": 0}
-            rail_ocs_delays_ns = {
-                name: default if rail_ocs_cfg.get(name) is None else rail_ocs_cfg[name]
-                for name, default in rail_ocs_defaults_ns.items()
-            }
-            validate_ns_delays({f"rail_ocs.{name}": delay for name, delay in rail_ocs_delays_ns.items()})
-            planes = int(args.spines)
-            servers_per_tor = int(args.servers_per_tor) if args.servers_per_tor not in (None, 0) else int(args.servers)
+    if rail_ocs_gen is not None:
+        rail_ocs_cfg = rail_ocs_gen["cfg"]
+        planes = rail_ocs_gen["planes"]
+        servers_per_tor = rail_ocs_gen["servers_per_tor"]
 
-            # Derive rail ToR count (must match C++ logic in main_ndp.cpp).
-            rail_splits = (int(args.servers) + (servers_per_tor - 1)) // servers_per_tor
-            tors = int(args.gpus_per_server) * rail_splits
+        # Derive rail ToR count (must match C++ logic in main_ndp.cpp).
+        rail_splits = (int(args.servers) + (servers_per_tor - 1)) // servers_per_tor
+        tors = int(args.gpus_per_server) * rail_splits
 
-            # Schedule spec
-            sched = rail_ocs_cfg.get("schedule", {})
-            if not isinstance(sched, dict):
-                sched = {}
-            schedule_file = sched.get("file", _spec_get(spec, "topology.rail_ocs.schedule_file", ""))
-            schedule_path: Path
-            if schedule_file:
-                schedule_path = Path(str(schedule_file)).expanduser()
-                if not schedule_path.is_absolute():
-                    # Interpret relative to repo root for convenience.
-                    schedule_path = (REPO_ROOT / schedule_path).resolve()
-                strict = _as_bool(sched.get("validate", True), default=True)
-                if strict:
-                    validate_rail_ocs_schedule_file(
-                        schedule_path,
-                        tors=tors,
-                        planes=planes,
-                        require_all_planes=_as_bool(sched.get("require_all_planes", True), default=True),
-                        slot=_as_int(sched.get("slot", 0), default=0),
-                    )
-            else:
-                pairs = _parse_pairs(sched.get("pairs", _spec_get(spec, "topology.rail_ocs.schedule_pairs", None)))
-                repeat_across_planes = _as_bool(sched.get("repeat_across_planes", True), default=True)
-                schedule_path = out_dir / "rail_ocs.schedule"
-                generate_rail_ocs_schedule(
+        # Schedule spec
+        sched = rail_ocs_cfg.get("schedule", {})
+        if not isinstance(sched, dict):
+            sched = {}
+        schedule_file = sched.get("file", _spec_get(spec, "topology.rail_ocs.schedule_file", ""))
+        schedule_path: Path
+        if schedule_file:
+            schedule_path = Path(str(schedule_file)).expanduser()
+            if not schedule_path.is_absolute():
+                # Interpret relative to repo root for convenience.
+                schedule_path = (REPO_ROOT / schedule_path).resolve()
+            strict = _as_bool(sched.get("validate", True), default=True)
+            if strict:
+                validate_rail_ocs_schedule_file(
                     schedule_path,
                     tors=tors,
                     planes=planes,
-                    pairs=pairs,
+                    require_all_planes=_as_bool(sched.get("require_all_planes", True), default=True),
                     slot=_as_int(sched.get("slot", 0), default=0),
-                    repeat_across_planes=repeat_across_planes,
                 )
-
-            # Topo params (defaults chosen to match existing hand-written topo files)
-            link_speed_gbps = _as_float(rail_ocs_cfg.get("link_speed_gbps", 0.0), default=0.0)
-            if link_speed_gbps <= 0:
-                # fall back to CLI linkspeed_mbps
-                link_speed_gbps = float(int(args.linkspeed_mbps)) / 1000.0
-
-            topo_path = out_dir / "rail_ocs.topo"
-            generate_rail_ocs_topo(
-                topo_path,
-                servers=int(args.servers),
-                gpus_per_server=int(args.gpus_per_server),
-                servers_per_tor=int(servers_per_tor),
-                planes=int(planes),
-                link_speed_gbps=float(link_speed_gbps),
-                link_latency_ns=int(rail_ocs_delays_ns["link_latency_ns"]),
-                switch_latency_ns=int(rail_ocs_delays_ns["switch_latency_ns"]),
-                ocs_queue_pkts=_as_int(rail_ocs_cfg.get("ocs_queue_pkts", 1), default=1),
-                ocs_no_drop=_as_bool(rail_ocs_cfg.get("ocs_no_drop", True), default=True),
-                ocs_queue_type=str(rail_ocs_cfg.get("ocs_queue_type", "fifo") or "fifo"),
-                ocs_cut_through=_as_bool(rail_ocs_cfg.get("ocs_cut_through", False), default=False),
-                ocs_link_latency_ns=int(rail_ocs_delays_ns["ocs_link_latency_ns"]),
-                ocs_switch_latency_ns=int(rail_ocs_delays_ns["ocs_switch_latency_ns"]),
-                slot_us=_as_float(rail_ocs_cfg.get("slot_us", 5), default=5.0),
-                reconfig_us=_as_float(rail_ocs_cfg.get("reconfig_us", 0), default=0.0),
-                schedule_file=schedule_path.resolve(),
+        else:
+            pairs = _parse_pairs(sched.get("pairs", _spec_get(spec, "topology.rail_ocs.schedule_pairs", None)))
+            repeat_across_planes = _as_bool(sched.get("repeat_across_planes", True), default=True)
+            schedule_path = out_dir / "rail_ocs.schedule"
+            generate_rail_ocs_schedule(
+                schedule_path,
+                tors=tors,
+                planes=planes,
+                pairs=pairs,
+                slot=_as_int(sched.get("slot", 0), default=0),
+                repeat_across_planes=repeat_across_planes,
             )
 
-            # Override args.ocs_topo_file to point to generated topo.
-            if args.ocs_topo_file:
-                _eprint(_red(f"[htsim_runner] WARNING: ignoring spec(topology.ocs_topo_file)={args.ocs_topo_file!r} because topology.rail_ocs.generate=true"))
-            args.ocs_topo_file = str(topo_path.resolve())
+        topo_path = out_dir / "rail_ocs.topo"
+        generate_rail_ocs_topo(
+            topo_path,
+            servers=int(args.servers),
+            gpus_per_server=int(args.gpus_per_server),
+            servers_per_tor=int(servers_per_tor),
+            planes=int(planes),
+            link_speed_gbps=float(rail_ocs_gen["link_speed_gbps"]),
+            link_latency_ns=int(rail_ocs_gen["link_latency_ns"]),
+            switch_latency_ns=int(rail_ocs_gen["switch_latency_ns"]),
+            ocs_queue_pkts=_as_int(rail_ocs_cfg.get("ocs_queue_pkts", 1), default=1),
+            ocs_no_drop=_as_bool(rail_ocs_cfg.get("ocs_no_drop", True), default=True),
+            ocs_queue_type=str(rail_ocs_cfg.get("ocs_queue_type", "fifo") or "fifo"),
+            ocs_cut_through=_as_bool(rail_ocs_cfg.get("ocs_cut_through", False), default=False),
+            ocs_link_latency_ns=int(rail_ocs_gen["ocs_link_latency_ns"]),
+            ocs_switch_latency_ns=int(rail_ocs_gen["ocs_switch_latency_ns"]),
+            slot_us=_as_float(rail_ocs_cfg.get("slot_us", 5), default=5.0),
+            reconfig_us=_as_float(rail_ocs_cfg.get("reconfig_us", 0), default=0.0),
+            schedule_file=schedule_path.resolve(),
+        )
+
+        # Override args.ocs_topo_file to point to generated topo.
+        if args.ocs_topo_file:
+            _eprint(_red(f"[htsim_runner] WARNING: ignoring spec(topology.ocs_topo_file)={args.ocs_topo_file!r} because topology.rail_ocs.generate=true"))
+        args.ocs_topo_file = str(topo_path.resolve())
 
     if args.print_args:
         # For printing only: fill in derived topology params to avoid confusing "0"/None defaults.

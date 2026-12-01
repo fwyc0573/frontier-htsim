@@ -599,8 +599,14 @@ def get_scenario_profile_builder(name: str) -> ScenarioProfileBuilder:
 
     def _bound_builder(*args: Any, **kwargs: Any) -> Scenario:
         sc = raw(*args, **kwargs)
-        if isinstance(sc, Scenario) and sc.scenario_profile != name:
-            return replace(sc, scenario_profile=name)
+        if isinstance(sc, Scenario):
+            cur_builtin = is_builtin_scenario_profile(name)
+            if (
+                sc.scenario_profile != name
+                or not cur_builtin
+                or getattr(sc, "_profile_is_builtin", None) is not cur_builtin
+            ):
+                return replace(sc, scenario_profile=name)
         return sc
 
     return _bound_builder
