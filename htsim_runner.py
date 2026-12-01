@@ -37,7 +37,7 @@ from collective_sim_core.allgather_plan import channel_work, plan_allgather
 from collective_sim_core.layout import pairwise_transfers
 from collective_sim_core.schema import (
     copy_ring_tuning_record, group_diagnostics, is_byte_matrix, is_byte_vector,
-    normalize_tensor_bytes, participant_group, unique_dims, validate_tensor_bytes,
+    normalize_tensor_bytes, participant_group, stock_hardware_snapshot, unique_dims, validate_tensor_bytes,
 )
 
 DIM_TP = "TP"
@@ -2386,44 +2386,215 @@ def run_htsim(
     )
 
 
-_RUNNER_SPEC_OVERRIDE_FLAGS = (
-    "collective_type", "domain_dims", "placement_order", "exclude_intra_server",
-    "use_triggers", "allreduce_model", "alltoall_model", "alltoall_channels",
-    "alltoall_chunk_bytes", "alltoall_chunk_inflight_per_peer", "allgather_model",
-    "reducescatter_model", "nchannels", "nvlink_latency_us", "nvlink_bw_GBps",
-    "topology", "participant_ranks", "nodes", "servers", "gpus_per_server",
-    "tp", "cp", "dp", "ep", "tensor_bytes", "linkspeed_mbps", "mtu", "q", "cwnd",
-    "rail_selection", "paths", "queue_type", "spines", "servers_per_tor",
-    "ocs_topo_file", "rail3_topo_file", "ocs3_topo_file", "mixnet_eps_topo_file",
-    "mixnet_ocs_schedule_file", "mixnet_ocs_planes", "mixnet_ocs_link_speed_gbps",
-    "mixnet_ocs_queue_pkts", "mixnet_ocs_no_drop", "mixnet_ocs_link_latency_ns",
-    "mixnet_ocs_switch_latency_ns", "podsize", "tor_down", "tor_up",
-    "fattree_oversub", "latency_ns", "switch_latency_ns", "hop_latency_us",
-    "switch_latency_us",
+_ALLGATHER_BINDING_CLI_FLAGS = (
+    "collective_type", "domain_dims", "placement_order", "allgather_model",
+    "nchannels", "participant_ranks", "nodes", "servers", "gpus_per_server",
+    "tp", "cp", "dp", "ep", "tensor_bytes",
 )
+
+_SHARED_HARDWARE_CLI_FLAGS = (
+    "topology", "linkspeed_mbps", "mtu", "q", "cwnd", "rail_selection",
+    "paths", "queue_type", "nvlink_latency_us", "nvlink_bw_GBps",
+)
+
+_TOPOLOGY_HARDWARE_CLI_FLAGS = {
+    "rail": ("spines", "servers_per_tor", "latency_ns", "switch_latency_ns", "hop_latency_us", "switch_latency_us"),
+    "rail3": ("rail3_topo_file",),
+    "rail_ocs": ("spines", "servers_per_tor", "ocs_topo_file", "latency_ns", "switch_latency_ns"),
+    "rail_ocs3": ("ocs3_topo_file",),
+    "mixnet": (
+        "mixnet_eps_topo_file", "mixnet_ocs_schedule_file", "mixnet_ocs_planes",
+        "mixnet_ocs_link_speed_gbps", "mixnet_ocs_queue_pkts", "mixnet_ocs_no_drop",
+        "mixnet_ocs_link_latency_ns", "mixnet_ocs_switch_latency_ns",
+    ),
+    "fattree": ("tor_down", "fattree_oversub", "latency_ns", "switch_latency_ns"),
+    "fattree3": ("podsize", "tor_down", "tor_up", "fattree_oversub", "latency_ns", "switch_latency_ns"),
+}
+
+_TRACKED_CLI_FLAGS = tuple(dict.fromkeys((
+    *_ALLGATHER_BINDING_CLI_FLAGS,
+    *_SHARED_HARDWARE_CLI_FLAGS,
+    *(flag for flags in _TOPOLOGY_HARDWARE_CLI_FLAGS.values() for flag in flags),
+)))
+
+
+def _runner_hardware_diffs(
+    args: argparse.Namespace,
+    stock_hw: Dict[str, Any],
+    *,
+    spec_overrides: Sequence[str],
+    cli_nvlink_bw_GBps: Optional[float],
+) -> Tuple[str, ...]:
+    """Compare effective runner hardware consumed by the active topology against stock hardware."""
+    stock_topo = stock_hw["topology"]
+    stock_net = stock_hw["network"]
+    stock_intra = stock_hw["intra_server"]
+    topo_kind = str(args.topology)
+    diffs: set[str] = set()
+
+    if topo_kind != str(stock_topo["kind"]):
+        diffs.add("topology.kind")
+    if int(args.paths) != int(stock_topo["paths"]):
+        diffs.add("topology.paths")
+
+    if topo_kind == "rail":
+        for field_name, eff, base in (
+            ("topology.spines", int(args.spines or 0), int(stock_topo["spines"])),
+            ("topology.servers_per_tor", int(args.servers_per_tor or 0), int(stock_topo["servers_per_tor"])),
+        ):
+            if eff != base:
+                diffs.add(field_name)
+        if args.hop_latency_us is not None:
+            if float(args.hop_latency_us) != int(stock_topo["latency_ns"]) / 1000.0:
+                diffs.add("topology.hop_latency_us")
+        elif int(args.latency_ns) != int(stock_topo["latency_ns"]):
+            diffs.add("topology.latency_ns")
+        if args.switch_latency_us is not None:
+            if float(args.switch_latency_us) != int(stock_topo["switch_latency_ns"]) / 1000.0:
+                diffs.add("topology.switch_latency_us")
+        elif int(args.switch_latency_ns) != int(stock_topo["switch_latency_ns"]):
+            diffs.add("topology.switch_latency_ns")
+    elif topo_kind == "fattree":
+        for field_name, eff, base in (
+            ("topology.tor_down", int(args.tor_down), int(stock_topo["tor_down"])),
+            ("topology.fattree_oversub", int(args.fattree_oversub), int(stock_topo["fattree_oversub"])),
+            ("topology.latency_ns", int(args.latency_ns), int(stock_topo["latency_ns"])),
+            ("topology.switch_latency_ns", int(args.switch_latency_ns), int(stock_topo["switch_latency_ns"])),
+        ):
+            if eff != base:
+                diffs.add(field_name)
+    elif topo_kind == "fattree3":
+        for field_name, eff, base in (
+            ("topology.podsize", int(args.podsize), int(stock_topo["podsize"])),
+            ("topology.tor_down", int(args.tor_down), int(stock_topo["tor_down"])),
+            ("topology.tor_up", int(args.tor_up), int(stock_topo["tor_up"])),
+            ("topology.fattree_oversub", int(args.fattree_oversub), int(stock_topo["fattree_oversub"])),
+            ("topology.latency_ns", int(args.latency_ns), int(stock_topo["latency_ns"])),
+            ("topology.switch_latency_ns", int(args.switch_latency_ns), int(stock_topo["switch_latency_ns"])),
+        ):
+            if eff != base:
+                diffs.add(field_name)
+    elif topo_kind == "rail3":
+        if getattr(args, "rail3_topo_file", None):
+            diffs.add("topology.rail3_topo_file")
+    elif topo_kind == "rail_ocs":
+        for field_name, eff, base in (
+            ("topology.spines", int(args.spines or 0), int(stock_topo["spines"])),
+            ("topology.servers_per_tor", int(args.servers_per_tor or 0), int(stock_topo["servers_per_tor"])),
+            ("topology.latency_ns", int(args.latency_ns), int(stock_topo["latency_ns"])),
+            ("topology.switch_latency_ns", int(args.switch_latency_ns), int(stock_topo["switch_latency_ns"])),
+        ):
+            if eff != base:
+                diffs.add(field_name)
+        if getattr(args, "ocs_topo_file", None):
+            diffs.add("topology.ocs_topo_file")
+    elif topo_kind == "rail_ocs3":
+        if getattr(args, "ocs3_topo_file", None):
+            diffs.add("topology.ocs3_topo_file")
+    elif topo_kind == "mixnet":
+        for attr in _TOPOLOGY_HARDWARE_CLI_FLAGS["mixnet"]:
+            val = getattr(args, attr, None)
+            if val not in (None, "", 0, False):
+                diffs.add(f"topology.{attr}")
+
+    for field_name, eff, base in (
+        ("network.linkspeed_mbps", int(args.linkspeed_mbps), int(stock_net["linkspeed_mbps"])),
+        ("network.mtu", int(args.mtu), int(stock_net["mtu"])),
+        ("network.q", int(args.q), int(stock_net["q"])),
+        ("network.cwnd", int(args.cwnd), int(stock_net["cwnd"])),
+        ("network.rail_selection", str(args.rail_selection), str(stock_net["rail_selection"])),
+    ):
+        if eff != base:
+            diffs.add(field_name)
+    if str(args.queue_type) != "composite":
+        diffs.add("network.queue_type")
+
+    bw_spec_keys = {"intra_server.nvlink_one_way_bw_GBps", "intra_server.nvlink_efficiency"}
+    for item in spec_overrides:
+        if not item.startswith("intra_server."):
+            continue
+        if item in ("intra_server.model", "intra_server.nvlink_latency_us", "intra_server.nvlink_bw_GBps"):
+            continue
+        if cli_nvlink_bw_GBps is not None and item in bw_spec_keys:
+            continue
+        diffs.add(item)
+    stock_has_nvlink = stock_intra["model"] == "nvlink_analytic"
+    eff_has_nvlink = args.nvlink_bw_GBps is not None
+    if stock_has_nvlink != eff_has_nvlink:
+        diffs.add("intra_server.model")
+    elif stock_has_nvlink and eff_has_nvlink:
+        stock_lat = float(stock_intra["nvlink_latency_us"])
+        stock_bw = float(stock_intra["nvlink_one_way_bw_GBps"] * stock_intra["nvlink_efficiency"])
+        if float(args.nvlink_latency_us) != stock_lat:
+            diffs.add("intra_server.nvlink_latency_us")
+        if cli_nvlink_bw_GBps is not None:
+            if float(args.nvlink_bw_GBps) != stock_bw:
+                diffs.add("intra_server.nvlink_bw_GBps")
+        elif float(args.nvlink_bw_GBps) != stock_bw and not (diffs & bw_spec_keys):
+            diffs.add("intra_server.nvlink_bw_GBps")
+
+    return tuple(sorted(diffs))
 
 
 def _resolve_runner_group_profile(
     args: argparse.Namespace,
     spec: Dict[str, Any],
     *,
-    cli_overrides: Sequence[str],
+    cli_flags: set[str],
     cli_nvlink_bw_GBps: Optional[float],
 ) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...]]:
     """Resolve effective ring tuning record and hardware override diagnostics for multi-tensor all-gather."""
     if not (is_byte_vector(args.tensor_bytes) and len(args.tensor_bytes) > 1):
         return None, ()
 
-    profile_name = spec.get("scenario_profile") if spec else None
+    binding_cli = sorted(name for name in _ALLGATHER_BINDING_CLI_FLAGS if name in cli_flags)
+    active_hw_names = set(_SHARED_HARDWARE_CLI_FLAGS) | set(_TOPOLOGY_HARDWARE_CLI_FLAGS.get(str(args.topology), ()))
+    hw_cli = sorted(name for name in cli_flags if name in active_hw_names)
+    spec_coll = spec.get("collective") if isinstance(spec.get("collective"), dict) else {}
+    spec_record = copy_ring_tuning_record(_spec_get(spec, "collective.ring_tuning_record", None))
     spec_overrides = tuple(_spec_get(spec, "collective.overridden_hardware_fields", ()) or ())
-    if profile_name is None:
-        spec_record = copy_ring_tuning_record(_spec_get(spec, "collective.ring_tuning_record", None))
-        if (spec_record is not None or spec_overrides) and cli_overrides:
+    has_profile_key = bool(spec) and ("scenario_profile" in spec)
+    profile_name = spec.get("scenario_profile") if has_profile_key else None
+
+    if not has_profile_key:
+        has_legacy_meta = any(k in spec_coll for k in ("protocol_source", "ring_tuning_record", "overridden_hardware_fields"))
+        if has_legacy_meta and (binding_cli or hw_cli):
             raise ValueError(
-                "spec carries profile tuning/override metadata without scenario_profile; "
-                f"cannot resolve CLI override(s) {sorted(cli_overrides)}"
+                "spec carries legacy profile metadata without scenario_profile; "
+                f"cannot resolve CLI override(s) {sorted(set(binding_cli) | set(hw_cli))}"
             )
         return spec_record, spec_overrides
+
+    if profile_name is None:
+        if (spec_record is not None or spec_overrides) and (binding_cli or hw_cli):
+            raise ValueError(
+                "anonymous spec carries explicit tuning/override metadata without scenario_profile; "
+                f"cannot resolve CLI override(s) {sorted(set(binding_cli) | set(hw_cli))}"
+            )
+        return spec_record, spec_overrides
+
+    if spec.get("scenario_profile_is_builtin") is False:
+        if not binding_cli and not hw_cli:
+            return spec_record, spec_overrides
+        if binding_cli:
+            raise ValueError(
+                f"custom scenario profile {profile_name!r} is process-local; "
+                f"cannot resolve communicator CLI override(s) {binding_cli} in runner subprocess"
+            )
+        stock_hw = spec.get("scenario_profile_stock")
+        if not isinstance(stock_hw, dict):
+            raise ValueError(
+                f"custom scenario profile {profile_name!r} lacks scenario_profile_stock; "
+                f"cannot resolve hardware CLI override(s) {hw_cli}"
+            )
+        if int(stock_hw["gpus_per_server"]) != int(args.gpus_per_server):
+            raise ValueError(
+                f"scenario profile {profile_name!r} describes servers with "
+                f"{stock_hw['gpus_per_server']} GPUs; the cluster has {args.gpus_per_server}"
+            )
+        return spec_record, _runner_hardware_diffs(
+            args, stock_hw, spec_overrides=spec_overrides, cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+        )
 
     from collective_sim_core.scenario_profiles import get_scenario_profile_builder, resolve_ring_tuning_record
     from collective_sim_core.schema import CollectiveConfig, ParallelismConfig
@@ -2452,83 +2623,10 @@ def _resolve_runner_group_profile(
         collective=collective,
         parallelism=parallelism,
     )
-
-    diffs: set[str] = set()
-    for field_name, eff, base in (
-        ("topology.kind", str(args.topology), stock.topology.kind),
-        ("topology.spines", int(args.spines or 0), stock.topology.spines),
-        ("topology.servers_per_tor", int(args.servers_per_tor or 0), stock.topology.servers_per_tor),
-        ("topology.paths", int(args.paths), stock.topology.paths),
-        ("topology.podsize", int(args.podsize), stock.topology.podsize),
-        ("topology.tor_down", int(args.tor_down), stock.topology.tor_down),
-        ("topology.tor_up", int(args.tor_up), stock.topology.tor_up),
-        ("topology.fattree_oversub", int(args.fattree_oversub), stock.topology.fattree_oversub),
-        ("network.linkspeed_mbps", int(args.linkspeed_mbps), stock.network.linkspeed_mbps),
-        ("network.mtu", int(args.mtu), stock.network.mtu),
-        ("network.q", int(args.q), stock.network.q),
-        ("network.cwnd", int(args.cwnd), stock.network.cwnd),
-        ("network.rail_selection", str(args.rail_selection), stock.network.rail_selection),
-    ):
-        if eff != base:
-            diffs.add(field_name)
-    if args.hop_latency_us is not None:
-        if float(args.hop_latency_us) != stock.topology.latency_ns / 1000.0:
-            diffs.add("topology.hop_latency_us")
-        if str(args.topology) != "rail" and int(args.latency_ns) != stock.topology.latency_ns:
-            diffs.add("topology.latency_ns")
-    elif int(args.latency_ns) != stock.topology.latency_ns:
-        diffs.add("topology.latency_ns")
-    if args.switch_latency_us is not None:
-        if float(args.switch_latency_us) != stock.topology.switch_latency_ns / 1000.0:
-            diffs.add("topology.switch_latency_us")
-        if str(args.topology) != "rail" and int(args.switch_latency_ns) != stock.topology.switch_latency_ns:
-            diffs.add("topology.switch_latency_ns")
-    elif int(args.switch_latency_ns) != stock.topology.switch_latency_ns:
-        diffs.add("topology.switch_latency_ns")
-    for field_name, attr in (
-        ("topology.ocs_topo_file", "ocs_topo_file"),
-        ("topology.rail3_topo_file", "rail3_topo_file"),
-        ("topology.ocs3_topo_file", "ocs3_topo_file"),
-        ("topology.mixnet_eps_topo_file", "mixnet_eps_topo_file"),
-        ("topology.mixnet_ocs_schedule_file", "mixnet_ocs_schedule_file"),
-        ("topology.mixnet_ocs_planes", "mixnet_ocs_planes"),
-        ("topology.mixnet_ocs_link_speed_gbps", "mixnet_ocs_link_speed_gbps"),
-        ("topology.mixnet_ocs_queue_pkts", "mixnet_ocs_queue_pkts"),
-        ("topology.mixnet_ocs_no_drop", "mixnet_ocs_no_drop"),
-        ("topology.mixnet_ocs_link_latency_ns", "mixnet_ocs_link_latency_ns"),
-        ("topology.mixnet_ocs_switch_latency_ns", "mixnet_ocs_switch_latency_ns"),
-    ):
-        val = getattr(args, attr, None)
-        if val not in (None, "", 0, False):
-            diffs.add(field_name)
-    if str(args.queue_type) != "composite":
-        diffs.add("network.queue_type")
-
-    bw_spec_keys = {"intra_server.nvlink_one_way_bw_GBps", "intra_server.nvlink_efficiency"}
-    for item in spec_overrides:
-        if not item.startswith("intra_server."):
-            continue
-        if item in ("intra_server.model", "intra_server.nvlink_latency_us", "intra_server.nvlink_bw_GBps"):
-            continue
-        if cli_nvlink_bw_GBps is not None and item in bw_spec_keys:
-            continue
-        diffs.add(item)
-    stock_has_nvlink = stock.intra_server.model == "nvlink_analytic"
-    eff_has_nvlink = args.nvlink_bw_GBps is not None
-    if stock_has_nvlink != eff_has_nvlink:
-        diffs.add("intra_server.model")
-    elif stock_has_nvlink and eff_has_nvlink:
-        stock_lat = float(stock.intra_server.nvlink_latency_us)
-        stock_bw = float(stock.intra_server.nvlink_one_way_bw_GBps * stock.intra_server.nvlink_efficiency)
-        if float(args.nvlink_latency_us) != stock_lat:
-            diffs.add("intra_server.nvlink_latency_us")
-        if cli_nvlink_bw_GBps is not None:
-            if float(args.nvlink_bw_GBps) != stock_bw:
-                diffs.add("intra_server.nvlink_bw_GBps")
-        elif float(args.nvlink_bw_GBps) != stock_bw and not (diffs & bw_spec_keys):
-            diffs.add("intra_server.nvlink_bw_GBps")
-
-    return record, tuple(sorted(diffs))
+    diffs = _runner_hardware_diffs(
+        args, stock_hardware_snapshot(stock), spec_overrides=spec_overrides, cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
+    )
+    return record, diffs
 
 
 def main(argv: list[str]) -> int:
@@ -2600,8 +2698,8 @@ def main(argv: list[str]) -> int:
             "Parallel ring channels for nccl_ring models (allreduce/allgather/reducescatter). "
             "Channel k rotates the ring start by k GPU positions within each server "
             "(anchor = GPU_k = NIC_k in rail topology). "
-            "For scalar payloads, each channel independently carries 1/nchannels of the data. "
-            "For grouped allgather byte-vector payloads, nchannels is the pool of available channels "
+            "For scalar or one-element vector payloads, each channel independently carries 1/nchannels of the data. "
+            "For grouped allgather vectors of two or more tensors, nchannels is the pool of available channels "
             "(1..64) assigned per task by the NCCL ring planner; unused channels carry no traffic. "
             "Ignored by ring_steps (always single ring). "
             "Default 1. NCCL H800 rail typical: 8 (or 16 w/ DupChannels)."
@@ -2693,7 +2791,7 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     cli_nchannels = args.nchannels
     cli_nvlink_bw_GBps = args.nvlink_bw_GBps
-    cli_overrides = [name for name in _RUNNER_SPEC_OVERRIDE_FLAGS if getattr(args, name, None) is not None]
+    cli_flags = {name for name in _TRACKED_CLI_FLAGS if getattr(args, name, None) is not None}
 
     spec: Dict[str, Any] = {}
     if args.spec:
@@ -2968,7 +3066,7 @@ def main(argv: list[str]) -> int:
         ring_tuning_record, overridden_hardware_fields = _resolve_runner_group_profile(
             args,
             spec,
-            cli_overrides=cli_overrides,
+            cli_flags=cli_flags,
             cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
         )
     except (ValueError, KeyError) as exc:

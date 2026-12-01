@@ -15,7 +15,6 @@ from .schema import (
     Scenario,
     TopologyConfig,
     copy_ring_tuning_record,
-    diff_hardware_fields,
     is_byte_vector,
 )
 
@@ -227,32 +226,15 @@ def _named_profile_scenario(
     intra_server: IntraServerConfig,
     stock_topology: TopologyConfig | None = None,
 ) -> Scenario:
-    eff_network = network or stock_network
-    record = resolve_ring_tuning_record(
-        profile_name,
-        gpus_per_server=cluster.gpus_per_server,
-        collective=collective,
-        parallelism=parallelism,
-    )
-    overrides = diff_hardware_fields(
-        topology=topology,
-        network=eff_network,
-        intra_server=intra_server,
-        stock_topology=stock_topology or topology,
-        stock_network=stock_network,
-        stock_intra_server=intra_server,
-    )
     return scenario_template(
         cluster=cluster,
         topology=topology,
         collective=collective,
         parallelism=parallelism,
-        network=eff_network,
+        network=network or stock_network,
         runner=runner,
         intra_server=intra_server,
         scenario_profile=profile_name,
-        ring_tuning_record=record,
-        overridden_hardware_fields=overrides,
     )
 
 
@@ -537,9 +519,9 @@ def resolve_ring_tuning_record(
     collective: CollectiveConfig,
     parallelism: ParallelismConfig,
 ) -> Optional[Dict[str, Tuple[float, float]]]:
-    """Resolve the recorded ring all-gather tuning table for an effective named-profile group."""
+    """Resolve the recorded ring all-gather tuning table for an effective built-in profile group."""
     if (
-        profile_name is None
+        not is_builtin_scenario_profile(profile_name)
         or collective.kind != "allgather"
         or collective.allgather_model != "nccl_ring"
         or not (is_byte_vector(collective.tensor_bytes) and len(collective.tensor_bytes) > 1)
@@ -549,20 +531,20 @@ def resolve_ring_tuning_record(
         ranks = collective.participant_ranks
     else:
         valid_dims = {"TP", "CP", "DP", "EP"}
+        dim_sizes = {k.upper(): v for k, v in asdict(parallelism).items()}
         if (
             not collective.domain_dims
             or not collective.placement_order
             or not all(d in valid_dims for d in collective.domain_dims)
             or not all(d in valid_dims for d in collective.placement_order)
-            or len(set(collective.placement_order)) != len(collective.placement_order)
-            or not all(d in collective.placement_order for d in collective.domain_dims)
+            or any(sz > 1 and d not in collective.placement_order for d, sz in dim_sizes.items())
         ):
             return None
         ranks = first_domain_group(
             placement_order=collective.placement_order,
             domain_dims=collective.domain_dims,
-            dim_sizes={k.upper(): v for k, v in asdict(parallelism).items()},
-        )
+            dim_sizes=dim_sizes,
+        ) or (0,)
     if not ranks or not all(type(r) is int and r >= 0 for r in ranks) or gpus_per_server <= 0:
         return None
     return ring_allgather_record(
@@ -573,7 +555,7 @@ def resolve_ring_tuning_record(
     )
 
 
-_SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = {
+_BUILTIN_SCENARIO_PROFILES = MappingProxyType({
     "h100_rail":    scenario_profile_h100_rail,
     "h100_fattree": scenario_profile_h100_fattree,
     "h800_rail":    scenario_profile_h800_rail,
@@ -583,7 +565,18 @@ _SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = {
     "a100_fattree": scenario_profile_a100_fattree,
     "a800_rail":    scenario_profile_a800_rail,
     "a800_fattree": scenario_profile_a800_fattree,
-}
+})
+
+_SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = dict(_BUILTIN_SCENARIO_PROFILES)
+
+
+def is_builtin_scenario_profile(name: Optional[str]) -> bool:
+    """Return True only when *name* still maps to its original built-in profile builder."""
+    return (
+        name is not None
+        and name in _BUILTIN_SCENARIO_PROFILES
+        and _SCENARIO_PROFILE_REGISTRY.get(name) is _BUILTIN_SCENARIO_PROFILES[name]
+    )
 
 
 def list_scenario_profiles() -> Tuple[str, ...]:

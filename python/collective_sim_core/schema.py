@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from math import inf, prod
 import re
@@ -42,6 +43,19 @@ def is_byte_vector(payload) -> bool:
     return isinstance(payload, (tuple, list)) and not is_byte_matrix(payload)
 
 
+TOPOLOGY_CONSUMED_FIELDS: Mapping[str, Tuple[str, ...]] = {
+    "rail": ("kind", "spines", "servers_per_tor", "paths", "latency_ns", "switch_latency_ns"),
+    "rail3": ("kind", "paths"),
+    "rail_ocs": ("kind", "spines", "servers_per_tor", "paths", "latency_ns", "switch_latency_ns"),
+    "rail_ocs3": ("kind", "paths"),
+    "mixnet": ("kind", "paths"),
+    "fattree": ("kind", "paths", "tor_down", "fattree_oversub", "latency_ns", "switch_latency_ns"),
+    "fattree3": ("kind", "paths", "podsize", "tor_down", "tor_up", "fattree_oversub", "latency_ns", "switch_latency_ns"),
+}
+
+_ACTIVE_PROFILE_LOOKUPS: set[str] = set()
+
+
 def diff_hardware_fields(
     *,
     topology: "TopologyConfig",
@@ -51,18 +65,31 @@ def diff_hardware_fields(
     stock_network: "NetworkConfig",
     stock_intra_server: "IntraServerConfig",
 ) -> tuple[str, ...]:
-    """List every effective hardware dataclass field that differs from a stock profile."""
+    """List every effective hardware dataclass field consumed by the active topology that differs from stock."""
+    topo_names = TOPOLOGY_CONSUMED_FIELDS.get(topology.kind, tuple(f.name for f in fields(topology)))
     diffs = [
-        f"{section}.{f.name}"
-        for section, effective, stock in (
-            ("topology", topology, stock_topology),
-            ("network", network, stock_network),
-            ("intra_server", intra_server, stock_intra_server),
-        )
-        for f in fields(effective)
-        if getattr(effective, f.name) != getattr(stock, f.name)
+        f"topology.{name}"
+        for name in topo_names
+        if getattr(topology, name) != getattr(stock_topology, name)
     ]
+    for section, effective, stock in (
+        ("network", network, stock_network),
+        ("intra_server", intra_server, stock_intra_server),
+    ):
+        for f in fields(effective):
+            if getattr(effective, f.name) != getattr(stock, f.name):
+                diffs.append(f"{section}.{f.name}")
     return tuple(sorted(diffs))
+
+
+def stock_hardware_snapshot(stock: "Scenario") -> Dict[str, Any]:
+    """Return a JSON-ready hardware snapshot of a stock profile Scenario for subprocess diffing."""
+    return {
+        "gpus_per_server": int(stock.cluster.gpus_per_server),
+        "topology": asdict(stock.topology),
+        "network": asdict(stock.network),
+        "intra_server": asdict(stock.intra_server),
+    }
 
 
 def copy_ring_tuning_record(
@@ -337,11 +364,55 @@ class Scenario:
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     intra_server: IntraServerConfig = field(default_factory=IntraServerConfig)
 
-    scenario_profile: Optional[str] = None
     ring_tuning_record: Optional[dict] = None
     overridden_hardware_fields: tuple[str, ...] = ()
+    scenario_profile: Optional[str] = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "_profile_is_builtin", None)
+        object.__setattr__(self, "_profile_stock", None)
+        if self.scenario_profile is not None and self.scenario_profile not in _ACTIVE_PROFILE_LOOKUPS:
+            if self.cluster.servers > 0:
+                from .scenario_profiles import (
+                    get_scenario_profile_builder,
+                    is_builtin_scenario_profile,
+                    resolve_ring_tuning_record,
+                )
+
+                _ACTIVE_PROFILE_LOOKUPS.add(self.scenario_profile)
+                try:
+                    stock = get_scenario_profile_builder(self.scenario_profile)(
+                        servers=self.cluster.servers,
+                        collective=self.collective,
+                        parallelism=self.parallelism,
+                    )
+                finally:
+                    _ACTIVE_PROFILE_LOOKUPS.discard(self.scenario_profile)
+                if stock.cluster.gpus_per_server != self.cluster.gpus_per_server:
+                    raise ValueError(
+                        f"scenario profile {self.scenario_profile!r} describes servers with "
+                        f"{stock.cluster.gpus_per_server} GPUs; the cluster has {self.cluster.gpus_per_server}"
+                    )
+                record = resolve_ring_tuning_record(
+                    self.scenario_profile,
+                    gpus_per_server=self.cluster.gpus_per_server,
+                    collective=self.collective,
+                    parallelism=self.parallelism,
+                )
+                overrides = diff_hardware_fields(
+                    topology=self.topology,
+                    network=self.network,
+                    intra_server=self.intra_server,
+                    stock_topology=stock.topology,
+                    stock_network=stock.network,
+                    stock_intra_server=stock.intra_server,
+                )
+                object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(record))
+                object.__setattr__(self, "overridden_hardware_fields", overrides)
+                is_builtin = is_builtin_scenario_profile(self.scenario_profile)
+                object.__setattr__(self, "_profile_is_builtin", is_builtin)
+                object.__setattr__(self, "_profile_stock", stock_hardware_snapshot(stock))
+                return
         if self.ring_tuning_record is not None:
             object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
         object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
@@ -486,9 +557,19 @@ class Scenario:
         self.validate()
         nodes = self.cluster.servers * self.cluster.gpus_per_server
         diagnostics = self.allgather_group_diagnostics()
+        profile_meta: Dict[str, Any] = {}
+        if self.scenario_profile is not None:
+            is_builtin = bool(getattr(self, "_profile_is_builtin", False))
+            profile_meta["scenario_profile"] = self.scenario_profile
+            profile_meta["scenario_profile_is_builtin"] = is_builtin
+            if not is_builtin and getattr(self, "_profile_stock", None) is not None:
+                profile_meta["scenario_profile_stock"] = deepcopy(self._profile_stock)
+        elif diagnostics:
+            # Explicit null distinguishes an intentionally anonymous spec from a legacy profile-less export.
+            profile_meta["scenario_profile"] = None
         # htsim_runner.py reads `seed` from top-level spec["seed"] (primary path).
         return {
-            **({"scenario_profile": self.scenario_profile} if self.scenario_profile is not None else {}),
+            **profile_meta,
             "seed": self.runner.seed,
             "topology": {
                 "type": self.topology.kind,
@@ -578,10 +659,9 @@ class Scenario:
         network_raw = dict(data.get("network", {}))
         intra_server_raw = dict(data.get("intra_server", {}))
         profile_name = data.get("scenario_profile")
-        record = None
         if profile_name is not None:
             # A named profile supplies the hardware sections; an explicit field overrides it.
-            from .scenario_profiles import get_scenario_profile_builder, resolve_ring_tuning_record
+            from .scenario_profiles import get_scenario_profile_builder
 
             profile = get_scenario_profile_builder(profile_name)(
                 servers=cluster.servers, collective=collective, parallelism=parallelism
@@ -591,12 +671,6 @@ class Scenario:
                     f"scenario profile {profile_name!r} describes servers with "
                     f"{profile.cluster.gpus_per_server} GPUs; the cluster has {cluster.gpus_per_server}"
                 )
-            record = resolve_ring_tuning_record(
-                profile_name,
-                gpus_per_server=cluster.gpus_per_server,
-                collective=collective,
-                parallelism=parallelism,
-            )
             if "linkspeed_mbps" in network_raw and "cwnd" not in network_raw:
                 # The profile's window belongs to its own link speed.
                 network_raw["cwnd"] = None
@@ -607,22 +681,7 @@ class Scenario:
         network = NetworkConfig(**network_raw)
         runner = RunnerConfig(**data.get("runner", {}))
         intra_server = IntraServerConfig(**intra_server_raw)
-        overrides = (
-            diff_hardware_fields(
-                topology=topology,
-                network=network,
-                intra_server=intra_server,
-                stock_topology=profile.topology,
-                stock_network=profile.network,
-                stock_intra_server=profile.intra_server,
-            )
-            if profile_name is not None
-            else ()
-        )
         return Scenario(
-            scenario_profile=profile_name,
-            ring_tuning_record=record,
-            overridden_hardware_fields=overrides,
             cluster=cluster,
             parallelism=parallelism,
             topology=topology,
@@ -630,6 +689,7 @@ class Scenario:
             network=network,
             runner=runner,
             intra_server=intra_server,
+            scenario_profile=profile_name,
         )
 
 
