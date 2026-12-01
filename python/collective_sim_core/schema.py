@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from math import prod
+from numbers import Real
 from operator import index
+import re
 import sys
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
@@ -34,16 +36,31 @@ def is_byte_matrix(payload) -> bool:
 
 
 def normalize_tensor_bytes(payload):
-    if is_byte_matrix(payload) or isinstance(payload, float):
+    if is_byte_matrix(payload):
         return payload
     try:
-        return index(payload)
+        payload = index(payload)
     except TypeError as exc:
-        raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix") from exc
+        if not isinstance(payload, Real):
+            raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix") from exc
+    if not payload >= 0:
+        raise ValueError("tensor_bytes must be >= 0")
+    return payload
 
 
 def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
-    ranks = tuple(int(item) for item in items)
+    def parse_rank(item):
+        if isinstance(item, str) and re.fullmatch(r"[+-]?\d+", item):
+            return int(item, 10)
+        # Both bool and some array-library boolean scalars implement __index__.
+        if not isinstance(item, bool) and getattr(getattr(item, "dtype", None), "kind", None) != "b":
+            try:
+                return index(item)
+            except TypeError:
+                pass
+        raise ValueError(f"collective.participant_ranks requires integer IDs or decimal integer strings, got {item!r}")
+
+    ranks = tuple(parse_rank(item) for item in items)
     if len(ranks) != len(set(ranks)):
         raise ValueError(f"collective.participant_ranks must not contain duplicates: {ranks}")
     return ranks
@@ -229,7 +246,7 @@ class Scenario:
             )
         validate_link_delays(self.topology.kind, latency_ns=self.topology.latency_ns,
                              switch_latency_ns=self.topology.switch_latency_ns)
-        # Callers pass these as given, and htsim_ndp reads them as integer text: `True` as 0, 2.5 as 2.
+        # Callers pass these as given and the native options require integer text.
         for section, names in (("topology", ("spines", "servers_per_tor", "paths", "podsize", "tor_down",
                                               "tor_up", "fattree_oversub")),
                                ("network", ("mtu", "q", "cwnd"))):
@@ -296,10 +313,7 @@ class Scenario:
                 )
         _dim_sizes = {"TP": self.parallelism.tp, "CP": self.parallelism.cp,
                        "DP": self.parallelism.dp, "EP": self.parallelism.ep}
-        if not is_byte_matrix(self.collective.tensor_bytes):
-            if self.collective.tensor_bytes < 0:
-                raise ValueError("collective.tensor_bytes must be >= 0")
-        else:
+        if is_byte_matrix(self.collective.tensor_bytes):
             ranks = self.collective.participant_ranks
             n = len(ranks) if ranks is not None else prod(_dim_sizes[d] for d in self.collective.domain_dims)
             validate_all_to_allv(self.collective.tensor_bytes, n)

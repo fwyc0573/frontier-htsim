@@ -1,6 +1,7 @@
 """NCCL pairwise All-to-Allv: byte matrices, sparse rounds and completed CPU timings."""
 from collections import UserList
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import sys
 
@@ -8,7 +9,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from htsim_runner import CollectiveSpec, FlowDef, TriggerDef, _collective_flows, generate_tm_from_spec
+from htsim_runner import CollectiveSpec, FlowDef, TriggerDef, _collective_flows, generate_tm_from_spec, run_htsim
 from collective_sim_core import Scenario, predict_collective_time
 
 needs_binary = pytest.mark.skipif(not (REPO / 'sim/datacenter/htsim_ndp').is_file(), reason='build htsim_ndp')
@@ -85,7 +86,7 @@ trigger id 1 barrier count 4
 """
 
 
-def test_integer_protocol_scalar_preserves_traffic_and_runner_spec(tmp_path):
+def test_numeric_scalars_preserve_traffic_and_runner_spec(tmp_path):
     np = pytest.importorskip('numpy')
     spec = CollectiveSpec('alltoall', ('EP',), ('EP',), True, alltoall_model='nccl_pairwise',
                           participant_ranks=(3, 2, 1, 0))
@@ -95,14 +96,37 @@ def test_integer_protocol_scalar_preserves_traffic_and_runner_spec(tmp_path):
         return tm.read_bytes()
 
     golden = traffic('int', 8)
+    assert sha256(golden).hexdigest() == 'cf820a31d6a97e16ddd5ff0b4e802242ff43aa87062ee3a2d6a132902b34d4e2'
     assert golden.count(b' size 2') == 8
     assert traffic('numpy', np.int64(8)) == golden
+    assert traffic('float', 8.5) == traffic('float32', np.float32(8.5)) == golden
     # A fixed-width ceil division would overflow when adding n-1 to this scalar.
     maximum = np.iinfo(np.int64).max
     assert traffic('wide-numpy', np.int64(maximum)) == traffic('wide-int', int(maximum))
     payload = scenario(tmp_path, np.int64(8)).to_runner_spec()['collective']['tensor_bytes']
     assert type(payload) is int and payload == 8
     assert scenario(tmp_path, 8.5).to_runner_spec()['collective']['tensor_bytes'] == 8.5
+
+
+@pytest.mark.parametrize('numpy_scalar', [False, True])
+def test_direct_calls_reject_negative_scalar_before_writing_traffic(tmp_path, numpy_scalar):
+    payload = pytest.importorskip('numpy').int64(-1) if numpy_scalar else -1
+    spec = CollectiveSpec('alltoall', ('EP',), ('EP',), True, alltoall_model='nccl_pairwise',
+                          participant_ranks=(3, 2, 1, 0))
+    job = dict(nodes=4, servers=2, gpus_per_server=2, tp=1, cp=1, dp=1, ep=4, tensor_bytes=payload, seed=0)
+    with pytest.raises(ValueError, match='tensor_bytes must be >= 0'):
+        generate_tm_from_spec(tmp_path, spec=spec, **job)
+    with pytest.raises(ValueError, match='tensor_bytes must be >= 0'):
+        run_htsim(tmp_path, collective_spec=spec, **job, topology='rail', linkspeed_mbps=400000, mtu=4096,
+                  q_pkts=64, cwnd_pkts=64, end_us=1000, spines=8, servers_per_tor=16, ocs_topo_file='',
+                  rail3_topo_file='', ocs3_topo_file='', ocs3_dump_reach_file='', mixnet_eps_topo_file='',
+                  mixnet_ocs_schedule_file='', mixnet_ocs_planes=1, mixnet_ocs_link_speed_gbps=400,
+                  mixnet_ocs_queue_pkts=64, mixnet_ocs_no_drop=True, mixnet_ocs_link_latency_ns=0,
+                  mixnet_ocs_switch_latency_ns=0, podsize=0, tor_down=16, tor_up=0, oversub=1, latency_ns=800,
+                  switch_latency_ns=800, hop_latency_us=None, switch_latency_us=None, paths=8,
+                  queue_type='composite', rail_selection='sender_gpu', progress=False, print_args=False,
+                  heartbeat_s=5, stop_on_finished=False)
+    assert not list(tmp_path.iterdir())
 
 
 @needs_binary
@@ -122,6 +146,23 @@ def test_dictionary_ranks_keep_one_order_through_nvlink_pricing(tmp_path, ranks)
 def test_dictionary_rank_override_must_be_nonempty_and_distinct(tmp_path, ranks, error):
     with pytest.raises(ValueError, match=error):
         scenario(tmp_path, uniform(4, 0), ranks=ranks).validate()
+
+
+@pytest.mark.parametrize('ranks', [[3.9, 2, 1, 0], [-0.5, 1, 2, 3], [True, 0, 2, 3],
+                                   [1.0, 0, 2, 3], ['1.0', 0, 2, 3], ['0_1', 0, 2, 3], [b'1', 0, 2, 3]])
+def test_dictionary_ranks_require_exact_integers(tmp_path, ranks):
+    matrix = uniform(4, 0)
+    matrix[0][1] = 65536
+    with pytest.raises(ValueError, match='participant_ranks requires integer IDs'):
+        scenario(tmp_path, matrix, ranks=ranks)
+
+
+def test_numpy_integer_rank_is_exact_and_boolean_rank_is_rejected(tmp_path):
+    np = pytest.importorskip('numpy')
+    ranks = scenario(tmp_path, uniform(4, 0), ranks=[np.int64(3), 2, 1, 0]).collective.participant_ranks
+    assert ranks == (3, 2, 1, 0) and type(ranks[0]) is int
+    with pytest.raises(ValueError, match='participant_ranks requires integer IDs'):
+        scenario(tmp_path, uniform(4, 0), ranks=[np.bool_(True), 0, 2, 3])
 
 
 def test_direct_matrix_requires_distinct_ranks_and_preserves_their_order(tmp_path):

@@ -10,6 +10,17 @@ MSS = 4096
 LAST_PACKET_END = (2**64 - 1) // MSS * MSS
 
 
+@pytest.mark.parametrize('args', [[], [''], ['-1'], ['0'], ['4096x'], ['6.5'], ['9' * 30]])
+def test_ndp_requires_a_whole_positive_mtu_before_building_queues(tmp_path, args):
+    binary = DATACENTER / 'htsim_ndp'
+    if not binary.is_file():
+        pytest.skip(f'build {binary.name}')
+    run = subprocess.run([str(binary), '-mtu', *args], cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert run.returncode == 1
+    assert 'NDP payload must be an integer in 1..65471 bytes' in run.stderr
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize('sender', ['ndp', 'hpcc', 'roce'])
 @pytest.mark.parametrize('size', [LAST_PACKET_END, LAST_PACKET_END + 1])
 def test_packetized_flow_admission(tmp_path, sender, size):

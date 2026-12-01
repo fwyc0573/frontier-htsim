@@ -1791,7 +1791,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("switch_latency_us", _spec_get(spec, "topology.switch_latency_us", _spec_get(spec, "switch_latency_us", None)))
 
     set_if_none_or_zero("linkspeed_mbps", _spec_get(spec, "network.linkspeed_mbps", _spec_get(spec, "linkspeed_mbps", None)))
-    set_if_none_or_zero("mtu", _spec_get(spec, "network.mtu", _spec_get(spec, "mtu", None)))
+    set_if_none("mtu", _spec_get(spec, "network.mtu", _spec_get(spec, "mtu", None)))
     set_if_none_or_zero("q", _spec_get(spec, "network.q", _spec_get(spec, "q", None)))
     set_if_none_or_zero("cwnd", _spec_get(spec, "network.cwnd", _spec_get(spec, "cwnd", None)))
     set_if_none_or_empty("queue_type", _spec_get(spec, "network.queue_type", _spec_get(spec, "queue_type", "")))
@@ -1890,7 +1890,12 @@ def _run_with_heartbeat(
         if rc != 0:
             if requested_terminate and (rc == -15 or rc == 143):
                 return
-            raise subprocess.CalledProcessError(rc, cmd)
+            with stderr_path.open("rb") as errors:
+                errors.seek(max(0, stderr_path.stat().st_size - 4096))
+                detail = errors.read().decode(errors="replace").rstrip()
+            if detail:
+                _eprint(detail)
+            raise subprocess.CalledProcessError(rc, cmd, stderr=detail)
 
 
 def _build_htsim_if_needed(build: bool) -> None:
@@ -2708,9 +2713,10 @@ def main(argv: list[str]) -> int:
         print(f"Error: missing required fields: {missing}. Provide via CLI or --spec.", file=sys.stderr)
         return 2
 
-    args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
-    if not is_byte_matrix(args.tensor_bytes) and args.tensor_bytes < 0:
-        print("Error: tensor_bytes must be >= 0.", file=sys.stderr)
+    try:
+        args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
+    except ValueError as exc:
+        print(f"Error: {exc}.", file=sys.stderr)
         return 2
     # Before any input is generated, so a rejected run leaves the output directory as it was.
     from collective_sim_core.schema import validate_link_delays, validate_ns_delays, validate_rail_selection

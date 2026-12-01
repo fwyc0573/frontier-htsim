@@ -297,7 +297,14 @@ int main(int argc, char **argv) {
             cout << "random seed "<< seed << endl;
             i++;
         } else if (!strcmp(argv[i],"-mtu")){
-            packet_size = atoi(argv[i+1]);
+            const char* value = i+1 < argc ? argv[i+1] : "";
+            istringstream mtu(value);
+            const int max_payload = UINT16_MAX - NdpPacket::ACKSIZE;
+            if (!(mtu >> noskipws >> packet_size) || !mtu.eof() || packet_size < 1 || packet_size > max_payload) {
+                cerr << "Invalid -mtu '" << value << "': NDP payload must be an integer in 1.." << max_payload
+                     << " bytes so the packet and its header fit the 16-bit wire length" << endl;
+                return 1;
+            }
             i++;
         } else if (!strcmp(argv[i],"-paths")){
             path_entropy_size = atoi(argv[i+1]);
