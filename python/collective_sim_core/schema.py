@@ -34,20 +34,24 @@ def is_byte_matrix(payload) -> bool:
 
 
 def _number_kind(value) -> Optional[str]:
-    """`"i"` for a Python int or a NumPy integer scalar, `"f"` for a Python or NumPy float, else None.
+    """`"i"` for a Python int or a NumPy integer, `"f"` for a Python or NumPy float, else None.
 
-    The list is closed: a bool, a duration, a tensor or any other number-like type names no rank
-    and counts no bytes, although several of them convert through `int()` or `__index__`.
+    The list is closed and matches exact types: a subclass can redefine its conversion, and a bool,
+    a duration, a tensor or another library's array names no rank and counts no bytes, although
+    several of them convert through `int()` or `__index__`. A NumPy value is a scalar of a NumPy
+    type or a 0-d `numpy.ndarray`; NumPy is consulted only when the caller has loaded it.
     """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
+    if type(value) is int:
         return "i"
-    if isinstance(value, float):
+    if type(value) is float:
         return "f"
-    if getattr(value, "ndim", None) != 0:
+    numpy = sys.modules.get("numpy")
+    if numpy is None:
         return None
-    return {"i": "i", "u": "i", "f": "f"}.get(getattr(getattr(value, "dtype", None), "kind", None))
+    numpy_scalar = isinstance(value, numpy.generic) and type(value) is value.dtype.type
+    if not (numpy_scalar or (type(value) is numpy.ndarray and value.ndim == 0)):
+        return None
+    return {"i": "i", "u": "i", "f": "f"}.get(value.dtype.kind)
 
 
 def normalize_tensor_bytes(payload):
@@ -72,7 +76,7 @@ def normalize_tensor_bytes(payload):
 
 def parse_participant_ranks(items: Sequence[int | str]) -> tuple[int, ...]:
     def parse_rank(item):
-        if isinstance(item, str) and re.fullmatch(r"[+-]?\d+", item):
+        if type(item) is str and re.fullmatch(r"[+-]?\d+", item):
             return int(item, 10)
         if _number_kind(item) == "i":
             return int(item)
@@ -84,6 +88,20 @@ def parse_participant_ranks(items: Sequence[int | str]) -> tuple[int, ...]:
     ranks = tuple(parse_rank(item) for item in items)
     if len(ranks) != len(set(ranks)):
         raise ValueError(f"collective.participant_ranks must not contain duplicates: {ranks}")
+    return ranks
+
+
+def participant_group(raw, *, nodes: int, tensor_bytes) -> tuple[int, ...]:
+    """The explicit participant group in matrix row order, or () when the domain's own groups apply.
+
+    A byte matrix may name a single rank; a scalar collective needs two.
+    """
+    ranks = parse_participant_ranks(raw)
+    if ranks:
+        if len(ranks) < 2 and not is_byte_matrix(tensor_bytes):
+            raise ValueError("collective.participant_ranks must contain at least 2 ranks")
+        if any(rank < 0 or rank >= nodes for rank in ranks):
+            raise ValueError(f"collective.participant_ranks must be within [0, {nodes - 1}], got {ranks}")
     return ranks
 
 
@@ -294,11 +312,10 @@ class Scenario:
             if self.collective.p2p_src_index == self.collective.p2p_dst_index:
                 raise ValueError("collective.p2p_src_index and collective.p2p_dst_index must differ")
         if self.collective.participant_ranks is not None:
-            participant_ranks = self.collective.participant_ranks
-            if not participant_ranks:
+            if not self.collective.participant_ranks:
                 raise ValueError("collective.participant_ranks must not be empty when provided")
-            if any(rank < 0 for rank in participant_ranks):
-                raise ValueError("collective.participant_ranks must contain non-negative rank ids")
+            participant_group(self.collective.participant_ranks, nodes=expected_nodes,
+                              tensor_bytes=self.collective.tensor_bytes)
         if (
             self.collective.kind == "allgather"
             and self.collective.allgather_model in ("hierarchical", "hierarchical_ring")

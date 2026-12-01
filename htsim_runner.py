@@ -35,7 +35,7 @@ MAKE_DIR = REPO_ROOT / "sim"
 sys.path.insert(0, str(REPO_ROOT / "python"))
 from collective_sim_core.layout import pairwise_transfers
 from collective_sim_core.schema import (
-    is_byte_matrix, normalize_tensor_bytes, parse_participant_ranks, unique_dims,
+    is_byte_matrix, normalize_tensor_bytes, participant_group, unique_dims,
     validate_all_to_allv, validate_all_to_allv_schedule,
 )
 
@@ -175,17 +175,6 @@ def _parse_dim_list(s: str) -> Tuple[str, ...]:
 def _split_rank_text(text: str) -> list[str]:
     """Rank IDs of the command-line option. A spec carries them as an array, never as text."""
     return text.replace(",", " ").split()
-
-
-def _participant_override(raw: Any, *, nodes: int, tensor_bytes: Any) -> Tuple[int, ...]:
-    """The explicit participant group in matrix row order, or () when the domain's own groups apply."""
-    ranks = parse_participant_ranks(raw)
-    if ranks:
-        if len(ranks) < 2 and not is_byte_matrix(tensor_bytes):
-            raise ValueError("collective.participant_ranks must contain at least 2 ranks")
-        if any(rank < 0 or rank >= nodes for rank in ranks):
-            raise ValueError(f"collective.participant_ranks must be within [0, {nodes - 1}], got {ranks}")
-    return ranks
 
 
 def _parse_p2p_direction(v: Any) -> str:
@@ -716,7 +705,7 @@ def _collective_flows(
     )
 
     groups = _groups_for_domain(tp=tp, cp=cp, dp=dp, ep=ep, domain_dims=spec.domain_dims, coord_to_node=coord_to_node)
-    participant_ranks = _participant_override(spec.participant_ranks, nodes=nodes, tensor_bytes=tensor_bytes)
+    participant_ranks = participant_group(spec.participant_ranks, nodes=nodes, tensor_bytes=tensor_bytes)
     if participant_ranks:
         groups = [list(participant_ranks)]
 
@@ -2708,7 +2697,7 @@ def main(argv: list[str]) -> int:
     try:
         args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
         # With the node count, so a rank outside the job is refused before any input is generated too.
-        args.participant_ranks = _participant_override(
+        args.participant_ranks = participant_group(
             () if args.participant_ranks is None else args.participant_ranks,
             nodes=args.nodes, tensor_bytes=args.tensor_bytes)
     except ValueError as exc:

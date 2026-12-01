@@ -39,6 +39,36 @@ class IndexOnly:
         return 1
 
 
+class ShiftedInt(int):
+    """Equal to its integer value, but converts to the next one."""
+
+    def __int__(self):
+        return int.__int__(self) + 1
+
+
+class ArrayLike:
+    """Carries the metadata of a 0-d integer array without being a NumPy object."""
+
+    ndim = 0
+
+    class dtype:
+        kind = 'i'
+
+    def __init__(self, value):
+        self.value = value
+
+    def __int__(self):
+        return self.value
+
+    def __float__(self):
+        return float(self.value)
+
+
+def numpy_subclass():
+    np = pytest.importorskip('numpy')
+    return type('ShiftedInt64', (np.int64,), {'__int__': lambda self: int(np.int64(self)) + 1})
+
+
 def uniform(n, size):
     return [[0 if i == j else size for j in range(n)] for i in range(n)]
 
@@ -154,7 +184,7 @@ def test_direct_calls_reject_negative_scalar_before_writing_traffic(tmp_path, nu
 
 
 @pytest.mark.parametrize('payload', [math.inf, math.nan, -0.5, True, None, Decimal('8.5'), Fraction(17, 2),
-                                     Fraction(-1, 10 ** 400), IndexOnly()])
+                                     Fraction(-1, 10 ** 400), IndexOnly(), ShiftedInt(2048), ArrayLike(2048)])
 def test_scalar_byte_count_is_a_finite_int_or_float(tmp_path, payload):
     with pytest.raises(ValueError, match='tensor_bytes must be'):
         generate_tm_from_spec(tmp_path, spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload)
@@ -172,6 +202,7 @@ def test_numpy_byte_count_is_dimensionless_and_exact_as_a_python_float(tmp_path)
         # fraction, a value above the largest float.
         refused += [np.longdouble(2 ** 53) + 1, np.longdouble('-1e-400'), np.longdouble('0.1'),
                     np.longdouble('1e4000')]
+    refused.append(numpy_subclass()(2048))
     for payload in refused:
         with pytest.raises(ValueError, match='tensor_bytes must be'):
             generate_tm_from_spec(tmp_path, spec=REVERSED_EP4, **EP4_JOB, tensor_bytes=payload)
@@ -219,7 +250,7 @@ def test_dictionary_rank_override_must_be_nonempty_and_distinct(tmp_path, ranks,
 
 @pytest.mark.parametrize('ranks', [[3.9, 2, 1, 0], [-0.5, 1, 2, 3], [True, 0, 2, 3],
                                    [1.0, 0, 2, 3], ['1.0', 0, 2, 3], ['0_1', 0, 2, 3], [b'1', 0, 2, 3],
-                                   [IndexOnly(), 0, 2, 3]])
+                                   [IndexOnly(), 0, 2, 3], [ShiftedInt(2), 2, 1, 0], [ArrayLike(3), 0, 1, 2]])
 def test_dictionary_ranks_require_exact_integers(tmp_path, ranks):
     matrix = uniform(4, 0)
     matrix[0][1] = 65536
@@ -243,8 +274,9 @@ def test_direct_calls_check_an_empty_rank_container(tmp_path, ranks):
     with pytest.raises(ValueError, match='participant_ranks must be a list of rank IDs'):
         run_htsim(tmp_path, collective_spec=replace(REVERSED_EP4, participant_ranks=ranks), **job, **RAIL_RUN)
     assert not list(tmp_path.iterdir())
-    tm, _ = generate_tm_from_spec(tmp_path, spec=replace(REVERSED_EP4, participant_ranks=()), **job)
-    assert re.findall(rb'(\d+)->(\d+) .* size (\d+)', tm.read_bytes()) == [(b'0', b'2', b'65536')]
+    for absent in ((), []):
+        tm, _ = generate_tm_from_spec(tmp_path, spec=replace(REVERSED_EP4, participant_ranks=absent), **job)
+        assert re.findall(rb'(\d+)->(\d+) .* size (\d+)', tm.read_bytes()) == [(b'0', b'2', b'65536')]
 
 
 def top_level_ranks(spec):
@@ -322,7 +354,7 @@ def test_numpy_integer_rank_is_exact_and_boolean_rank_is_rejected(tmp_path):
     ranks = scenario(tmp_path, uniform(4, 0), ranks=[np.int64(3), 2, 1, 0]).collective.participant_ranks
     assert ranks == (3, 2, 1, 0) and type(ranks[0]) is int
     assert scenario(tmp_path, uniform(4, 0), ranks=[np.array(3), 2, 1, 0]).collective.participant_ranks == ranks
-    for item in (np.bool_(True), np.array(True), np.timedelta64(1, 'ns'), np.float64(1.0)):
+    for item in (np.bool_(True), np.array(True), np.timedelta64(1, 'ns'), np.float64(1.0), numpy_subclass()(3)):
         with pytest.raises(ValueError, match='participant_ranks requires integer IDs'):
             scenario(tmp_path, uniform(4, 0), ranks=[item, 0, 2, 3])
 

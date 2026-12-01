@@ -62,6 +62,23 @@ def test_a_launch_term_the_prediction_rejects_is_rejected(tmp_path, overhead, me
         estimate(allreduce(tmp_path, nvlink_allreduce_launch_overhead_us=overhead))
 
 
+def test_an_explicit_group_is_checked_against_the_job_as_a_priced_run_checks_it(monkeypatch, tmp_path):
+    def run_htsim_runner(**kwargs):
+        raise AssertionError("the group is rejected before the run")
+
+    monkeypatch.setattr(predictor, "run_htsim_runner", run_htsim_runner)
+    scenario = allreduce(tmp_path, gpus_per_server=4, ep=4, nvlink_allreduce_launch_overhead_us=25.0)
+    scenario["collective"]["participant_ranks"] = [0, 1, 2, 3]
+    # Four GPUs in one server take 2 * (4 - 1) = 6 ring steps.
+    assert estimate(scenario) == 150.0
+    for ranks, message in (([0, 1, 4, 5], r"must be within \[0, 3\]"), ([0], "at least 2 ranks")):
+        scenario["collective"]["participant_ranks"] = ranks
+        with pytest.raises(ValueError, match=message):
+            estimate(scenario)
+        with pytest.raises(ValueError, match=message):
+            collective_sim_core.predict_collective_time(scenario, repo_root=REPO)
+
+
 def test_groups_that_differ_in_spanning_servers_are_rejected(tmp_path):
     with pytest.raises(ValueError, match="sit in one server"):
         estimate(allreduce(tmp_path, servers=3, gpus_per_server=4, ep=3, dp=4))
