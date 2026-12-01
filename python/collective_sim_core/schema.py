@@ -60,6 +60,8 @@ def parse_participant_ranks(items: Iterable[int | str]) -> tuple[int, ...]:
                 pass
         raise ValueError(f"collective.participant_ranks requires integer IDs or decimal integer strings, got {item!r}")
 
+    if isinstance(items, str):
+        raise ValueError(f"collective.participant_ranks must be a list of rank IDs, got {items!r}")
     ranks = tuple(parse_rank(item) for item in items)
     if len(ranks) != len(set(ranks)):
         raise ValueError(f"collective.participant_ranks must not contain duplicates: {ranks}")

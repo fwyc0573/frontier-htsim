@@ -157,6 +157,11 @@ def test_dictionary_ranks_require_exact_integers(tmp_path, ranks):
         scenario(tmp_path, matrix, ranks=ranks)
 
 
+def test_rank_list_given_as_one_string_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match='participant_ranks must be a list of rank IDs'):
+        scenario(tmp_path, uniform(4, 0), ranks='3210')
+
+
 def test_numpy_integer_rank_is_exact_and_boolean_rank_is_rejected(tmp_path):
     np = pytest.importorskip('numpy')
     ranks = scenario(tmp_path, uniform(4, 0), ranks=[np.int64(3), 2, 1, 0]).collective.participant_ranks
