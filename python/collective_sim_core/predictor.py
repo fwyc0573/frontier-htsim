@@ -102,7 +102,7 @@ def predict_collective_time(
             "combined_ms": combined_ms,
             "combine_rule": combine_rule,
         },
-        "assumptions": {**intra_assumptions, "combine_rule_source": "collective_algorithm"},
+        "assumptions": {**intra_assumptions, **sc.allgather_group_diagnostics(), "combine_rule_source": "collective_algorithm"},
         "raw_runner_payload": payload,
     }
     if warnings:

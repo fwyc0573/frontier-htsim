@@ -29,8 +29,24 @@ def validate_placement_order(order: Sequence[str], dim_sizes: Dict[str, int]) ->
                              f"{list(order)}; all active dimensions must be included")
 
 
+def _sequence(value):
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+
+
 def is_byte_matrix(payload) -> bool:
-    return isinstance(payload, Sequence)
+    return _sequence(payload) and bool(payload) and all(_sequence(row) for row in payload)
+
+
+def is_byte_vector(payload) -> bool:
+    # Callers inspect a normalized payload; mixed and malformed forms never reach pricing.
+    return isinstance(payload, (tuple, list)) and not is_byte_matrix(payload)
+
+
+def group_diagnostics(payload, record, overrides):
+    if is_byte_vector(payload) and len(payload) > 1:
+        return {"protocol_source": "ll_only" if record is None else "tuning_record",
+                "overridden_hardware_fields": list(overrides)}
+    return {}
 
 
 def _number_kind(value) -> Optional[str]:
@@ -57,9 +73,16 @@ def _number_kind(value) -> Optional[str]:
 def normalize_tensor_bytes(payload):
     if is_byte_matrix(payload):
         return payload
+    if _sequence(payload):
+        if not isinstance(payload, (tuple, list)) or not payload or any(
+            type(size) is not int or not 0 < size <= MAX_FLOW_BYTES for size in payload
+        ):
+            raise ValueError("tensor_bytes must be a nonempty vector of positive exact integers within "
+                             "the unsigned 64-bit flow size, or a square byte matrix")
+        return tuple(payload)
     kind = _number_kind(payload)
     if kind is None:
-        raise ValueError("tensor_bytes must be a scalar byte count or a square byte matrix")
+        raise ValueError("tensor_bytes must be a scalar byte count, byte vector, or a square byte matrix")
     count = int(payload) if kind == "i" else float(payload)
     if not 0 <= count < inf:
         raise ValueError("tensor_bytes must be >= 0 and finite")
@@ -72,6 +95,21 @@ def normalize_tensor_bytes(payload):
         if count.is_integer():
             count = int(count)
     return count
+
+
+def validate_tensor_bytes(payload, kind, allgather_model, alltoall_model, nchannels, participants=None):
+    """Return canonical bytes after checking the payload against the selected schedule."""
+    payload = normalize_tensor_bytes(payload)
+    if is_byte_matrix(payload):
+        validate_all_to_allv(payload, participants)
+        validate_all_to_allv_schedule(kind, alltoall_model)
+    elif is_byte_vector(payload):
+        if kind != "allgather" or allgather_model != "nccl_ring":
+            raise ValueError("a byte vector requires collective kind 'allgather' and model 'nccl_ring'")
+        if len(payload) > 1:
+            from .allgather_plan import validate_group_limits
+            validate_group_limits(len(payload), nchannels)
+    return payload
 
 
 def parse_participant_ranks(items: Sequence[int | str]) -> tuple[int, ...]:
@@ -143,7 +181,8 @@ class CollectiveConfig:
     #
     #   allgather:     per-rank INPUT size x (bytes). Each rank contributes x bytes;
     #                  after the operation every rank holds x*n bytes.
-    #                  Ring traffic per rank = (n-1)*x.
+    #                  Ring traffic per rank = (n-1)*x. An ordered vector gives the per-rank
+    #                  bytes for each tensor of one nccl_ring all-gather group.
     #
     #   reducescatter: per-rank OUTPUT size x (bytes). Each rank starts with x*n bytes;
     #                  after the operation every rank holds x bytes (its reduced shard).
@@ -155,7 +194,7 @@ class CollectiveConfig:
     #                  Matrices require nccl_pairwise and carry no self traffic.
     #
     #   p2p / t2g:     direct transfer size (bytes).
-    tensor_bytes: int | Sequence[Sequence[int]] = 1 << 20
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] = 1 << 20
     # Must be explicitly provided by users because it defines communication scope.
     domain_dims: Optional[Tuple[str, ...]] = None
     # Must be explicitly provided by users because it defines rank/layout mapping.
@@ -192,6 +231,21 @@ class CollectiveConfig:
             object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
         if self.placement_order is not None:
             object.__setattr__(self, "placement_order", unique_dims(self.placement_order))
+
+    def validate_payload(self, parallelism):
+        if self.participant_ranks == ():
+            raise ValueError("collective.participant_ranks must not be empty when provided")
+        participants = None
+        if is_byte_matrix(self.tensor_bytes):
+            if self.participant_ranks is not None:
+                participants = len(self.participant_ranks)
+            else:
+                sizes = {key.upper(): size for key, size in asdict(parallelism).items()}
+                if any(d not in sizes for d in self.domain_dims):
+                    raise ValueError(f"invalid domain dimension in {self.domain_dims}")
+                participants = prod(sizes[d] for d in self.domain_dims)
+        validate_tensor_bytes(self.tensor_bytes, self.kind, self.allgather_model, self.alltoall_model,
+                              self.nchannels, participants)
 
 
 @dataclass(frozen=True)
@@ -248,6 +302,12 @@ class Scenario:
     network: NetworkConfig = field(default_factory=NetworkConfig)
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     intra_server: IntraServerConfig = field(default_factory=IntraServerConfig)
+
+    ring_tuning_record: Optional[dict] = None
+    overridden_hardware_fields: tuple[str, ...] = ()
+
+    def allgather_group_diagnostics(self):
+        return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)
 
     def validate(self) -> None:
         nodes = self.parallelism.tp * self.parallelism.cp * self.parallelism.dp * self.parallelism.ep
@@ -312,8 +372,6 @@ class Scenario:
             if self.collective.p2p_src_index == self.collective.p2p_dst_index:
                 raise ValueError("collective.p2p_src_index and collective.p2p_dst_index must differ")
         if self.collective.participant_ranks is not None:
-            if not self.collective.participant_ranks:
-                raise ValueError("collective.participant_ranks must not be empty when provided")
             participant_group(self.collective.participant_ranks, nodes=expected_nodes,
                               tensor_bytes=self.collective.tensor_bytes)
         if (
@@ -351,11 +409,8 @@ class Scenario:
                 )
         _dim_sizes = {"TP": self.parallelism.tp, "CP": self.parallelism.cp,
                        "DP": self.parallelism.dp, "EP": self.parallelism.ep}
+        self.collective.validate_payload(self.parallelism)
         if is_byte_matrix(self.collective.tensor_bytes):
-            ranks = self.collective.participant_ranks
-            n = len(ranks) if ranks is not None else prod(_dim_sizes[d] for d in self.collective.domain_dims)
-            validate_all_to_allv(self.collective.tensor_bytes, n)
-            validate_all_to_allv_schedule(self.collective.kind, self.collective.alltoall_model)
             if self.intra_server.model == "legacy_fabric" and not self.collective.exclude_intra_server:
                 raise ValueError("all-to-allv with legacy_fabric requires exclude_intra_server=True: "
                                  "the matrix schedule sends only cross-server flows")
@@ -390,6 +445,7 @@ class Scenario:
     def to_runner_spec(self) -> Dict[str, Any]:
         self.validate()
         nodes = self.cluster.servers * self.cluster.gpus_per_server
+        diagnostics = self.allgather_group_diagnostics()
         # htsim_runner.py reads `seed` from top-level spec["seed"] (primary path).
         return {
             "seed": self.runner.seed,
@@ -423,7 +479,10 @@ class Scenario:
                 **({"plan": self.collective.plan} if self.collective.plan is not None else {}),
                 "type": self.collective.kind,
                 "tensor_bytes": ([list(row) for row in self.collective.tensor_bytes]
-                                 if is_byte_matrix(self.collective.tensor_bytes) else self.collective.tensor_bytes),
+                                 if is_byte_matrix(self.collective.tensor_bytes) else
+                                 list(self.collective.tensor_bytes) if is_byte_vector(self.collective.tensor_bytes)
+                                 else self.collective.tensor_bytes),
+                **({"ring_tuning_record": self.ring_tuning_record, **diagnostics} if diagnostics else {}),
                 "domain_dims": list(self.collective.domain_dims or ()),
                 "placement_order": list(self.collective.placement_order or ()),
                 "exclude_intra_server": self.collective.exclude_intra_server,
@@ -472,13 +531,15 @@ class Scenario:
         cluster = ClusterConfig(**data["cluster"])
         parallelism = ParallelismConfig(**data.get("parallelism", {}))
         collective = CollectiveConfig(**collective_raw)
+        collective.validate_payload(parallelism)
         topology_raw = dict(data.get("topology", {}))
         network_raw = dict(data.get("network", {}))
         intra_server_raw = dict(data.get("intra_server", {}))
         profile_name = data.get("scenario_profile")
+        record = None
         if profile_name is not None:
             # A named profile supplies the hardware sections; an explicit field overrides it.
-            from .scenario_profiles import get_scenario_profile_builder
+            from .scenario_profiles import get_scenario_profile_builder, ring_allgather_record
 
             profile = get_scenario_profile_builder(profile_name)(
                 servers=cluster.servers, collective=collective, parallelism=parallelism
@@ -488,6 +549,14 @@ class Scenario:
                     f"scenario profile {profile_name!r} describes servers with "
                     f"{profile.cluster.gpus_per_server} GPUs; the cluster has {cluster.gpus_per_server}"
                 )
+            if is_byte_vector(collective.tensor_bytes) and len(collective.tensor_bytes) > 1:
+                from .layout import first_domain_group
+
+                ranks = collective.participant_ranks or first_domain_group(
+                    placement_order=collective.placement_order, domain_dims=collective.domain_dims,
+                    dim_sizes={k.upper(): v for k, v in asdict(parallelism).items()})
+                record = ring_allgather_record(profile_name, len(ranks),
+                    len({r // cluster.gpus_per_server for r in ranks}), collective.nchannels)
             if "linkspeed_mbps" in network_raw and "cwnd" not in network_raw:
                 # The profile's window belongs to its own link speed.
                 network_raw["cwnd"] = None
@@ -498,7 +567,13 @@ class Scenario:
         network = NetworkConfig(**network_raw)
         runner = RunnerConfig(**data.get("runner", {}))
         intra_server = IntraServerConfig(**intra_server_raw)
+        overrides = tuple(sorted(
+            f"{section}.{key}" for section, effective in (("topology", topology), ("network", network),
+                                                          ("intra_server", intra_server))
+            for key in data.get(section, {}) if getattr(effective, key) != getattr(getattr(profile, section), key)
+        )) if profile_name is not None else ()
         return Scenario(
+            ring_tuning_record=record, overridden_hardware_fields=overrides,
             cluster=cluster,
             parallelism=parallelism,
             topology=topology,
@@ -559,11 +634,11 @@ def validate_all_to_allv_schedule(kind: str, model: str) -> None:
 
 def validate_all_to_allv(matrix: Sequence[Sequence[int]], participants: int | None = None) -> None:
     """A byte matrix is in group order, independently of the ranks' physical placement."""
-    if not isinstance(matrix, Sequence) or not matrix or (participants is not None and len(matrix) != participants):
+    if not _sequence(matrix) or not matrix or (participants is not None and len(matrix) != participants):
         raise ValueError("all-to-allv requires a nonempty square byte matrix with one row per participant")
     participants = len(matrix)
     for src, row in enumerate(matrix):
-        if not isinstance(row, Sequence) or len(row) != participants:
+        if not _sequence(row) or len(row) != participants:
             raise ValueError(f"all-to-allv row {src} must have {participants} entries (square byte matrix)")
         for dst, size in enumerate(row):
             if type(size) is not int or size < 0:

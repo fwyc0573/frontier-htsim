@@ -9,7 +9,8 @@ from .layout import (
     domain_groups,
     pairwise_transfers,
 )
-from .schema import Scenario, is_byte_matrix
+from .allgather_plan import channel_work, plan_allgather
+from .schema import Scenario, is_byte_matrix, is_byte_vector
 
 
 def _dim_sizes(scenario: Scenario) -> Dict[str, int]:
@@ -269,7 +270,8 @@ def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:
     g = float(_compute_g_in_group(scenario))
     n = float(_compute_n_group(scenario))
     S = max(n / g, 1.0)
-    x = float(scenario.collective.tensor_bytes)
+    payload = scenario.collective.tensor_bytes
+    x = float(sum(payload) if is_byte_vector(payload) else payload)
     collective = scenario.collective.kind
 
     if collective == "allreduce":
@@ -342,6 +344,10 @@ def _estimate_steps(scenario: Scenario) -> int:
         if model in ("hierarchical", "hierarchical_ring"):
             return g - 1
         if S <= 1.0:
+            c = scenario.collective
+            if is_byte_vector(c.tensor_bytes) and len(c.tensor_bytes) > 1:
+                tasks = plan_allgather(c.tensor_bytes, n, c.nchannels, scenario.ring_tuning_record)
+                return (n - 1) * max(map(len, channel_work(tasks, c.nchannels)))
             return n - 1
         return int(math.ceil((n - 1.0) * (g - 1.0) / g))
     if collective == "alltoall":

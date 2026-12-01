@@ -420,6 +420,20 @@ def scenario_profile_a800_fattree(
     )
 
 
+# Rank-zero ring all-gather tuning observations from the H200 EP dispatch communicators.
+# Entries are (latency in us, bandwidth in GB/s); zero bandwidth disables a protocol.
+_RING_ALLGATHER_RECORDS = {
+    "h200_rail": {
+        (16, 2, 16): {"LL": (23.3, 41.6), "LL128": (0, 0), "Simple": (70.0, 204.8)},
+        (32, 4, 16): {"LL": (42.7, 21.1), "LL128": (0, 0), "Simple": (145.6, 198.2)},
+    },
+}
+
+
+def ring_allgather_record(profile, num_ranks, num_servers, nchannels):
+    return _RING_ALLGATHER_RECORDS.get(profile, {}).get((num_ranks, num_servers, nchannels))
+
+
 _SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = {
     "h100_rail":    scenario_profile_h100_rail,
     "h100_fattree": scenario_profile_h100_fattree,

@@ -89,8 +89,8 @@ def price(out, payload, **kwargs):
     return result
 
 
-@pytest.mark.parametrize('matrix,error', [({'0': [0]}, 'square byte matrix'), ([], 'one row per participant'), (uniform(3, 1), 'participant'),
-    ([0] * 4, 'row 0'), ([[0, 1, 2]] * 4, 'row 0'), ([[0, -1, 2, 3]] * 4, 'non-negative integer'),
+@pytest.mark.parametrize('matrix,error', [({'0': [0]}, 'square byte matrix'), ([], 'nonempty vector'), (uniform(3, 1), 'participant'),
+    ([0] * 4, 'positive exact integers'), ([[0, 1, 2]] * 4, 'row 0'), ([[0, -1, 2, 3]] * 4, 'non-negative integer'),
     ([[0, 1.0, 2, 3]] * 4, 'non-negative integer'), ([[0, True, 2, 3]] * 4, 'non-negative integer'),
     ([[0, 1 << 64, 2, 3]] * 4, 'unsigned 64-bit'),
     ([[0, '1', 2, 3]] * 4, 'non-negative integer'), ([[1, 2, 3, 4]] * 4, 'diagonal')])

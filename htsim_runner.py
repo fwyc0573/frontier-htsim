@@ -33,10 +33,11 @@ HTSIM_BIN = DATACENTER_DIR / "htsim_ndp"
 MAKE_DIR = REPO_ROOT / "sim"
 
 sys.path.insert(0, str(REPO_ROOT / "python"))
+from collective_sim_core.allgather_plan import channel_work, plan_allgather
 from collective_sim_core.layout import pairwise_transfers
 from collective_sim_core.schema import (
-    is_byte_matrix, normalize_tensor_bytes, participant_group, unique_dims,
-    validate_all_to_allv, validate_all_to_allv_schedule,
+    group_diagnostics, is_byte_matrix, is_byte_vector, normalize_tensor_bytes, participant_group,
+    unique_dims, validate_tensor_bytes,
 )
 
 DIM_TP = "TP"
@@ -117,6 +118,7 @@ class CollectiveSpec:
     # inside one server takes the latency plus its chunk over the sender's share of its
     # NVLink egress; None makes those hops take no time.
     nvlink_hop: Optional[Tuple[float, float]] = None
+    ring_tuning_record: Optional[dict] = None
     # For collective_type == "p2p":
     # Within each domain group g, connect exactly one pair chosen by indices.
     # This makes it easy to express “1024 pairs” by using an outer dimension
@@ -551,7 +553,7 @@ def _emit_ring_steps(
 
 def _emit_ring_chain(
     rings: list[list[int]],
-    stripes: list[int],
+    work: list[list[int]],
     *,
     node_to_server: dict[int, int],
     exclude_intra_server: bool,
@@ -562,27 +564,32 @@ def _emit_ring_chain(
     """Emit ring allgather/reducescatter channels as per-hop chains.
 
     A rank sends its steps on a channel in order, and step s carries the data its
-    predecessor sent in step s-1; step 0 starts at time 0. Ring c carries stripes[c] bytes
-    per step. A barrier starts step s of a sender once the predecessor's step s-1 has
+    predecessor sent in step s-1. Each item takes n-1 steps; only the first starts
+    at time zero. Across items the same two rank-local dependencies apply. A barrier starts step s of a sender once the predecessor's step s-1 has
     arrived and the sender is through with its own step s-1. With exclude_intra_server, a
     hop inside one server is a timed local transfer; the sender copies one step at a time,
     so it is through when that copy has ended. A network hop is through once the step has
     started, so it can still be sending earlier steps. Every channel whose next hop from
     that sender stays in the server shares the sender's NVLink egress, so the hop takes
-    latency + the stripe bytes of those channels / bandwidth.
+    latency plus its own stripe and the largest stripe of each other local channel over bandwidth.
     """
     n = len(rings[0])
-    later_steps = range(1, n - 1)
 
     def is_local(ring: list[int], i: int) -> bool:
         return node_to_server[ring[i]] == node_to_server[ring[(i + 1) % n]]
 
     egress_bytes: Counter = Counter()
-    for ring, stripe in zip(rings, stripes):
+    for ring, items in zip(rings, work):
+        max_stripe = max(items, default=0)
         for i in range(n):
             if is_local(ring, i):
-                egress_bytes[ring[i]] += stripe
-    for ring, stripe in zip(rings, stripes):
+                egress_bytes[ring[i]] += max_stripe
+    for ring, items in zip(rings, work):
+        if not items:
+            continue
+        max_stripe = max(items)
+        steps = len(items) * (n - 1)
+        later_steps = range(1, steps)
         timed = [exclude_intra_server and is_local(ring, i) for i in range(n)]
         # release[i][step] starts the flow that position i sends in that step.
         release: list[dict[int, int]] = []
@@ -591,13 +598,14 @@ def _emit_ring_chain(
             ids = list(range(first, first + len(later_steps)))
             triggers.extend(TriggerDef(id=t, type="barrier", count=2) for t in ids)
             release.append(dict(zip(later_steps, ids)))
-        for step in range(n - 1):
+        for step in range(steps):
+            stripe = items[step // (n - 1)]
             for i in range(n):
                 src, dst = ring[i], ring[(i + 1) % n]
                 intra_server_ps = None
                 if timed[i]:
                     hop_us = 0.0 if nvlink_hop is None else (
-                        nvlink_hop[0] + egress_bytes[src] / (nvlink_hop[1] * 1e3))
+                        nvlink_hop[0] + (egress_bytes[src] - max_stripe + stripe) / (nvlink_hop[1] * 1e3))
                     # htsim_ndp reads a hop into a 64-bit picosecond count.
                     if not hop_us * 1e6 < 2**64:
                         raise ValueError(f"a local hop of {hop_us} us exceeds the 64-bit picosecond count "
@@ -684,11 +692,9 @@ def _collective_flows(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
     seed: int,
 ) -> Tuple[list[FlowDef], list[TriggerDef]]:
-    tensor_bytes = normalize_tensor_bytes(tensor_bytes)
-
     # Align with old runner: require TP to divide evenly within a server for packing
     if gpus_per_server % tp != 0:
         raise ValueError("require gpus_per_server % tp == 0 (so TP can be packed within server)")
@@ -711,9 +717,10 @@ def _collective_flows(
 
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
-    if is_byte_matrix(tensor_bytes):
-        validate_all_to_allv(tensor_bytes, len(groups[0]))
-        validate_all_to_allv_schedule(spec.collective_type, spec.alltoall_model)
+    tensor_bytes = validate_tensor_bytes(tensor_bytes, spec.collective_type, spec.allgather_model,
+                                         spec.alltoall_model, spec.nchannels, len(groups[0]))
+    if is_byte_vector(tensor_bytes) and len(tensor_bytes) == 1:
+        tensor_bytes = tensor_bytes[0]
     if spec.plan is not None:
         if spec.collective_type != "plan" or tensor_bytes != 0 or participant_ranks:
             raise ValueError("Plan cannot use scalar payload/participant override")
@@ -1001,22 +1008,25 @@ def _collective_flows(
             # --- nccl_ring: multi-channel ring, exact byte stripes over the nonempty channels ---
             if model == "nccl_ring":
                 nch = spec.nchannels
-                stripes = [b for b in (tensor_bytes // nch + (c < tensor_bytes % nch)
-                                       for c in range(nch)) if b]
-                rings = _build_channel_rings(by_server, server_ids, nch)[:len(stripes)]
+                if is_byte_vector(tensor_bytes):
+                    work = channel_work(plan_allgather(tensor_bytes, n, nch, spec.ring_tuning_record), nch)
+                else:
+                    work = [[b] for b in (tensor_bytes // nch + (c < tensor_bytes % nch)
+                                           for c in range(nch)) if b]
+                rings = _build_channel_rings(by_server, server_ids, nch)[:len(work)]
                 if len(server_ids) > 1:
-                    _emit_ring_chain(rings, stripes, node_to_server=node_to_server,
+                    _emit_ring_chain(rings, work, node_to_server=node_to_server,
                                      exclude_intra_server=spec.exclude_intra_server,
                                      nvlink_hop=spec.nvlink_hop, flows=flows, triggers=triggers)
                     continue
-                # One server: (n-1) barrier-chained steps per channel.
+                # Within a server all ranks finish a step before this channel starts its next one.
                 n_steps = n - 1
-                for ring, stripe in zip(rings, stripes):
-                    # Each channel gets its own independent barrier chain (use_triggers always True).
-                    step_barriers = _make_step_barriers(n_steps, n, triggers, use_triggers=True)
-                    _emit_ring_steps(ring, stripe, n_steps, step_barriers=step_barriers,
-                                     node_to_server=node_to_server,
-                                     exclude_intra_server=spec.exclude_intra_server, flows=flows)
+                for ring, items in zip(rings, work):
+                    barriers = _make_step_barriers(n_steps * len(items), n, triggers, use_triggers=True)
+                    for j, stripe in enumerate(items):
+                        _emit_ring_steps(ring, stripe, n_steps, step_barriers=barriers[j*n_steps:(j+1)*n_steps],
+                                         node_to_server=node_to_server,
+                                         exclude_intra_server=spec.exclude_intra_server, flows=flows)
                 continue
 
             # --- ring_steps: (n-1) serial steps, single ring, nchannels does not apply ---
@@ -1346,17 +1356,17 @@ def generate_tm_from_spec(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
     seed: int,
     rail_selection: str = "sender_gpu",
 ) -> Tuple[Path, int]:
     """Write the traffic matrix of `spec`; `rail_selection` is the scenario's `network.rail_selection`."""
-    out_dir.mkdir(parents=True, exist_ok=True)
     flows, triggers = _collective_flows(
         spec=spec, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
         tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes, seed=seed)
     if rail_selection == "receiver_gpu":
         flows = _on_receiver_rail(flows, gpus_per_server=gpus_per_server)
+    out_dir.mkdir(parents=True, exist_ok=True)
     cm_path = out_dir / "tm.cm"
     _write_tm(cm_path, nodes=nodes, flows=flows, triggers=triggers)
     return cm_path, len(flows)
@@ -1705,7 +1715,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     # reducescatter model (optional)
     set_if_none_or_empty("reducescatter_model", _spec_get(spec, "collective.reducescatter_model", _spec_get(spec, "reducescatter_model", "")))
     # nchannels (optional)
-    set_if_none_or_zero("nchannels", _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None)))
+    set_if_none("nchannels", _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None)))
     set_if_none("nvlink_latency_us", _spec_get(spec, "intra_server.nvlink_latency_us", None))
     set_if_none("nvlink_bw_GBps", _spec_get(spec, "intra_server.nvlink_bw_GBps", None))
     # p2p (optional)
@@ -2089,7 +2099,7 @@ def run_htsim(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
     linkspeed_mbps: int,
     mtu: int,
     q_pkts: int,
@@ -2126,8 +2136,6 @@ def run_htsim(
     heartbeat_s: int,
     stop_on_finished: bool,
 ) -> RunResult:
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     tensor_bytes = normalize_tensor_bytes(tensor_bytes)
     fabric_file = {"rail3": rail3_topo_file, "rail_ocs": ocs_topo_file, "rail_ocs3": ocs3_topo_file}.get(topology)
     if fabric_file:
@@ -2352,7 +2360,8 @@ def run_htsim(
     if makespan_s > 0:
         # Per-rank “effective” (legacy): tensor_bytes per rank / makespan
         if not is_byte_matrix(tensor_bytes):
-            metrics["effective_GBps"] = (tensor_bytes / makespan_s) / 1e9
+            per_rank = sum(tensor_bytes) if is_byte_vector(tensor_bytes) else tensor_bytes
+            metrics["effective_GBps"] = (per_rank / makespan_s) / 1e9
 
         # Correct onwire throughput computed from tm.cm:
         # - total bytes injected into network across all ranks / makespan
@@ -2700,6 +2709,10 @@ def main(argv: list[str]) -> int:
         args.participant_ranks = participant_group(
             () if args.participant_ranks is None else args.participant_ranks,
             nodes=args.nodes, tensor_bytes=args.tensor_bytes)
+        dims = {"TP": args.tp, "CP": args.cp, "DP": args.dp, "EP": args.ep}
+        participants = len(args.participant_ranks) or math.prod(dims[d] for d in unique_dims(_parse_dim_list(args.domain_dims)))
+        validate_tensor_bytes(args.tensor_bytes, args.collective_type, args.allgather_model, args.alltoall_model,
+                              1 if args.nchannels is None else args.nchannels, participants)
     except ValueError as exc:
         print(f"Error: {exc}.", file=sys.stderr)
         return 2
@@ -2799,6 +2812,7 @@ def main(argv: list[str]) -> int:
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
         plan=getattr(args, "plan", None),
+        ring_tuning_record=_spec_get(spec, "collective.ring_tuning_record", None),
         domain_dims=_parse_dim_list(args.domain_dims),
         placement_order=_parse_dim_list(args.placement_order),
         exclude_intra_server=bool(args.exclude_intra_server),
@@ -3069,6 +3083,8 @@ def main(argv: list[str]) -> int:
         "dp": args.dp,
         "ep": args.ep,
         "tensor_bytes": args.tensor_bytes,
+        **group_diagnostics(args.tensor_bytes, collective_spec.ring_tuning_record,
+                            _spec_get(spec, "collective.overridden_hardware_fields", ())),
         "linkspeed_mbps": args.linkspeed_mbps,
         "mtu_bytes": args.mtu,
         "q_pkts": args.q,

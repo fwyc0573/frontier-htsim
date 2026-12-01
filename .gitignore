@@ -38,6 +38,10 @@ idmap.txt
 tests/*
 !tests/test_zero_payload_input.py
 !tests/test_all_to_allv.py
+!tests/test_allgather_group.py
+!tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/ep_dispatch_ring_records.csv
 !tests/test_scenario_profile_layering.py
 !tests/test_ndp_receive_trigger.py
 !tests/test_eqds_flow_size.py
