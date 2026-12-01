@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import MappingProxyType
-from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .layout import first_domain_group
 from .schema import (
@@ -584,11 +584,26 @@ def list_scenario_profiles() -> Tuple[str, ...]:
     return tuple(sorted(_SCENARIO_PROFILE_REGISTRY.keys()))
 
 
-def get_scenario_profile_builder(name: str) -> ScenarioProfileBuilder:
-    """Fetch a scenario profile builder by name."""
+def _get_raw_scenario_profile_builder(name: str) -> ScenarioProfileBuilder:
+    """Fetch the raw registered profile builder without rebinding scenario_profile."""
     if name not in _SCENARIO_PROFILE_REGISTRY:
         raise KeyError(f"unknown scenario profile {name!r}; available={list_scenario_profiles()}")
     return _SCENARIO_PROFILE_REGISTRY[name]
+
+
+def get_scenario_profile_builder(name: str) -> ScenarioProfileBuilder:
+    """Fetch a scenario profile builder by name, binding the returned Scenario to *name*."""
+    raw = _get_raw_scenario_profile_builder(name)
+    if is_builtin_scenario_profile(name):
+        return raw
+
+    def _bound_builder(*args: Any, **kwargs: Any) -> Scenario:
+        sc = raw(*args, **kwargs)
+        if isinstance(sc, Scenario) and sc.scenario_profile != name:
+            return replace(sc, scenario_profile=name)
+        return sc
+
+    return _bound_builder
 
 
 def register_scenario_profile(name: str, builder: ScenarioProfileBuilder, *, overwrite: bool = False) -> None:

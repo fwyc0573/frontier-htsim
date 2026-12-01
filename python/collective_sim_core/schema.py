@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field, fields
 from math import inf, prod
 import re
 import sys
+import threading
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 
@@ -46,14 +47,27 @@ def is_byte_vector(payload) -> bool:
 TOPOLOGY_CONSUMED_FIELDS: Mapping[str, Tuple[str, ...]] = {
     "rail": ("kind", "spines", "servers_per_tor", "paths", "latency_ns", "switch_latency_ns"),
     "rail3": ("kind", "paths"),
-    "rail_ocs": ("kind", "spines", "servers_per_tor", "paths", "latency_ns", "switch_latency_ns"),
+    "rail_ocs": ("kind", "paths"),
     "rail_ocs3": ("kind", "paths"),
     "mixnet": ("kind", "paths"),
     "fattree": ("kind", "paths", "tor_down", "fattree_oversub", "latency_ns", "switch_latency_ns"),
     "fattree3": ("kind", "paths", "podsize", "tor_down", "tor_up", "fattree_oversub", "latency_ns", "switch_latency_ns"),
 }
 
-_ACTIVE_PROFILE_LOOKUPS: set[str] = set()
+_PROFILE_LOOKUP_STATE = threading.local()
+
+
+def _stock_lookup_depth() -> int:
+    return getattr(_PROFILE_LOOKUP_STATE, "depth", 0)
+
+
+def effective_fattree3_tor_up(tor_up: int, tor_down: int, oversub: int) -> int:
+    """Resolve fattree3 tor_up=0 to its derived tor_down // oversub default."""
+    if tor_up > 0:
+        return tor_up
+    if oversub > 0 and tor_down % oversub == 0:
+        return tor_down // oversub
+    return tor_up
 
 
 def diff_hardware_fields(
@@ -67,11 +81,17 @@ def diff_hardware_fields(
 ) -> tuple[str, ...]:
     """List every effective hardware dataclass field consumed by the active topology that differs from stock."""
     topo_names = TOPOLOGY_CONSUMED_FIELDS.get(topology.kind, tuple(f.name for f in fields(topology)))
-    diffs = [
-        f"topology.{name}"
-        for name in topo_names
-        if getattr(topology, name) != getattr(stock_topology, name)
-    ]
+    diffs = []
+    for name in topo_names:
+        eff_val = getattr(topology, name)
+        stock_val = getattr(stock_topology, name)
+        if topology.kind == "fattree3" and name == "tor_up":
+            eff_val = effective_fattree3_tor_up(topology.tor_up, topology.tor_down, topology.fattree_oversub)
+            stock_val = effective_fattree3_tor_up(
+                stock_topology.tor_up, stock_topology.tor_down, stock_topology.fattree_oversub
+            )
+        if eff_val != stock_val:
+            diffs.append(f"topology.{name}")
     for section, effective, stock in (
         ("network", network, stock_network),
         ("intra_server", intra_server, stock_intra_server),
@@ -367,27 +387,34 @@ class Scenario:
     ring_tuning_record: Optional[dict] = None
     overridden_hardware_fields: tuple[str, ...] = ()
     scenario_profile: Optional[str] = None
+    _derived_record_ref: Optional[dict] = field(default=None, repr=False, compare=False, kw_only=True)
+    _derived_overrides_ref: Optional[tuple[str, ...]] = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_profile_is_builtin", None)
         object.__setattr__(self, "_profile_stock", None)
-        if self.scenario_profile is not None and self.scenario_profile not in _ACTIVE_PROFILE_LOOKUPS:
+        if _stock_lookup_depth() > 0:
+            object.__setattr__(self, "_derived_record_ref", None)
+            object.__setattr__(self, "_derived_overrides_ref", None)
+            return
+        if self.scenario_profile is not None:
             if self.cluster.servers > 0:
                 from .scenario_profiles import (
-                    get_scenario_profile_builder,
+                    _get_raw_scenario_profile_builder,
                     is_builtin_scenario_profile,
                     resolve_ring_tuning_record,
                 )
 
-                _ACTIVE_PROFILE_LOOKUPS.add(self.scenario_profile)
+                prev_depth = _stock_lookup_depth()
+                _PROFILE_LOOKUP_STATE.depth = prev_depth + 1
                 try:
-                    stock = get_scenario_profile_builder(self.scenario_profile)(
+                    stock = _get_raw_scenario_profile_builder(self.scenario_profile)(
                         servers=self.cluster.servers,
                         collective=self.collective,
                         parallelism=self.parallelism,
                     )
                 finally:
-                    _ACTIVE_PROFILE_LOOKUPS.discard(self.scenario_profile)
+                    _PROFILE_LOOKUP_STATE.depth = prev_depth
                 if stock.cluster.gpus_per_server != self.cluster.gpus_per_server:
                     raise ValueError(
                         f"scenario profile {self.scenario_profile!r} describes servers with "
@@ -407,15 +434,32 @@ class Scenario:
                     stock_network=stock.network,
                     stock_intra_server=stock.intra_server,
                 )
-                object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(record))
+                copied_record = copy_ring_tuning_record(record)
+                object.__setattr__(self, "ring_tuning_record", copied_record)
                 object.__setattr__(self, "overridden_hardware_fields", overrides)
+                object.__setattr__(self, "_derived_record_ref", copied_record)
+                object.__setattr__(self, "_derived_overrides_ref", overrides)
                 is_builtin = is_builtin_scenario_profile(self.scenario_profile)
                 object.__setattr__(self, "_profile_is_builtin", is_builtin)
                 object.__setattr__(self, "_profile_stock", stock_hardware_snapshot(stock))
                 return
-        if self.ring_tuning_record is not None:
+            object.__setattr__(self, "_derived_record_ref", None)
+            object.__setattr__(self, "_derived_overrides_ref", None)
+            if self.ring_tuning_record is not None:
+                object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
+            object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
+            return
+
+        if self._derived_record_ref is not None and self.ring_tuning_record is self._derived_record_ref:
+            object.__setattr__(self, "ring_tuning_record", None)
+        elif self.ring_tuning_record is not None:
             object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
-        object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
+        if self._derived_overrides_ref is not None and self.overridden_hardware_fields is self._derived_overrides_ref:
+            object.__setattr__(self, "overridden_hardware_fields", ())
+        else:
+            object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
+        object.__setattr__(self, "_derived_record_ref", None)
+        object.__setattr__(self, "_derived_overrides_ref", None)
 
     def allgather_group_diagnostics(self):
         return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)
@@ -661,11 +705,16 @@ class Scenario:
         profile_name = data.get("scenario_profile")
         if profile_name is not None:
             # A named profile supplies the hardware sections; an explicit field overrides it.
-            from .scenario_profiles import get_scenario_profile_builder
+            from .scenario_profiles import _get_raw_scenario_profile_builder
 
-            profile = get_scenario_profile_builder(profile_name)(
-                servers=cluster.servers, collective=collective, parallelism=parallelism
-            )
+            prev_depth = _stock_lookup_depth()
+            _PROFILE_LOOKUP_STATE.depth = prev_depth + 1
+            try:
+                profile = _get_raw_scenario_profile_builder(profile_name)(
+                    servers=cluster.servers, collective=collective, parallelism=parallelism
+                )
+            finally:
+                _PROFILE_LOOKUP_STATE.depth = prev_depth
             if profile.cluster.gpus_per_server != cluster.gpus_per_server:
                 raise ValueError(
                     f"scenario profile {profile_name!r} describes servers with "

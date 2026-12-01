@@ -2,7 +2,9 @@
 import csv
 import json
 import sys
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -661,3 +663,282 @@ def test_positional_scenario_constructor_matches_keyword_invocation(tmp_path):
     res_kw = predict_collective_time(kw)
     assert res_pos['predicted_time_ms'] == res_kw['predicted_time_ms']
     assert (tmp_path / 'pos' / 'tm.cm').read_bytes() == (tmp_path / 'kw' / 'tm.cm').read_bytes()
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_concurrent_h200_profile_construction_preserves_tuning_record_and_price(tmp_path, monkeypatch):
+    import collective_sim_core.scenario_profiles as sp
+
+    sizes = [163840, 480, 960]
+    serial = Scenario.from_dict(dict(
+        data(sizes, 16, 2, 'h200_rail', nchannels=16),
+        runner={'out_dir': str(tmp_path / 'serial'), 'stop_on_finished': True},
+    ))
+    res_serial = predict_collective_time(serial)
+    serial_tm = (tmp_path / 'serial' / 'tm.cm').read_bytes()
+
+    orig_raw = sp._get_raw_scenario_profile_builder
+    entered = threading.Event()
+    release = threading.Event()
+    first_paused = {'done': False}
+    lock = threading.Lock()
+
+    def paused_raw(name):
+        builder = orig_raw(name)
+        def wrapped(*args, **kwargs):
+            should_pause = False
+            with lock:
+                if not first_paused['done']:
+                    first_paused['done'] = True
+                    should_pause = True
+            if should_pause:
+                entered.set()
+                assert release.wait(timeout=10.0)
+            return builder(*args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(sp, '_get_raw_scenario_profile_builder', paused_raw)
+    out_sc = {}
+
+    def build_in_thread(label):
+        out_sc[label] = Scenario.from_dict(dict(
+            data(sizes, 16, 2, 'h200_rail', nchannels=16),
+            runner={'out_dir': str(tmp_path / label), 'stop_on_finished': True},
+        ))
+
+    t1 = threading.Thread(target=build_in_thread, args=('t1',))
+    t1.start()
+    assert entered.wait(timeout=10.0)
+    t2 = threading.Thread(target=build_in_thread, args=('t2',))
+    t2.start()
+    t2.join(timeout=10.0)
+    release.set()
+    t1.join(timeout=10.0)
+
+    monkeypatch.setattr(sp, '_get_raw_scenario_profile_builder', orig_raw)
+    for label in ('t1', 't2'):
+        sc = out_sc[label]
+        spec = sc.to_runner_spec()
+        assert sc.ring_tuning_record == serial.ring_tuning_record
+        assert spec['scenario_profile'] == 'h200_rail'
+        assert spec['scenario_profile_is_builtin'] is True
+        res = predict_collective_time(sc)
+        assert res['raw_runner_payload']['protocol_source'] == 'tuning_record'
+        assert res['raw_runner_payload']['finished_flows'] == res_serial['raw_runner_payload']['finished_flows'] == 3840
+        assert res['predicted_time_ms'] == res_serial['predicted_time_ms']
+        assert (tmp_path / label / 'tm.cm').read_bytes() == serial_tm
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        batch = list(pool.map(
+            lambda _: Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)),
+            range(32),
+        ))
+    assert all(sc.ring_tuning_record == serial.ring_tuning_record for sc in batch)
+    assert all(sc.to_runner_spec()['scenario_profile_is_builtin'] is True for sc in batch)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_registry_alias_and_delegating_builder_match_from_dict_across_subprocess(tmp_path):
+    sizes = [163840, 480, 960]
+    coll = CollectiveConfig(kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+                            placement_order=('EP',), allgather_model='nccl_ring', nchannels=16)
+    par = ParallelismConfig(ep=16)
+
+    def delegating_200g(*, servers, collective, parallelism, network=None, runner=None):
+        return scenario_profile_h200_rail(
+            servers=servers, collective=collective, parallelism=parallelism,
+            network=network or NetworkConfig(linkspeed_mbps=200000), runner=runner,
+        )
+
+    names = ('lab_h200_alias_test', 'lab_h200_200g_delegate_test')
+    try:
+        register_scenario_profile(names[0], scenario_profile_h200_rail, overwrite=True)
+        register_scenario_profile(names[1], delegating_200g, overwrite=True)
+        for idx, name in enumerate(names):
+            sc_reg = get_scenario_profile_builder(name)(
+                servers=2, collective=coll, parallelism=par,
+                runner=RunnerConfig(out_dir=str(tmp_path / f'reg_{idx}'), stop_on_finished=True),
+            )
+            sc_dict = Scenario.from_dict(dict(
+                data(sizes, 16, 2, name, nchannels=16),
+                runner={'out_dir': str(tmp_path / f'dict_{idx}'), 'stop_on_finished': True},
+            ))
+            assert sc_reg.scenario_profile == sc_dict.scenario_profile == name
+            assert sc_reg.ring_tuning_record is None and sc_dict.ring_tuning_record is None
+            assert sc_reg.overridden_hardware_fields == sc_dict.overridden_hardware_fields == ()
+            assert sc_reg.to_runner_spec()['scenario_profile_is_builtin'] is False
+            assert sc_dict.to_runner_spec()['scenario_profile_is_builtin'] is False
+            res_reg = predict_collective_time(sc_reg)
+            res_dict = predict_collective_time(sc_dict)
+            assert res_reg['raw_runner_payload']['protocol_source'] == 'll_only'
+            assert res_dict['raw_runner_payload']['protocol_source'] == 'll_only'
+            assert res_reg['raw_runner_payload']['finished_flows'] == res_dict['raw_runner_payload']['finished_flows'] == 4320
+            assert res_reg['predicted_time_ms'] == res_dict['predicted_time_ms']
+            assert (tmp_path / f'reg_{idx}' / 'tm.cm').read_bytes() == (tmp_path / f'dict_{idx}' / 'tm.cm').read_bytes()
+    finally:
+        for name in names:
+            _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_detaching_profile_via_replace_discards_derived_record_while_explicit_anonymous_keeps_it(tmp_path):
+    sizes = [155648, 155648]
+    base = scenario_profile_h200_rail(
+        servers=2,
+        parallelism=ParallelismConfig(ep=16),
+        collective=CollectiveConfig(kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+                                    placement_order=('EP',), allgather_model='nccl_ring', nchannels=16),
+    )
+    assert base.ring_tuning_record is not None
+    one_srv_coll = replace(base.collective, participant_ranks=tuple(range(8)))
+
+    detached = replace(
+        base, scenario_profile=None, collective=one_srv_coll,
+        runner=RunnerConfig(out_dir=str(tmp_path / 'detached'), stop_on_finished=True),
+    )
+    fresh_anon = Scenario(
+        cluster=base.cluster, parallelism=base.parallelism, topology=base.topology,
+        collective=one_srv_coll, network=base.network,
+        runner=RunnerConfig(out_dir=str(tmp_path / 'fresh_anon'), stop_on_finished=True),
+        intra_server=base.intra_server,
+    )
+    explicit_anon = Scenario(
+        cluster=base.cluster, parallelism=base.parallelism, topology=base.topology,
+        collective=one_srv_coll, network=base.network,
+        runner=RunnerConfig(out_dir=str(tmp_path / 'explicit_anon'), stop_on_finished=True),
+        intra_server=base.intra_server, ring_tuning_record=base.ring_tuning_record,
+        overridden_hardware_fields=(),
+    )
+
+    assert detached.ring_tuning_record is None and fresh_anon.ring_tuning_record is None
+    assert explicit_anon.ring_tuning_record == base.ring_tuning_record
+    res_det = predict_collective_time(detached)
+    res_fresh = predict_collective_time(fresh_anon)
+    res_exp = predict_collective_time(explicit_anon)
+
+    assert res_det['assumptions']['protocol_source'] == res_fresh['assumptions']['protocol_source'] == 'll_only'
+    assert res_det['assumptions']['estimated_steps'] == res_fresh['assumptions']['estimated_steps'] == 7
+    assert res_det['raw_runner_payload']['finished_flows'] == res_fresh['raw_runner_payload']['finished_flows'] == 896
+    assert res_det['predicted_time_ms'] == res_fresh['predicted_time_ms']
+    assert (tmp_path / 'detached' / 'tm.cm').read_bytes() == (tmp_path / 'fresh_anon' / 'tm.cm').read_bytes()
+
+    assert res_exp['assumptions']['protocol_source'] == 'tuning_record'
+    assert res_exp['assumptions']['estimated_steps'] == 14
+    assert res_exp['raw_runner_payload']['finished_flows'] == 952
+    assert res_exp['predicted_time_ms'] > res_det['predicted_time_ms']
+
+    # Detaching a hardware-overridden named scenario also drops its derived override list,
+    # whereas explicitly passing a new record dict during detach preserves it.
+    overridden = replace(base, network=replace(base.network, linkspeed_mbps=200000, cwnd=None))
+    assert overridden.overridden_hardware_fields == ('network.cwnd', 'network.linkspeed_mbps')
+    assert replace(overridden, scenario_profile=None).overridden_hardware_fields == ()
+    keep_explicit = replace(base, scenario_profile=None, ring_tuning_record=dict(base.ring_tuning_record))
+    assert keep_explicit.ring_tuning_record == base.ring_tuning_record
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_rail3_delay_precedence_legacy_guard_and_fattree3_tor_up_normalization(tmp_path, capsys):
+    rail3_no_sw = tmp_path / 'rail3_no_sw.topo'
+    rail3_no_sw.write_text(
+        'Type Rail3\nPods 2\nPodsize 8\nGpusPerServer 8\nServersPerTor 1\n'
+        'TorUp 2\nAggCount 2\nAggUp 2\nLinkSpeedGbps 400\nLinkLatencyNs 800\n'
+    )
+    rail3_with_sw = tmp_path / 'rail3_with_sw.topo'
+    rail3_with_sw.write_text(
+        'Type Rail3\nPods 2\nPodsize 8\nGpusPerServer 8\nServersPerTor 1\n'
+        'TorUp 2\nAggCount 2\nAggUp 2\nLinkSpeedGbps 400\nLinkLatencyNs 800\nSwitchLatencyNs 800\n'
+    )
+
+    named_spec = Scenario.from_dict(data([64, 128], 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    rc_sw2, _, out_sw2, _ = _run_cli(
+        named_spec,
+        ['--topology', 'rail3', '--rail3-topo-file', str(rail3_no_sw), '--switch-latency-us', '2'],
+        tmp_path, 'r3_sw2', capsys,
+    )
+    rc_sw08, _, out_sw08, _ = _run_cli(
+        named_spec,
+        ['--topology', 'rail3', '--rail3-topo-file', str(rail3_no_sw), '--switch-latency-us', '0.8'],
+        tmp_path, 'r3_sw08', capsys,
+    )
+    rc_sw0, _, out_sw0, _ = _run_cli(
+        named_spec,
+        ['--topology', 'rail3', '--rail3-topo-file', str(rail3_no_sw)],
+        tmp_path, 'r3_sw0', capsys,
+    )
+    assert rc_sw2 == rc_sw08 == rc_sw0 == 0
+    j_sw2, j_sw08, j_sw0 = map(json.loads, (out_sw2, out_sw08, out_sw0))
+    assert j_sw2['makespan_us'] > j_sw0['makespan_us'] + 15.0
+    assert 'topology.switch_latency_us' in j_sw2['overridden_hardware_fields']
+    assert 'topology.switch_latency_us' in j_sw0['overridden_hardware_fields']
+    assert 'topology.switch_latency_us' not in j_sw08['overridden_hardware_fields']
+
+    # When SwitchLatencyNs is pinned in the Rail3 file, CLI --switch-latency-us is ignored.
+    rc_pin_base, _, out_pin_base, _ = _run_cli(
+        named_spec, ['--topology', 'rail3', '--rail3-topo-file', str(rail3_with_sw)],
+        tmp_path, 'r3_pin_base', capsys,
+    )
+    rc_pin_sw2, _, out_pin_sw2, _ = _run_cli(
+        named_spec,
+        ['--topology', 'rail3', '--rail3-topo-file', str(rail3_with_sw), '--switch-latency-us', '2'],
+        tmp_path, 'r3_pin_sw2', capsys,
+    )
+    assert rc_pin_base == rc_pin_sw2 == 0
+    j_pin_base, j_pin_sw2 = json.loads(out_pin_base), json.loads(out_pin_sw2)
+    assert j_pin_base['makespan_us'] == j_pin_sw2['makespan_us']
+    assert 'topology.switch_latency_us' not in j_pin_sw2['overridden_hardware_fields']
+
+    # Legacy unnamed Rail3 spec: active --switch-latency-us rejects pre-out_dir; file-overridden flag passes.
+    legacy_r3_no_sw = {k: v for k, v in named_spec.items() if not k.startswith('scenario_profile')}
+    legacy_r3_no_sw['topology'] = {**legacy_r3_no_sw['topology'], 'type': 'rail3', 'rail3_topo_file': str(rail3_no_sw)}
+    rc_leg_bad, out_leg_bad, _, err_leg_bad = _run_cli(
+        legacy_r3_no_sw, ['--switch-latency-us', '2'], tmp_path, 'leg_r3_bad', capsys,
+    )
+    assert rc_leg_bad == 2 and not out_leg_bad.exists() and 'legacy profile metadata' in err_leg_bad
+
+    legacy_r3_with_sw = {**legacy_r3_no_sw, 'topology': {**legacy_r3_no_sw['topology'], 'rail3_topo_file': str(rail3_with_sw)}}
+    rc_leg_ok, _, out_leg_ok, _ = _run_cli(
+        legacy_r3_with_sw, ['--switch-latency-us', '2'], tmp_path, 'leg_r3_ok', capsys,
+    )
+    assert rc_leg_ok == 0 and json.loads(out_leg_ok)['makespan_us'] == j_pin_base['makespan_us']
+
+    # H800 fattree3 tor_up=0 resolves to stock tor_up=8 (tor_down // oversub) without false disclosure.
+    ft_stock = Scenario.from_dict(data([64, 128], 32, 4, 'h800_fattree', nchannels=16))
+    ft_zero = Scenario.from_dict(dict(data([64, 128], 32, 4, 'h800_fattree', nchannels=16), topology={'tor_up': 0}))
+    assert ft_zero.overridden_hardware_fields == ()
+    rc_ft_stock, out_ft_stock, stdout_ft_stock, _ = _run_cli(ft_stock.to_runner_spec(), [], tmp_path, 'ft_stock', capsys)
+    rc_ft_zero, out_ft_zero, stdout_ft_zero, _ = _run_cli(ft_zero.to_runner_spec(), [], tmp_path, 'ft_zero', capsys)
+    assert rc_ft_stock == rc_ft_zero == 0
+    j_ft_stock, j_ft_zero = json.loads(stdout_ft_stock), json.loads(stdout_ft_zero)
+    assert j_ft_zero['overridden_hardware_fields'] == []
+    assert j_ft_zero['makespan_us'] == j_ft_stock['makespan_us']
+    assert next(out_ft_zero.glob('*.topo')).read_bytes() == next(out_ft_stock.glob('*.topo')).read_bytes()
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_saved_custom_spec_json_hardware_edit_matches_cli_and_clears_on_restore(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    name = 'lab_h200_saved_edit_test'
+    try:
+        register_scenario_profile(name, scenario_profile_h200_rail, overwrite=True)
+        base_spec = Scenario.from_dict(data(sizes, 16, 2, name, nchannels=16)).to_runner_spec()
+        assert base_spec['scenario_profile_is_builtin'] is False
+
+        edited_spec = json.loads(json.dumps(base_spec))
+        edited_spec['network']['linkspeed_mbps'] = 200000
+        rc_file, out_file, stdout_file, _ = _run_cli(edited_spec, [], tmp_path, 'file_edit', capsys)
+        rc_cli, out_cli, stdout_cli, _ = _run_cli(base_spec, ['--linkspeed-mbps', '200000'], tmp_path, 'cli_edit', capsys)
+        assert rc_file == rc_cli == 0
+        j_file, j_cli = json.loads(stdout_file), json.loads(stdout_cli)
+        assert j_file['overridden_hardware_fields'] == j_cli['overridden_hardware_fields'] == ['network.linkspeed_mbps']
+        assert j_file['finished_flows'] == j_cli['finished_flows'] == 4320
+        assert j_file['makespan_us'] == j_cli['makespan_us']
+        assert (out_file / 'tm.cm').read_bytes() == (out_cli / 'tm.cm').read_bytes()
+
+        restored_spec = json.loads(json.dumps(edited_spec))
+        restored_spec['network']['linkspeed_mbps'] = 400000
+        restored_spec['collective']['overridden_hardware_fields'] = ['network.linkspeed_mbps']
+        rc_rest, _, stdout_rest, _ = _run_cli(restored_spec, [], tmp_path, 'restored', capsys)
+        assert rc_rest == 0
+        assert json.loads(stdout_rest)['overridden_hardware_fields'] == []
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(name, None)
