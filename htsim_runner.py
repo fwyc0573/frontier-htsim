@@ -1282,9 +1282,15 @@ _FABRIC_HARDWARE_KEYS: Dict[str, Dict[bytes, Tuple[str, str]]] = {
 # The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal
 # digits; the second group holds the digits after the leading zeroes.
 _STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(?=[0-9])0*([0-9]*)")
-# The finite decimal floating-point prefix `std::stod` accepts in the C locale.
-_STOD_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
-_STOD_KEEP_BYTES = 512
+# The finite C99 hexadecimal and decimal floating-point prefixes `std::stod` accepts in the C locale.
+_STOD_HEX = re.compile(
+    rb"[ \t\n\v\f\r]*([+-]?0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?)"
+)
+_STOD_DECIMAL = re.compile(
+    rb"[ \t\n\v\f\r]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+)
+_NONZERO_HEX_DIGIT = re.compile(rb"[1-9a-fA-F]")
+_NONZERO_DEC_DIGIT = re.compile(rb"[1-9]")
 # The most decimal digits of a value of `unsigned long` (64 bits).
 _UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
 # How much of an unreadable line an error message quotes.
@@ -1296,7 +1302,6 @@ _READ_CHUNK_BYTES = 1 << 16
 # the digits after them and the character that ends them. Of a field, only the sign, one leading
 # zero, at most one digit more than `_UNSIGNED_LONG_DIGITS` and the ending character are kept.
 _STOUL_PREFIX = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(0*)([0-9]*)(.?)")
-_C_WHITESPACE = b" \t\n\v\f\r"
 
 
 def _stoul_as_uint32(field: bytes) -> Optional[int]:
@@ -1317,15 +1322,34 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
 
 
 def _stod_finite(field: bytes) -> Optional[float]:
-    """Finite C-locale decimal prefix `std::stod` of a field, or None when unparseable/non-finite."""
-    number = _STOD_DECIMAL.match(field)
-    if number is None:
+    """Finite C-locale `std::stod` prefix of a field, or None when unparseable/out-of-range/non-finite."""
+    hex_match = _STOD_HEX.match(field)
+    if hex_match is not None:
+        token = hex_match.group(1)
+        mantissa = token.lstrip(b"+-")[2:].split(b"p", 1)[0].split(b"P", 1)[0]
+        try:
+            value = float.fromhex(token.decode("ascii"))
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(value):
+            return None
+        if value == 0.0 and _NONZERO_HEX_DIGIT.search(mantissa) is not None:
+            return None
+        return value
+    dec_match = _STOD_DECIMAL.match(field)
+    if dec_match is None:
         return None
+    token = dec_match.group(1)
+    mantissa = token.split(b"e", 1)[0].split(b"E", 1)[0]
     try:
-        value = float(number.group(1))
-    except ValueError:
+        value = float(token)
+    except (ValueError, OverflowError):
         return None
-    return value if math.isfinite(value) else None
+    if not math.isfinite(value):
+        return None
+    if value == 0.0 and _NONZERO_DEC_DIGIT.search(mantissa) is not None:
+        return None
+    return value
 
 
 def _declared_value(
@@ -1368,10 +1392,9 @@ def _declared_double_value(
     prefix: bytes = b"",
     line_done: bool = False,
 ) -> Tuple[Optional[float], bytes, int]:
-    """Bounded-memory C-locale `std::stod` of the field after `start`, draining the rest of the line."""
-    field, quoted, length, in_field = b"", start, len(start), True
-    seen_sign = False
-    seen_nonzero_or_dot = False
+    """C-locale `std::stod` of the field after `start` (kept whole per `ConfigLines::value`), draining the rest."""
+    field = bytearray()
+    quoted, length, in_field = start, len(start), True
     first = True
     while True:
         if first:
@@ -1384,30 +1407,15 @@ def _declared_double_value(
         end = len(chunk) - chunk.endswith(b"\n")
         if in_field and end > 0:
             space = chunk.find(b" ", 0, end)
-            piece = chunk[:end if space < 0 else space]
-            if not field:
-                piece = piece.lstrip(_C_WHITESPACE)
-            if piece:
-                if not seen_sign and not field and piece[:1] in (b"+", b"-"):
-                    field += piece[:1]
-                    piece = piece[1:]
-                    seen_sign = True
-                if not seen_nonzero_or_dot and piece:
-                    stripped = piece.lstrip(b"0")
-                    if len(stripped) < len(piece):
-                        if not field or field in (b"+", b"-"):
-                            field += b"0"
-                        piece = stripped
-                    if piece:
-                        seen_nonzero_or_dot = True
-                if piece and len(field) < _STOD_KEEP_BYTES:
-                    field += piece[:_STOD_KEEP_BYTES - len(field)]
-            if space >= 0 or len(field) >= _STOD_KEEP_BYTES:
+            if space >= 0:
+                field.extend(chunk[:space])
                 in_field = False
+            else:
+                field.extend(chunk[:end])
         quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
         length += end
         if (from_prefix and line_done) or end < len(chunk) or (not from_prefix and not chunk):
-            return _stod_finite(field), quoted, length
+            return _stod_finite(bytes(field)), quoted, length
 
 
 def _read_fabric_keys(
@@ -2572,27 +2580,60 @@ _TRACKED_CLI_FLAGS = tuple(dict.fromkeys((
 )))
 
 
-def _stock_effective_delays_us(stock_topo: Dict[str, Any]) -> Tuple[float, float]:
-    """Return effective (hop_latency_us, switch_latency_us) of a stock topology snapshot."""
+def _speed_from_gbps_bps(gbps: float) -> int:
+    """Match native sim/config.cpp speedFromGbps(double): (linkspeed_bps)(gbps * 1e9)."""
+    return int(float(gbps) * 1_000_000_000.0)
+
+
+def _stock_effective_linkspeed_bps(stock_topo: Dict[str, Any], stock_net: Dict[str, Any]) -> int:
+    """Return effective native linkspeed in bits/s of a stock hardware snapshot."""
+    kind = str(stock_topo["kind"])
+    if kind in ("rail3", "rail_ocs", "rail_ocs3"):
+        file_key = {
+            "rail3": "rail3_topo_file",
+            "rail_ocs": "ocs_topo_file",
+            "rail_ocs3": "ocs3_topo_file",
+        }[kind]
+        topo_file = stock_topo.get(file_key)
+        if topo_file:
+            cfg = _read_fabric_file_settings(kind, topo_file)
+            if cfg["link_speed_gbps"] > 0.0:
+                return _speed_from_gbps_bps(cfg["link_speed_gbps"])
+    return int(stock_net["linkspeed_mbps"]) * 1_000_000
+
+
+def _stock_effective_delays_us(stock_topo: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Return effective (hop_us, switch_us, ocs_hop_us, ocs_switch_us) of a stock topology snapshot."""
     kind = str(stock_topo["kind"])
     if kind in ("rail", "fattree", "fattree3"):
-        return int(stock_topo["latency_ns"]) / 1000.0, int(stock_topo["switch_latency_ns"]) / 1000.0
+        hop = int(stock_topo["latency_ns"]) / 1000.0
+        sw = int(stock_topo["switch_latency_ns"]) / 1000.0
+        return hop, sw, hop, sw
     if kind == "rail3":
         rail3_file = stock_topo.get("rail3_topo_file")
         if rail3_file:
             cfg = _read_fabric_file_settings("rail3", rail3_file)
             hop = cfg["link_latency_ns"] / 1000.0 if cfg["link_latency_ns"] > 0 else 1.0
             sw = cfg["switch_latency_ns"] / 1000.0 if cfg["switch_latency_ns"] > 0 else 0.0
-            return hop, sw
-        return 1.0, 0.0
+            return hop, sw, hop, sw
+        return 1.0, 0.0, 1.0, 0.0
     if kind in ("rail_ocs", "rail_ocs3"):
         file_key = "ocs_topo_file" if kind == "rail_ocs" else "ocs3_topo_file"
         topo_file = stock_topo.get(file_key)
         if topo_file:
             cfg = _read_fabric_file_settings(kind, topo_file)
-            return cfg["link_latency_ns"] / 1000.0, cfg["switch_latency_ns"] / 1000.0
-        return 1.0, 0.0
-    return 1.0, 0.0
+            link_ns = int(cfg["link_latency_ns"])
+            sw_ns = int(cfg["switch_latency_ns"])
+            ocs_link_ns = int(cfg["ocs_link_latency_ns"])
+            ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
+            return (
+                link_ns / 1000.0,
+                sw_ns / 1000.0,
+                (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0,
+                (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0,
+            )
+        return 1.0, 0.0, 1.0, 0.0
+    return 1.0, 0.0, 1.0, 0.0
 
 
 def _resolve_effective_runner_hardware(
@@ -2605,15 +2646,19 @@ def _resolve_effective_runner_hardware(
     """Resolve effective native hardware values and active CLI hardware flags once for both diffing and guards."""
     topo_kind = str(args.topology)
     active = set(_SHARED_HARDWARE_CLI_FLAGS)
+    if args.nvlink_bw_GBps is None:
+        active.discard("nvlink_latency_us")
     eff: Dict[str, Any] = {
         "topo_kind": topo_kind,
         "paths": int(args.paths),
-        "linkspeed_mbps": int(args.linkspeed_mbps),
+        "linkspeed_bps": int(args.linkspeed_mbps) * 1_000_000,
         "compare_linkspeed": True,
         "hop_latency_us": None,
         "hop_diff_key": "topology.latency_ns",
         "switch_latency_us": None,
         "switch_diff_key": "topology.switch_latency_ns",
+        "ocs_link_latency_us": None,
+        "ocs_switch_latency_us": None,
         "topo_fields": (),
         "topo_file_attr": None,
         "topo_file_val": None,
@@ -2622,7 +2667,11 @@ def _resolve_effective_runner_hardware(
     }
 
     if topo_kind == "rail":
-        active.update(("spines", "servers_per_tor", "latency_ns", "switch_latency_ns", "hop_latency_us", "switch_latency_us"))
+        active.update(("spines", "servers_per_tor", "hop_latency_us", "switch_latency_us"))
+        if args.hop_latency_us is None:
+            active.add("latency_ns")
+        if args.switch_latency_us is None:
+            active.add("switch_latency_ns")
         eff["topo_fields"] = (
             ("spines", int(args.spines or 0)),
             ("servers_per_tor", int(args.servers_per_tor or 0)),
@@ -2662,7 +2711,7 @@ def _resolve_effective_runner_hardware(
         eff["topo_file_attr"], eff["topo_file_val"] = "rail3_topo_file", rail3_file
         cfg = _read_fabric_file_settings("rail3", rail3_file)
         if cfg["link_speed_gbps"] > 0.0:
-            eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+            eff["linkspeed_bps"] = _speed_from_gbps_bps(cfg["link_speed_gbps"])
             if not cwnd_was_derived:
                 active.discard("linkspeed_mbps")
         if cfg["link_latency_ns"] > 0:
@@ -2686,9 +2735,16 @@ def _resolve_effective_runner_hardware(
                 active.add("latency_ns")
             if not rail_ocs_gen["switch_latency_is_yaml_pinned"]:
                 active.add("switch_latency_ns")
-            eff["linkspeed_mbps"] = int(round(rail_ocs_gen["link_speed_gbps"] * 1000.0))
-            eff["hop_latency_us"] = rail_ocs_gen["link_latency_ns"] / 1000.0
-            eff["switch_latency_us"] = rail_ocs_gen["switch_latency_ns"] / 1000.0
+            emitted_gbps = float(f"{float(rail_ocs_gen['link_speed_gbps']):g}")
+            eff["linkspeed_bps"] = _speed_from_gbps_bps(emitted_gbps)
+            link_ns = int(rail_ocs_gen["link_latency_ns"])
+            sw_ns = int(rail_ocs_gen["switch_latency_ns"])
+            ocs_link_ns = int(rail_ocs_gen["ocs_link_latency_ns"])
+            ocs_sw_ns = int(rail_ocs_gen["ocs_switch_latency_ns"])
+            eff["hop_latency_us"] = link_ns / 1000.0
+            eff["switch_latency_us"] = sw_ns / 1000.0
+            eff["ocs_link_latency_us"] = (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0
+            eff["ocs_switch_latency_us"] = (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0
             eff["topo_fields"] = (
                 ("spines", int(rail_ocs_gen["planes"])),
                 ("servers_per_tor", int(rail_ocs_gen["servers_per_tor"])),
@@ -2705,11 +2761,17 @@ def _resolve_effective_runner_hardware(
             eff["topo_file_attr"], eff["topo_file_val"] = "ocs_topo_file", ocs_file
             cfg = _read_fabric_file_settings("rail_ocs", ocs_file)
             if cfg["link_speed_gbps"] > 0.0:
-                eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+                eff["linkspeed_bps"] = _speed_from_gbps_bps(cfg["link_speed_gbps"])
             else:
                 eff["compare_linkspeed"] = False
-            eff["hop_latency_us"] = cfg["link_latency_ns"] / 1000.0
-            eff["switch_latency_us"] = cfg["switch_latency_ns"] / 1000.0
+            link_ns = int(cfg["link_latency_ns"])
+            sw_ns = int(cfg["switch_latency_ns"])
+            ocs_link_ns = int(cfg["ocs_link_latency_ns"])
+            ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
+            eff["hop_latency_us"] = link_ns / 1000.0
+            eff["switch_latency_us"] = sw_ns / 1000.0
+            eff["ocs_link_latency_us"] = (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0
+            eff["ocs_switch_latency_us"] = (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0
     elif topo_kind == "rail_ocs3":
         ocs3_file = getattr(args, "ocs3_topo_file", None)
         active.add("ocs3_topo_file")
@@ -2718,11 +2780,17 @@ def _resolve_effective_runner_hardware(
         eff["topo_file_attr"], eff["topo_file_val"] = "ocs3_topo_file", ocs3_file
         cfg = _read_fabric_file_settings("rail_ocs3", ocs3_file)
         if cfg["link_speed_gbps"] > 0.0:
-            eff["linkspeed_mbps"] = int(round(cfg["link_speed_gbps"] * 1000.0))
+            eff["linkspeed_bps"] = _speed_from_gbps_bps(cfg["link_speed_gbps"])
         else:
             eff["compare_linkspeed"] = False
-        eff["hop_latency_us"] = cfg["link_latency_ns"] / 1000.0
-        eff["switch_latency_us"] = cfg["switch_latency_ns"] / 1000.0
+        link_ns = int(cfg["link_latency_ns"])
+        sw_ns = int(cfg["switch_latency_ns"])
+        ocs_link_ns = int(cfg["ocs_link_latency_ns"])
+        ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
+        eff["hop_latency_us"] = link_ns / 1000.0
+        eff["switch_latency_us"] = sw_ns / 1000.0
+        eff["ocs_link_latency_us"] = (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0
+        eff["ocs_switch_latency_us"] = (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0
     elif topo_kind == "mixnet":
         # main_ndp.cpp:1014 always sizes NdpPullPacer from CLI -linkspeed, so linkspeed_mbps stays active.
         active.update(_TOPOLOGY_HARDWARE_CLI_FLAGS["mixnet"])
@@ -2776,15 +2844,20 @@ def _runner_hardware_diffs(
         if val not in (None, "", 0, False):
             diffs.add(f"topology.{attr}")
 
-    stock_hop_us, stock_sw_us = _stock_effective_delays_us(stock_topo)
+    stock_hop_us, stock_sw_us, stock_ocs_hop_us, stock_ocs_sw_us = _stock_effective_delays_us(stock_topo)
     if eff["hop_latency_us"] is not None and eff["hop_latency_us"] != stock_hop_us:
         diffs.add(eff["hop_diff_key"])
     if eff["switch_latency_us"] is not None and eff["switch_latency_us"] != stock_sw_us:
         diffs.add(eff["switch_diff_key"])
+    if eff["ocs_link_latency_us"] is not None and eff["ocs_link_latency_us"] != stock_ocs_hop_us:
+        diffs.add("topology.ocs_link_latency_ns")
+    if eff["ocs_switch_latency_us"] is not None and eff["ocs_switch_latency_us"] != stock_ocs_sw_us:
+        diffs.add("topology.ocs_switch_latency_ns")
 
+    stock_linkspeed_bps = _stock_effective_linkspeed_bps(stock_topo, stock_net)
     for field_name, eff_val, base_val in (
         *(
-            (("network.linkspeed_mbps", eff["linkspeed_mbps"], int(stock_net["linkspeed_mbps"])),)
+            (("network.linkspeed_mbps", eff["linkspeed_bps"], stock_linkspeed_bps),)
             if eff["compare_linkspeed"]
             else ()
         ),
@@ -2825,16 +2898,15 @@ def _runner_hardware_diffs(
         if float(args.nvlink_latency_us) != stock_lat:
             diffs.add("intra_server.nvlink_latency_us")
         eff_bw = float(args.nvlink_bw_GBps)
-        if eff_bw != stock_bw:
-            if (
-                cli_nvlink_bw_GBps is None
-                and spec_bw_diffs
-                and exported_nvlink_bw_GBps is not None
-                and eff_bw == float(exported_nvlink_bw_GBps)
-            ):
-                diffs.update(spec_bw_diffs)
-            else:
-                diffs.add("intra_server.nvlink_bw_GBps")
+        if (
+            cli_nvlink_bw_GBps is None
+            and spec_bw_diffs
+            and exported_nvlink_bw_GBps is not None
+            and eff_bw == float(exported_nvlink_bw_GBps)
+        ):
+            diffs.update(spec_bw_diffs)
+        elif eff_bw != stock_bw:
+            diffs.add("intra_server.nvlink_bw_GBps")
 
     return tuple(sorted(diffs))
 

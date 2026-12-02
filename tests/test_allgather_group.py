@@ -3,6 +3,7 @@ import copy
 import csv
 import json
 import os
+import pickle
 import subprocess
 import sys
 import threading
@@ -1065,7 +1066,7 @@ def test_prewarmed_memoized_h200_overwriting_builtin_rebinds_to_custom(tmp_path)
 
 
 @pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
-def test_replace_detach_preserves_explicit_original_record_object_and_lifecycle(tmp_path):
+def test_replace_detach_option_a_and_dataclass_compatibility(tmp_path):
     sizes = [155648, 155648]
     base = scenario_profile_h200_rail(
         servers=2,
@@ -1075,10 +1076,27 @@ def test_replace_detach_preserves_explicit_original_record_object_and_lifecycle(
     )
     one_srv_coll = replace(base.collective, participant_ranks=tuple(range(8)))
 
+    # F406: preserve public 10-field dataclass serialization, __match_args__, positional args, and repr.
+    dumped = asdict(base)
+    assert dumped['ring_tuning_record']['LL'] == (23.3, 41.6)
+    assert dumped['overridden_hardware_fields'] == ()
+    assert Scenario.__match_args__ == (
+        'cluster', 'parallelism', 'topology', 'collective', 'network',
+        'runner', 'intra_server', 'ring_tuning_record', 'overridden_hardware_fields', 'scenario_profile',
+    )
+    pos_sc = Scenario(
+        base.cluster, base.parallelism, base.topology, one_srv_coll,
+        base.network, RunnerConfig(out_dir=str(tmp_path / 'f406_pos'), stop_on_finished=True),
+        base.intra_server, base.ring_tuning_record, (), None,
+    )
+    assert pos_sc.ring_tuning_record == base.ring_tuning_record
+
     omitted = replace(
         base, scenario_profile=None, collective=one_srv_coll,
         runner=RunnerConfig(out_dir=str(tmp_path / 'f307_omit'), stop_on_finished=True),
     )
+    # Python 3.10 stdlib dataclasses.replace populates omitted init=True fields via getattr(base, name),
+    # so passing the identical derived dict object is indistinguishable from omitting it (Option A boundary).
     same_obj = replace(
         base, scenario_profile=None, collective=one_srv_coll,
         ring_tuning_record=base.ring_tuning_record,
@@ -1097,15 +1115,23 @@ def test_replace_detach_preserves_explicit_original_record_object_and_lifecycle(
         overridden_hardware_fields=(),
     )
 
+    # Distinct repr for explicit-record vs LL-only anonymous scenarios that compare unequal.
+    assert copied_obj != omitted
+    assert repr(copied_obj) != repr(omitted)
+    assert 'ring_tuning_record={' in repr(copied_obj)
+    assert 'ring_tuning_record=None' in repr(omitted)
+
     r_omit = predict_collective_time(omitted)
     r_same = predict_collective_time(same_obj)
     r_copy = predict_collective_time(copied_obj)
     r_fresh = predict_collective_time(fresh_exp)
 
-    assert r_omit['assumptions']['protocol_source'] == 'll_only'
-    assert r_omit['assumptions']['estimated_steps'] == 7
-    assert r_omit['raw_runner_payload']['finished_flows'] == 896
-    for res, tag in ((r_same, 'f307_same'), (r_copy, 'f307_copy'), (r_fresh, 'f307_fresh')):
+    for res in (r_omit, r_same):
+        assert res['assumptions']['protocol_source'] == 'll_only'
+        assert res['assumptions']['estimated_steps'] == 7
+        assert res['raw_runner_payload']['finished_flows'] == 896
+    assert r_omit['predicted_time_ms'] == r_same['predicted_time_ms']
+    for res, tag in ((r_copy, 'f307_copy'), (r_fresh, 'f307_fresh')):
         assert res['assumptions']['protocol_source'] == 'tuning_record'
         assert res['assumptions']['estimated_steps'] == 14
         assert res['raw_runner_payload']['finished_flows'] == 952
@@ -1113,10 +1139,13 @@ def test_replace_detach_preserves_explicit_original_record_object_and_lifecycle(
         assert (tmp_path / tag / 'tm.cm').read_bytes() == (tmp_path / 'f307_fresh' / 'tm.cm').read_bytes()
 
     # Follow-on replace preserves explicit anonymous record; explicit None clears it; rebind+detach clears it.
-    assert replace(same_obj, runner=RunnerConfig(seed=9)).ring_tuning_record == base.ring_tuning_record
-    assert replace(same_obj, ring_tuning_record=None).ring_tuning_record is None
-    assert replace(replace(same_obj, scenario_profile='h200_rail'), scenario_profile=None).ring_tuning_record is None
+    assert replace(copied_obj, runner=RunnerConfig(seed=9)).ring_tuning_record == base.ring_tuning_record
+    assert replace(copied_obj, ring_tuning_record=None).ring_tuning_record is None
+    assert replace(replace(copied_obj, scenario_profile='h200_rail'), scenario_profile=None).ring_tuning_record is None
     assert copy.deepcopy(base) == base
+    assert replace(copy.deepcopy(base), scenario_profile=None).ring_tuning_record is None
+    assert pickle.loads(pickle.dumps(base)) == base
+    assert replace(pickle.loads(pickle.dumps(base)), scenario_profile=None).ring_tuning_record is None
     assert Scenario.from_dict(asdict(base)) == base
 
 
@@ -1134,9 +1163,12 @@ def test_rail_ocs_generate_and_file_mode_defaults_disclosure_and_legacy_guard(tm
     rc_spd, _, out_spd, _ = _run_cli(gen_spec, ['--linkspeed-mbps', '100000'], tmp_path, 'ocs_gen_spd', capsys)
     assert rc_base == rc_sw == rc_spd == 0
     j_base, j_sw, j_spd = map(json.loads, (out_base, out_sw, out_spd))
-    assert j_base['overridden_hardware_fields'] == ['topology.kind']
-    assert j_sw['overridden_hardware_fields'] == ['topology.kind', 'topology.switch_latency_ns']
-    assert j_spd['overridden_hardware_fields'] == ['network.linkspeed_mbps', 'topology.kind']
+    # Generated RailOCS defaults ocs_link_latency_ns=50 (vs h200_rail 800ns) and ocs_switch_latency_ns=0 (inherits switch_latency_ns).
+    assert j_base['overridden_hardware_fields'] == ['topology.kind', 'topology.ocs_link_latency_ns']
+    assert j_sw['overridden_hardware_fields'] == [
+        'topology.kind', 'topology.ocs_link_latency_ns', 'topology.ocs_switch_latency_ns', 'topology.switch_latency_ns',
+    ]
+    assert j_spd['overridden_hardware_fields'] == ['network.linkspeed_mbps', 'topology.kind', 'topology.ocs_link_latency_ns']
     assert j_sw['makespan_us'] > j_base['makespan_us']
     assert j_spd['makespan_us'] > j_base['makespan_us']
 
@@ -1155,7 +1187,7 @@ def test_rail_ocs_generate_and_file_mode_defaults_disclosure_and_legacy_guard(tm
     )
     assert rc_pin == 0
     j_pin = json.loads(out_pin)
-    assert j_pin['overridden_hardware_fields'] == ['topology.kind']
+    assert j_pin['overridden_hardware_fields'] == ['topology.kind', 'topology.ocs_link_latency_ns']
     assert j_pin['makespan_us'] == j_base['makespan_us']
 
     # File mode: omitting native defaults (1000ns/0ns) matches explicit LinkLatencyNs 1000 / SwitchLatencyNs 0.
@@ -1183,6 +1215,8 @@ def test_rail_ocs_generate_and_file_mode_defaults_disclosure_and_legacy_guard(tm
     assert j_fo['overridden_hardware_fields'] == j_fe['overridden_hardware_fields']
     assert 'topology.latency_ns' in j_fo['overridden_hardware_fields']
     assert 'topology.switch_latency_ns' in j_fo['overridden_hardware_fields']
+    assert 'topology.ocs_link_latency_ns' in j_fo['overridden_hardware_fields']
+    assert 'topology.ocs_switch_latency_ns' in j_fo['overridden_hardware_fields']
 
 
 @pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
@@ -1406,3 +1440,343 @@ def test_saved_non_stock_nvlink_bw_edit_matches_cli_and_preserves_unchanged_comp
         assert rc_rest == 0 and json.loads(stdout_rest)['overridden_hardware_fields'] == []
     finally:
         _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_same_profile_different_args_stock_lookup_cache_order_invariance(tmp_path):
+    sizes = [163840, 480, 960]
+    name = 'f401_same_name_multi_args_test'
+
+    def run_variant(warm_first: bool, use_registry: bool, tag: str):
+        cached_child = {}
+
+        def get_child_override():
+            if 'child' not in cached_child:
+                cached_child['child'] = Scenario.from_dict(dict(
+                    data(sizes, 8, 1, name, nchannels=16),
+                    network={'linkspeed_mbps': 200_000},
+                ))
+            return cached_child['child']
+
+        def builder(*, servers, collective, parallelism, network=None, runner=None):
+            if servers == 1:
+                speed = 400_000
+            else:
+                child = get_child_override()
+                speed = 400_000 if 'network.linkspeed_mbps' in child.overridden_hardware_fields else 200_000
+            return scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                topology=topology_rail_optimized(servers=servers, gpus_per_server=8),
+                collective=collective,
+                parallelism=parallelism,
+                network=network or NetworkConfig(linkspeed_mbps=speed, rail_selection='receiver_gpu'),
+                runner=runner,
+                intra_server=intra_h200_nvlink(),
+                scenario_profile=name,
+            )
+
+        register_scenario_profile(name, builder, overwrite=True)
+        try:
+            if warm_first:
+                get_child_override()
+            out_dir = str(tmp_path / tag)
+            if use_registry:
+                sc = get_scenario_profile_builder(name)(
+                    servers=2,
+                    parallelism=ParallelismConfig(ep=16),
+                    collective=CollectiveConfig(
+                        kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+                        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+                    ),
+                    runner=RunnerConfig(out_dir=out_dir, stop_on_finished=True),
+                )
+            else:
+                sc = Scenario.from_dict(dict(
+                    data(sizes, 16, 2, name, nchannels=16),
+                    runner={'out_dir': out_dir, 'stop_on_finished': True},
+                ))
+            child = cached_child['child']
+            res = predict_collective_time(sc)
+            return child, sc, res
+        finally:
+            _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+
+    results = []
+    for warm_first, use_registry, tag in (
+        (False, False, 'f401_cold_dict'),
+        (True, False, 'f401_warm_dict'),
+        (False, True, 'f401_cold_reg'),
+        (True, True, 'f401_warm_reg'),
+    ):
+        child, sc, res = run_variant(warm_first, use_registry, tag)
+        assert child.network.linkspeed_mbps == 200_000
+        assert child._profile_stock['network']['linkspeed_mbps'] == 400_000
+        assert child.overridden_hardware_fields == ('network.cwnd', 'network.linkspeed_mbps')
+        assert sc.network.linkspeed_mbps == 400_000
+        assert sc.overridden_hardware_fields == ()
+        assert res['raw_runner_payload']['finished_flows'] == 4320
+        assert res['raw_runner_payload']['overridden_hardware_fields'] == []
+        results.append(res['predicted_time_ms'])
+    assert len(set(results)) == 1
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_link_speed_gbps_hex_and_long_decimal_native_stod_parity(tmp_path, capsys):
+    # Direct _stod_finite C-locale std::stod unit coverage.
+    assert runner._stod_finite(b'400') == 400.0
+    assert runner._stod_finite(b'0x1.9p8') == 400.0
+    assert runner._stod_finite(b'+0x1.9p8') == 400.0
+    assert runner._stod_finite(b'0x1.9') == 1.5625
+    assert runner._stod_finite(b'0x') == 0.0
+    assert runner._stod_finite(b'0x1p') == 1.0
+    assert runner._stod_finite(b'0.' + b'0' * 520 + b'4e523') == 400.0
+    assert runner._stod_finite(b'400gbps') == 400.0
+    assert runner._stod_finite(b'0') == 0.0
+    assert runner._stod_finite(b'0.0') == 0.0
+    assert runner._stod_finite(b'0x0p0') == 0.0
+    assert runner._stod_finite(b'1e-400') is None
+    assert runner._stod_finite(b'0x1p-10000') is None
+    assert runner._stod_finite(b'1e999') is None
+    assert runner._stod_finite(b'0x1p10000') is None
+    assert runner._stod_finite(b'inf') is None
+    assert runner._stod_finite(b'nan') is None
+    assert runner._stod_finite(b'') is None
+
+    sizes = [163840, 480, 960]
+    base_h200 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    base_h200['network']['cwnd'] = 64
+    legacy_h200 = {k: v for k, v in base_h200.items() if not k.startswith('scenario_profile')}
+    spellings = {
+        'dec': '400',
+        'hex': '0x1.9p8',
+        'longdec': '0.' + '0' * 520 + '4e523',
+    }
+    named_results = {}
+    for tag, spelling in spellings.items():
+        r3 = tmp_path / f'f402_{tag}.topo'
+        r3.write_text(
+            f'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+            f'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps {spelling}\n'
+            f'LinkLatencyNs 800\nSwitchLatencyNs 800\n'
+        )
+        cfg = runner._read_fabric_file_settings('rail3', str(r3))
+        assert cfg['link_speed_gbps'] == 400.0
+        cli = ['--topology', 'rail3', '--rail3-topo-file', str(r3), '--linkspeed-mbps', '25000']
+        rc_n, out_n, stdout_n, _ = _run_cli(base_h200, cli, tmp_path, f'f402_named_{tag}', capsys)
+        assert rc_n == 0
+        jn = json.loads(stdout_n)
+        assert jn['finished_flows'] == 3840
+        assert 'network.linkspeed_mbps' not in jn['overridden_hardware_fields']
+        named_results[tag] = (jn['makespan_us'], (out_n / 'tm.cm').read_bytes(), jn['overridden_hardware_fields'])
+
+        # Legacy d1a2b728-style export (rail3_topo_file already in spec, explicit cwnd, inert --linkspeed-mbps).
+        leg_spec = json.loads(json.dumps(legacy_h200))
+        leg_spec['topology'].update({'type': 'rail3', 'rail3_topo_file': str(r3)})
+        rc_l, _, stdout_l, _ = _run_cli(leg_spec, ['--linkspeed-mbps', '25000'], tmp_path, f'f402_leg_{tag}', capsys)
+        assert rc_l == 0
+        assert json.loads(stdout_l)['makespan_us'] == jn['makespan_us']
+
+    assert named_results['dec'] == named_results['hex'] == named_results['longdec']
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_rail_ocs_optical_delay_disclosure_generated_and_file_mode(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    base_h200 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    pairs = [[2 * i, 2 * i + 1] for i in range(8)]
+
+    def make_gen(ocs_link_ns: int, ocs_sw_ns: int):
+        sp = json.loads(json.dumps(base_h200))
+        sp['topology'].update({
+            'type': 'rail_ocs', 'spines': 8, 'servers_per_tor': 1,
+            'rail_ocs': {
+                'generate': True,
+                'ocs_link_latency_ns': ocs_link_ns,
+                'ocs_switch_latency_ns': ocs_sw_ns,
+                'schedule': {'pairs': pairs},
+            },
+        })
+        return sp
+
+    rc_inh, _, out_inh, _ = _run_cli(make_gen(0, 0), [], tmp_path, 'f403_gen_inh', capsys)
+    rc_50, _, out_50, _ = _run_cli(make_gen(50, 0), [], tmp_path, 'f403_gen_50', capsys)
+    rc_2000, _, out_2000, _ = _run_cli(make_gen(2000, 0), [], tmp_path, 'f403_gen_2000', capsys)
+    rc_sw, _, out_sw, _ = _run_cli(make_gen(50, 2500), [], tmp_path, 'f403_gen_sw', capsys)
+    assert rc_inh == rc_50 == rc_2000 == rc_sw == 0
+    j_inh, j_50, j_2000, j_sw = map(json.loads, (out_inh, out_50, out_2000, out_sw))
+    assert j_inh['overridden_hardware_fields'] == ['topology.kind', 'topology.servers_per_tor']
+    assert j_50['overridden_hardware_fields'] == [
+        'topology.kind', 'topology.ocs_link_latency_ns', 'topology.servers_per_tor',
+    ]
+    assert j_2000['overridden_hardware_fields'] == [
+        'topology.kind', 'topology.ocs_link_latency_ns', 'topology.servers_per_tor',
+    ]
+    assert j_sw['overridden_hardware_fields'] == [
+        'topology.kind', 'topology.ocs_link_latency_ns', 'topology.ocs_switch_latency_ns', 'topology.servers_per_tor',
+    ]
+    assert j_50['makespan_us'] < j_inh['makespan_us'] < j_2000['makespan_us'] < j_sw['makespan_us']
+
+    # File-mode RailOCS equivalent (inherited 800/800 vs OcsLinkLatencyNs 2000 vs OcsSwitchLatencyNs 2500).
+    sched = tmp_path / 'f403_file.schedule'
+    runner.generate_rail_ocs_schedule(sched, tors=16, planes=8, pairs=[tuple(p) for p in pairs])
+    for tag, extra_lines, expect_ocs in (
+        ('inh', '', ()),
+        ('link', 'OcsLinkLatencyNs 2000\n', ('topology.ocs_link_latency_ns',)),
+        ('sw', 'OcsSwitchLatencyNs 2500\n', ('topology.ocs_switch_latency_ns',)),
+    ):
+        tf = tmp_path / f'f403_file_{tag}.topo'
+        tf.write_text(
+            f'Type RailOCS\nServers 2\nGpusPerServer 8\nServersPerTor 1\nPlanes 8\n'
+            f'LinkSpeedGbps 400\nLinkLatencyNs 800\nSwitchLatencyNs 800\n'
+            f'{extra_lines}SlotUs 5\nReconfigUs 0\nScheduleFile {sched}\n'
+        )
+        rc_f, _, out_f, _ = _run_cli(
+            base_h200, ['--topology', 'rail_ocs', '--ocs-topo-file', str(tf)], tmp_path, f'f403_f_{tag}', capsys
+        )
+        assert rc_f == 0
+        ov = set(json.loads(out_f)['overridden_hardware_fields'])
+        for key in ('topology.ocs_link_latency_ns', 'topology.ocs_switch_latency_ns'):
+            assert (key in ov) == (key in expect_ocs)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_fractional_link_speed_native_bps_precision_and_generated_formatting(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    name = 'f404_1g_stock_test'
+    name100 = 'f404_100g_stock_test'
+
+    def make_builder(mbps: int):
+        def _builder(*, servers, collective, parallelism, network=None, runner=None):
+            return scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                topology=topology_rail_optimized(servers=servers, gpus_per_server=8),
+                collective=collective,
+                parallelism=parallelism,
+                network=network or NetworkConfig(linkspeed_mbps=mbps, cwnd=64, rail_selection='receiver_gpu'),
+                runner=runner,
+                intra_server=intra_h200_nvlink(),
+            )
+        return _builder
+
+    try:
+        register_scenario_profile(name, make_builder(1000), overwrite=True)
+        register_scenario_profile(name100, make_builder(100_000), overwrite=True)
+        base_1g = Scenario.from_dict(data(sizes, 16, 2, name, nchannels=16)).to_runner_spec()
+        prices = {}
+        for tag, gbps, expect_diff in (('1_0', '1.0', False), ('1_0004', '1.0004', True), ('1_001', '1.001', True)):
+            r3 = tmp_path / f'f404_{tag}.topo'
+            r3.write_text(
+                f'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+                f'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps {gbps}\n'
+                f'LinkLatencyNs 800\nSwitchLatencyNs 800\n'
+            )
+            rc, _, stdout, _ = _run_cli(
+                base_1g, ['--topology', 'rail3', '--rail3-topo-file', str(r3)], tmp_path, f'f404_{tag}', capsys
+            )
+            assert rc == 0
+            j = json.loads(stdout)
+            assert j['finished_flows'] == 4320
+            assert ('network.linkspeed_mbps' in j['overridden_hardware_fields']) is expect_diff
+            prices[tag] = j['makespan_us']
+        assert prices['1_0'] > prices['1_0004'] > prices['1_001']
+
+        # Generated RailOCS formats LinkSpeedGbps with :g (1.0004 stays 1.0004 != 1.0; 100.0004 rounds to 100 == 100).
+        base_100g = Scenario.from_dict(data(sizes, 16, 2, name100, nchannels=16)).to_runner_spec()
+        for base_sp, gbps, expect_diff, tag in (
+            (base_1g, 1.0004, True, 'f404_ocs_1_0004'),
+            (base_100g, 100.0004, False, 'f404_ocs_100_0004'),
+        ):
+            sp = json.loads(json.dumps(base_sp))
+            sp['topology'].update({
+                'type': 'rail_ocs', 'spines': 8, 'servers_per_tor': 2,
+                'rail_ocs': {
+                    'generate': True, 'link_speed_gbps': gbps, 'ocs_link_latency_ns': 0,
+                    'schedule': {'pairs': [[0, 1], [2, 3], [4, 5], [6, 7]]},
+                },
+            })
+            rc, _, stdout, _ = _run_cli(sp, [], tmp_path, tag, capsys)
+            assert rc == 0
+            assert ('network.linkspeed_mbps' in json.loads(stdout)['overridden_hardware_fields']) is expect_diff
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+        _SCENARIO_PROFILE_REGISTRY.pop(name100, None)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_plain_rail_shadowed_ns_flags_and_inactive_nvlink_latency_legacy_admission(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    base_h200 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+
+    # Test each microsecond/nanosecond precedence pair separately AND both together.
+    for tag, pinned_fields, inert_cli, active_cli in (
+        ('hop', {'hop_latency_us': 2.0}, ['--latency-ns', '4321'], ['--switch-latency-ns', '4321']),
+        ('sw', {'switch_latency_us': 2.0}, ['--switch-latency-ns', '4321'], ['--latency-ns', '4321']),
+        ('both', {'hop_latency_us': 2.0, 'switch_latency_us': 2.0},
+         ['--latency-ns', '4321', '--switch-latency-ns', '4321'], ['--hop-latency-us', '3.0']),
+    ):
+        named_sp = json.loads(json.dumps(base_h200))
+        named_sp['topology'].update(pinned_fields)
+        rc_b, out_b, stdout_b, _ = _run_cli(named_sp, [], tmp_path, f'f405_nb_{tag}', capsys)
+        rc_c, out_c, stdout_c, _ = _run_cli(named_sp, inert_cli, tmp_path, f'f405_nc_{tag}', capsys)
+        assert rc_b == rc_c == 0
+        jb, jc = json.loads(stdout_b), json.loads(stdout_c)
+        assert jb['makespan_us'] == jc['makespan_us']
+        assert jb['finished_flows'] == jc['finished_flows'] == 3840
+        assert jb['overridden_hardware_fields'] == jc['overridden_hardware_fields']
+        assert (out_b / 'tm.cm').read_bytes() == (out_c / 'tm.cm').read_bytes()
+
+        leg_sp = {k: v for k, v in named_sp.items() if not k.startswith('scenario_profile')}
+        rc_lb, _, stdout_lb, _ = _run_cli(leg_sp, [], tmp_path, f'f405_lb_{tag}', capsys)
+        rc_li, _, stdout_li, _ = _run_cli(leg_sp, inert_cli, tmp_path, f'f405_li_{tag}', capsys)
+        rc_la, out_la, _, _ = _run_cli(leg_sp, active_cli, tmp_path, f'f405_la_{tag}', capsys)
+        assert rc_lb == rc_li == 0
+        assert json.loads(stdout_lb)['makespan_us'] == json.loads(stdout_li)['makespan_us'] == jb['makespan_us']
+        assert rc_la == 2 and not out_la.exists()
+
+    # Inactive NVLink analytic model discards nvlink_latency_us from active CLI flags.
+    dummy_args = runner.argparse.Namespace(
+        topology='rail', paths=8, linkspeed_mbps=400_000, spines=8, servers_per_tor=2,
+        hop_latency_us=2.0, switch_latency_us=None, latency_ns=800, switch_latency_ns=800,
+        nvlink_bw_GBps=None, nvlink_latency_us=0.5,
+    )
+    eff_inactive = runner._resolve_effective_runner_hardware(
+        dummy_args, cwnd_was_derived=False, paths_was_derived=False, rail_ocs_gen=None,
+    )
+    assert 'nvlink_latency_us' not in eff_inactive['active_cli_flags']
+    assert 'latency_ns' not in eff_inactive['active_cli_flags']
+    assert 'switch_latency_ns' in eff_inactive['active_cli_flags']
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_nvlink_equal_product_component_attribution_and_edit_controls(tmp_path, capsys):
+    sizes = [163840, 480, 960]
+    sc_eq = Scenario.from_dict(dict(
+        data(sizes, 16, 2, 'h200_rail', nchannels=16),
+        intra_server={'nvlink_one_way_bw_GBps': 400.0, 'nvlink_efficiency': 0.9},
+    ))
+    assert sc_eq.overridden_hardware_fields == ('intra_server.nvlink_efficiency', 'intra_server.nvlink_one_way_bw_GBps')
+    spec_eq = sc_eq.to_runner_spec()
+    assert spec_eq['scenario_profile_exported_nvlink_bw_GBps'] == 360.0
+
+    # Unedited equal-product export retains both component overrides.
+    rc_u, _, out_u, _ = _run_cli(spec_eq, [], tmp_path, 'f407_eq_unedited', capsys)
+    assert rc_u == 0
+    ju = json.loads(out_u)
+    assert ju['finished_flows'] == 3840
+    assert ju['overridden_hardware_fields'] == ['intra_server.nvlink_efficiency', 'intra_server.nvlink_one_way_bw_GBps']
+
+    # File edit 360 -> 270 reports aggregate intra_server.nvlink_bw_GBps.
+    edited_eq = json.loads(json.dumps(spec_eq))
+    edited_eq['intra_server']['nvlink_bw_GBps'] = 270.0
+    rc_e, _, out_e, _ = _run_cli(edited_eq, [], tmp_path, 'f407_eq_edit270', capsys)
+    assert rc_e == 0
+    assert json.loads(out_e)['overridden_hardware_fields'] == ['intra_server.nvlink_bw_GBps']
+
+    # CLI --nvlink_bw_GBps 360 on the 400*0.9 export explicitly overrides aggregate to stock -> [].
+    rc_cli, _, out_cli, _ = _run_cli(spec_eq, ['--nvlink_bw_GBps', '360'], tmp_path, 'f407_eq_cli360', capsys)
+    assert rc_cli == 0
+    assert json.loads(out_cli)['overridden_hardware_fields'] == []
+
+    # Stock export emits no extra scenario_profile_exported_nvlink_bw_GBps key.
+    stock_spec = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    assert 'scenario_profile_exported_nvlink_bw_GBps' not in stock_spec

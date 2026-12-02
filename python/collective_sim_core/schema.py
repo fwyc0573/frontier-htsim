@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from math import inf, prod
 import re
 import sys
@@ -55,15 +55,47 @@ TOPOLOGY_CONSUMED_FIELDS: Mapping[str, Tuple[str, ...]] = {
 }
 
 _PROFILE_LOOKUP_STATE = threading.local()
-_UNSET = object()
 
 
-def _active_stock_profiles() -> set[str]:
+def _active_stock_profiles() -> set[tuple[Any, ...]]:
     active = getattr(_PROFILE_LOOKUP_STATE, "active", None)
     if active is None:
         active = set()
         _PROFILE_LOOKUP_STATE.active = active
     return active
+
+
+def _freeze_lookup_arg(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return (
+            type(value),
+            tuple((f.name, _freeze_lookup_arg(getattr(value, f.name))) for f in fields(value)),
+        )
+    if isinstance(value, Mapping):
+        items = [(_freeze_lookup_arg(k), _freeze_lookup_arg(v)) for k, v in value.items()]
+        items.sort(key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0])))
+        return (Mapping, tuple(items))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_freeze_lookup_arg(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return (frozenset, frozenset(_freeze_lookup_arg(v) for v in value))
+    if isinstance(value, bool):
+        return (bool, value)
+    return value
+
+
+def _stock_lookup_key(
+    profile_name: str,
+    servers: int,
+    collective: "CollectiveConfig",
+    parallelism: "ParallelismConfig",
+) -> tuple[Any, ...]:
+    return (
+        str(profile_name),
+        int(servers),
+        _freeze_lookup_arg(collective),
+        _freeze_lookup_arg(parallelism),
+    )
 
 
 def effective_fattree3_tor_up(tor_up: int, tor_down: int, oversub: int) -> int:
@@ -379,8 +411,22 @@ class IntraServerConfig:
     nvlink_alltoall_launch_overhead_us: float = 0.0
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class Scenario:
+    """Full collective simulation scenario.
+
+    For a named ``scenario_profile``, ``ring_tuning_record`` and
+    ``overridden_hardware_fields`` are derived automatically from the profile
+    stock and cleared when detaching via ``dataclasses.replace(sc, scenario_profile=None)``.
+    Because Python 3.10 ``dataclasses.replace`` populates omitted ``init=True``
+    fields via ``getattr(sc, name)``, passing the same derived record object
+    back into ``replace(sc, scenario_profile=None, ring_tuning_record=sc.ring_tuning_record)``
+    is indistinguishable from omitting ``ring_tuning_record``; to retain a
+    derived tuning record while detaching a profile, pass a copy (e.g.
+    ``dict(sc.ring_tuning_record)`` or ``copy_ring_tuning_record(sc.ring_tuning_record)``)
+    or construct ``Scenario(..., scenario_profile=None)`` directly.
+    """
+
     cluster: ClusterConfig
     parallelism: ParallelismConfig = field(default_factory=ParallelismConfig)
     topology: TopologyConfig = field(default_factory=TopologyConfig)
@@ -389,50 +435,16 @@ class Scenario:
     runner: RunnerConfig = field(default_factory=RunnerConfig)
     intra_server: IntraServerConfig = field(default_factory=IntraServerConfig)
 
+    ring_tuning_record: Optional[dict] = None
+    overridden_hardware_fields: tuple[str, ...] = ()
     scenario_profile: Optional[str] = None
-    _explicit_ring_tuning_record: Optional[dict] = field(default=None, repr=False, compare=False)
-    _explicit_overridden_hardware_fields: Optional[tuple[str, ...]] = field(default=None, repr=False, compare=False)
-    _ring_tuning_record: Optional[dict] = field(default=None, init=False, repr=False, compare=True)
-    _overridden_hardware_fields: tuple[str, ...] = field(default=(), init=False, repr=False, compare=True)
+    _derived_record_ref: Optional[dict] = field(default=None, repr=False, compare=False, kw_only=True)
+    _derived_overrides_ref: Optional[tuple[str, ...]] = field(default=None, repr=False, compare=False, kw_only=True)
 
-    @property
-    def ring_tuning_record(self) -> Optional[dict]:
-        return self._ring_tuning_record
-
-    @property
-    def overridden_hardware_fields(self) -> tuple[str, ...]:
-        return self._overridden_hardware_fields
-
-    def __init__(
-        self,
-        cluster: ClusterConfig,
-        parallelism: ParallelismConfig = _UNSET,  # type: ignore[assignment]
-        topology: TopologyConfig = _UNSET,  # type: ignore[assignment]
-        collective: CollectiveConfig = _UNSET,  # type: ignore[assignment]
-        network: NetworkConfig = _UNSET,  # type: ignore[assignment]
-        runner: RunnerConfig = _UNSET,  # type: ignore[assignment]
-        intra_server: IntraServerConfig = _UNSET,  # type: ignore[assignment]
-        ring_tuning_record: Any = _UNSET,
-        overridden_hardware_fields: Any = _UNSET,
-        scenario_profile: Optional[str] = None,
-        *,
-        _explicit_ring_tuning_record: Any = _UNSET,
-        _explicit_overridden_hardware_fields: Any = _UNSET,
-    ) -> None:
-        object.__setattr__(self, "cluster", cluster)
-        object.__setattr__(self, "parallelism", ParallelismConfig() if parallelism is _UNSET else parallelism)
-        object.__setattr__(self, "topology", TopologyConfig() if topology is _UNSET else topology)
-        object.__setattr__(self, "collective", CollectiveConfig() if collective is _UNSET else collective)
-        object.__setattr__(self, "network", NetworkConfig() if network is _UNSET else network)
-        object.__setattr__(self, "runner", RunnerConfig() if runner is _UNSET else runner)
-        object.__setattr__(self, "intra_server", IntraServerConfig() if intra_server is _UNSET else intra_server)
-        object.__setattr__(self, "scenario_profile", scenario_profile)
+    def __post_init__(self) -> None:
         object.__setattr__(self, "_profile_is_builtin", None)
         object.__setattr__(self, "_profile_stock", None)
-
-        if scenario_profile is not None:
-            object.__setattr__(self, "_explicit_ring_tuning_record", None)
-            object.__setattr__(self, "_explicit_overridden_hardware_fields", None)
+        if self.scenario_profile is not None:
             if self.cluster.servers > 0:
                 from .scenario_profiles import (
                     _get_raw_scenario_profile_builder,
@@ -440,33 +452,41 @@ class Scenario:
                     resolve_ring_tuning_record,
                 )
 
-                is_builtin = is_builtin_scenario_profile(scenario_profile)
+                is_builtin = is_builtin_scenario_profile(self.scenario_profile)
                 record = resolve_ring_tuning_record(
-                    scenario_profile,
+                    self.scenario_profile,
                     gpus_per_server=self.cluster.gpus_per_server,
                     collective=self.collective,
                     parallelism=self.parallelism,
                 )
                 copied_record = copy_ring_tuning_record(record)
+                lookup_key = _stock_lookup_key(
+                    self.scenario_profile,
+                    self.cluster.servers,
+                    self.collective,
+                    self.parallelism,
+                )
                 active = _active_stock_profiles()
-                if scenario_profile in active:
-                    object.__setattr__(self, "_ring_tuning_record", copied_record)
-                    object.__setattr__(self, "_overridden_hardware_fields", ())
+                if lookup_key in active:
+                    object.__setattr__(self, "ring_tuning_record", copied_record)
+                    object.__setattr__(self, "overridden_hardware_fields", ())
+                    object.__setattr__(self, "_derived_record_ref", copied_record)
+                    object.__setattr__(self, "_derived_overrides_ref", ())
                     object.__setattr__(self, "_profile_is_builtin", is_builtin)
                     object.__setattr__(self, "_profile_stock", stock_hardware_snapshot(self))
                     return
-                active.add(scenario_profile)
+                active.add(lookup_key)
                 try:
-                    stock = _get_raw_scenario_profile_builder(scenario_profile)(
+                    stock = _get_raw_scenario_profile_builder(self.scenario_profile)(
                         servers=self.cluster.servers,
                         collective=self.collective,
                         parallelism=self.parallelism,
                     )
                 finally:
-                    active.discard(scenario_profile)
+                    active.discard(lookup_key)
                 if stock.cluster.gpus_per_server != self.cluster.gpus_per_server:
                     raise ValueError(
-                        f"scenario profile {scenario_profile!r} describes servers with "
+                        f"scenario profile {self.scenario_profile!r} describes servers with "
                         f"{stock.cluster.gpus_per_server} GPUs; the cluster has {self.cluster.gpus_per_server}"
                     )
                 overrides = diff_hardware_fields(
@@ -477,35 +497,30 @@ class Scenario:
                     stock_network=stock.network,
                     stock_intra_server=stock.intra_server,
                 )
-                object.__setattr__(self, "_ring_tuning_record", copied_record)
-                object.__setattr__(self, "_overridden_hardware_fields", overrides)
+                object.__setattr__(self, "ring_tuning_record", copied_record)
+                object.__setattr__(self, "overridden_hardware_fields", overrides)
+                object.__setattr__(self, "_derived_record_ref", copied_record)
+                object.__setattr__(self, "_derived_overrides_ref", overrides)
                 object.__setattr__(self, "_profile_is_builtin", is_builtin)
                 object.__setattr__(self, "_profile_stock", stock_hardware_snapshot(stock))
                 return
-            copied_rec = None if ring_tuning_record is _UNSET else copy_ring_tuning_record(ring_tuning_record)
-            ov = () if overridden_hardware_fields is _UNSET else tuple(overridden_hardware_fields)
-            object.__setattr__(self, "_ring_tuning_record", copied_rec)
-            object.__setattr__(self, "_overridden_hardware_fields", ov)
+            object.__setattr__(self, "_derived_record_ref", None)
+            object.__setattr__(self, "_derived_overrides_ref", None)
+            if self.ring_tuning_record is not None:
+                object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
+            object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
             return
 
-        if ring_tuning_record is not _UNSET:
-            explicit_rec = copy_ring_tuning_record(ring_tuning_record)
-        elif _explicit_ring_tuning_record is not _UNSET:
-            explicit_rec = copy_ring_tuning_record(_explicit_ring_tuning_record)
+        if self._derived_record_ref is not None and self.ring_tuning_record is self._derived_record_ref:
+            object.__setattr__(self, "ring_tuning_record", None)
+        elif self.ring_tuning_record is not None:
+            object.__setattr__(self, "ring_tuning_record", copy_ring_tuning_record(self.ring_tuning_record))
+        if self._derived_overrides_ref is not None and self.overridden_hardware_fields is self._derived_overrides_ref:
+            object.__setattr__(self, "overridden_hardware_fields", ())
         else:
-            explicit_rec = None
-
-        if overridden_hardware_fields is not _UNSET:
-            explicit_ov: Optional[tuple[str, ...]] = tuple(overridden_hardware_fields)
-        elif _explicit_overridden_hardware_fields is not _UNSET and _explicit_overridden_hardware_fields is not None:
-            explicit_ov = tuple(_explicit_overridden_hardware_fields)
-        else:
-            explicit_ov = None
-
-        object.__setattr__(self, "_explicit_ring_tuning_record", explicit_rec)
-        object.__setattr__(self, "_explicit_overridden_hardware_fields", explicit_ov)
-        object.__setattr__(self, "_ring_tuning_record", explicit_rec)
-        object.__setattr__(self, "_overridden_hardware_fields", () if explicit_ov is None else explicit_ov)
+            object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
+        object.__setattr__(self, "_derived_record_ref", None)
+        object.__setattr__(self, "_derived_overrides_ref", None)
 
     def allgather_group_diagnostics(self):
         return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)
@@ -764,17 +779,18 @@ class Scenario:
             # A named profile supplies the hardware sections; an explicit field overrides it.
             from .scenario_profiles import _get_raw_scenario_profile_builder
 
+            lookup_key = _stock_lookup_key(profile_name, cluster.servers, collective, parallelism)
             active = _active_stock_profiles()
-            added = profile_name not in active
+            added = lookup_key not in active
             if added:
-                active.add(profile_name)
+                active.add(lookup_key)
             try:
                 profile = _get_raw_scenario_profile_builder(profile_name)(
                     servers=cluster.servers, collective=collective, parallelism=parallelism
                 )
             finally:
                 if added:
-                    active.discard(profile_name)
+                    active.discard(lookup_key)
             if profile.cluster.gpus_per_server != cluster.gpus_per_server:
                 raise ValueError(
                     f"scenario profile {profile_name!r} describes servers with "
