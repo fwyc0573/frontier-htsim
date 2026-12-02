@@ -2405,3 +2405,79 @@ def test_fallback_and_libc_stod_match_dbl_min_rounding_and_huge_zero_exponents(t
                     assert sentinel.read_bytes() == b'KEEP'
                 else:
                     assert len(sentinel.read_bytes()) > 4
+
+
+def test_stock_fabric_snapshot_enforces_gpus_per_server_equality(tmp_path):
+    from collective_sim_core.fabric_config import resolve_stock_fabric_hardware
+
+    @dataclass(frozen=True)
+    class Rail3Topology(TopologyConfig):
+        rail3_topo_file: str = ''
+
+    @dataclass(frozen=True)
+    class RailOcsTopology(TopologyConfig):
+        ocs_topo_file: str = ''
+
+    checked_in_rail3 = REPO / 'sim/datacenter/topologies/rail3_p2_pod256_tu32_aggs32_aggu8_sw0.topo'
+    rail3_zero = tmp_path / 'f703_zero_gpu.topo'
+    rail3_zero.write_text('Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 0\nLinkSpeedGbps 400\n')
+    rail3_four = tmp_path / 'f703_four_gpu.topo'
+    rail3_four.write_text('Type Rail3\nPods 1\nPodsize 8\nGpusPerServer 4\nLinkSpeedGbps 400\n')
+    ocs_explicit = tmp_path / 'f703_ocs_explicit.topo'
+    ocs_explicit.write_text('Type RailOCS\nServers 2\nGpusPerServer 8\nPlanes 8\nLinkSpeedGbps 400\n')
+    ocs_default = tmp_path / 'f703_ocs_default.topo'
+    ocs_default.write_text('Type RailOCS\nServers 2\nPlanes 8\nLinkSpeedGbps 400\n')
+
+    net = NetworkConfig(linkspeed_mbps=400_000, cwnd=64, rail_selection='receiver_gpu')
+    coll = CollectiveConfig(
+        kind='allgather', tensor_bytes=[163840, 480, 960], domain_dims=('EP',),
+        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+    )
+
+    def build(pname, topo, gpus_per_server):
+        register_scenario_profile(
+            pname,
+            lambda *, servers, collective, parallelism, network=None, runner=None, _t=topo, _g=gpus_per_server: scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=_g),
+                topology=_t, collective=collective, parallelism=parallelism,
+                network=network or net, runner=runner, intra_server=intra_h200_nvlink(),
+            ),
+            overwrite=True,
+        )
+        return get_scenario_profile_builder(pname)(servers=2, collective=coll, parallelism=ParallelismConfig(ep=2 * gpus_per_server))
+
+    pnames = (
+        ('f703_rail3_mismatch', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(checked_in_rail3)), 4,
+         'has GpusPerServer 8, but the job has gpus_per_server=4'),
+        ('f703_rail3_zero', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(rail3_zero)), 8,
+         'has GpusPerServer 0, but the job has gpus_per_server=8'),
+        ('f703_ocs_explicit_mismatch', RailOcsTopology(kind='rail_ocs', paths=8, ocs_topo_file=str(ocs_explicit)), 4,
+         'has GpusPerServer 8, but the job has gpus_per_server=4'),
+        ('f703_ocs_default_mismatch', RailOcsTopology(kind='rail_ocs', paths=8, ocs_topo_file=str(ocs_default)), 4,
+         'has GpusPerServer 8, but the job has gpus_per_server=4'),
+    )
+    ok_names = ('f703_rail3_ok', 'f703_rail3_four_ok', 'f703_ocs_explicit_ok', 'f703_ocs_default_ok')
+    try:
+        for pname, topo_obj, gpus, err_msg in pnames:
+            with pytest.raises(ValueError, match=err_msg):
+                build(pname, topo_obj, gpus)
+
+        sc_rail3 = build('f703_rail3_ok', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(checked_in_rail3)), 8)
+        spec_rail3 = sc_rail3.to_runner_spec()
+        assert spec_rail3['scenario_profile_stock']['gpus_per_server'] == 8
+        assert sc_rail3._profile_stock['gpus_per_server'] == 8
+
+        sc_rail3_4 = build('f703_rail3_four_ok', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(rail3_four)), 4)
+        assert sc_rail3_4.to_runner_spec()['scenario_profile_stock']['gpus_per_server'] == 4
+
+        sc_ocs_exp = build('f703_ocs_explicit_ok', RailOcsTopology(kind='rail_ocs', paths=8, ocs_topo_file=str(ocs_explicit)), 8)
+        assert sc_ocs_exp._profile_stock['gpus_per_server'] == 8
+
+        sc_ocs_def = build('f703_ocs_default_ok', RailOcsTopology(kind='rail_ocs', paths=8, ocs_topo_file=str(ocs_default)), 8)
+        assert sc_ocs_def._profile_stock['gpus_per_server'] == 8
+        assert resolve_stock_fabric_hardware({'kind': 'rail_ocs', 'ocs_topo_file': str(ocs_default)}, {'linkspeed_mbps': 400_000}, 8)[0] == 400_000_000_000
+    finally:
+        for pname, *_ in pnames:
+            _SCENARIO_PROFILE_REGISTRY.pop(pname, None)
+        for ok_name in ok_names:
+            _SCENARIO_PROFILE_REGISTRY.pop(ok_name, None)

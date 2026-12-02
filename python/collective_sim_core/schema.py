@@ -177,9 +177,12 @@ def stock_hardware_snapshot(stock: "Scenario") -> Dict[str, Any]:
     topo_dict = asdict(stock.topology)
     net_dict = asdict(stock.network)
     intra_dict = asdict(stock.intra_server)
-    eff_linkspeed_bps, eff_delays_us = resolve_stock_fabric_hardware(topo_dict, net_dict)
+    gpus_per_server = int(stock.cluster.gpus_per_server)
+    eff_linkspeed_bps, eff_delays_us = resolve_stock_fabric_hardware(
+        topo_dict, net_dict, gpus_per_server
+    )
     return {
-        "gpus_per_server": int(stock.cluster.gpus_per_server),
+        "gpus_per_server": gpus_per_server,
         "topology": topo_dict,
         "network": net_dict,
         "intra_server": intra_dict,

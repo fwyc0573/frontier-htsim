@@ -373,6 +373,21 @@ def _read_fabric_file_settings(topology: str, fabric_file: str) -> Dict[str, Any
     return _read_fabric_keys(topology, fabric_file, _FABRIC_HARDWARE_KEYS[topology])
 
 
+def _check_fabric_file_server_size(
+    topology: str,
+    fabric_file: str,
+    size: Optional[int],
+    gpus_per_server: int,
+) -> None:
+    """Enforce live fabric-file GpusPerServer presence and equality with the job's gpus_per_server."""
+    if size is None:
+        raise ValueError(f"topology={topology} file {fabric_file} does not state GpusPerServer")
+    if size != gpus_per_server:
+        raise ValueError(
+            f"topology={topology} file {fabric_file} has GpusPerServer {size}, "
+            f"but the job has gpus_per_server={gpus_per_server}")
+
+
 def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
     """A fabric read from a file has its own server size; the job's must be the same.
 
@@ -383,12 +398,7 @@ def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_s
     if not stat.S_ISREG(os.stat(fabric_file).st_mode):
         raise ValueError(f"topology={topology} file {fabric_file} is not a regular file")
     size = _fabric_file_server_size(topology, fabric_file)
-    if size is None:
-        raise ValueError(f"topology={topology} file {fabric_file} does not state GpusPerServer")
-    if size != gpus_per_server:
-        raise ValueError(
-            f"topology={topology} file {fabric_file} has GpusPerServer {size}, "
-            f"but the job has gpus_per_server={gpus_per_server}")
+    _check_fabric_file_server_size(topology, fabric_file, size, gpus_per_server)
 
 
 def _speed_from_gbps_bps(gbps: float) -> int:
@@ -399,6 +409,7 @@ def _speed_from_gbps_bps(gbps: float) -> int:
 def resolve_stock_fabric_hardware(
     stock_topo: Dict[str, Any],
     stock_net: Dict[str, Any],
+    gpus_per_server: int,
 ) -> Tuple[int, Tuple[float, float, float, float]]:
     """Freeze effective (linkspeed_bps, (hop_us, switch_us, ocs_hop_us, ocs_switch_us)) for a stock snapshot."""
     kind = str(stock_topo["kind"])
@@ -422,8 +433,7 @@ def resolve_stock_fabric_hardware(
             raise ValueError(
                 f"cannot read stock topology={kind} file {topo_file!r}: {exc}"
             ) from exc
-        if kind == "rail3" and cfg["gpus_per_server"] is None:
-            raise ValueError(f"stock topology=rail3 file {topo_file} does not state GpusPerServer")
+        _check_fabric_file_server_size(kind, str(topo_file), cfg["gpus_per_server"], gpus_per_server)
         if kind in ("rail_ocs", "rail_ocs3") and cfg["link_speed_gbps"] <= 0.0:
             raise ValueError(f"stock topology={kind} file {topo_file} does not state a positive LinkSpeedGbps")
         if cfg["link_speed_gbps"] > 0.0:
