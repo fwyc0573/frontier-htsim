@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import array
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from math import inf, prod
+from math import inf, isnan, prod
 import re
 import sys
 import threading
@@ -65,16 +66,19 @@ def _active_stock_profiles() -> set[tuple[Any, ...]]:
     return active
 
 
+_INT_ARRAY_TYPECODES = frozenset("bBhHiIlLqQ")
+
+
 def _freeze_lookup_arg(value: Any) -> Any:
     t = type(value)
-    if t in (int, float, str, bytes, type(None)):
-        return value
-    if t is bool:
-        return (bool, value)
+    if t is float:
+        return (float, "nan") if isnan(value) else (float, value)
+    if t in (int, bool, str, bytes, type(None)):
+        return (t, value)
     if t is bytearray:
-        return (bytes, bytes(value))
+        return (bytearray, bytes(value))
     if t is memoryview:
-        return (bytes, value.tobytes())
+        return (memoryview, value.format, value.shape, value.tobytes())
     if is_dataclass(value) and not isinstance(value, type):
         return (
             t,
@@ -88,24 +92,25 @@ def _freeze_lookup_arg(value: Any) -> Any:
         return (frozenset, frozenset(_freeze_lookup_arg(v) for v in value))
     if _sequence(value):
         if is_byte_matrix(value):
-            try:
-                rows = tuple(
-                    row if type(row) is tuple else (bytes(row) if isinstance(row, bytearray) else tuple(row))
-                    for row in value
-                )
-                hash(rows)
-                return (Sequence, rows)
-            except TypeError:
-                pass
-        try:
-            frozen = value if t is tuple else tuple(value)
-            hash(frozen)
-            return (Sequence, frozen)
-        except TypeError:
-            return (Sequence, tuple(_freeze_lookup_arg(v) for v in value))
+            rows = []
+            all_int_rows = True
+            for row in value:
+                rt = type(row)
+                if (rt is list or rt is tuple) and set(map(type, row)) <= {int}:
+                    rows.append(row if rt is tuple else tuple(row))
+                elif isinstance(row, array.array) and row.typecode in _INT_ARRAY_TYPECODES:
+                    rows.append(tuple(row))
+                elif isinstance(row, range):
+                    rows.append(tuple(row))
+                else:
+                    all_int_rows = False
+                    break
+            if all_int_rows:
+                return ("_int_matrix", tuple(rows))
+        return (Sequence, tuple(_freeze_lookup_arg(v) for v in value))
     try:
         hash(value)
-        return value
+        return (t, value)
     except TypeError:
         return (t, id(value))
 

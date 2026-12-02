@@ -119,6 +119,10 @@ def _stoul_as_uint32(field: bytes) -> Optional[int]:
     return (-value if number.group(1) == b"-" else value) % 2**32
 
 
+# IEEE-754 binary64 after-rounding tininess threshold: 2^-1022 - 2^-1076 (0x0.fffffffffffffcp-1022).
+_TINY_AFTER_ROUNDING_LIMIT = Fraction(1, 1 << 1022) - Fraction(1, 1 << 1076)
+
+
 def _exact_hex_fraction(token: bytes) -> Fraction:
     s = token.decode("ascii")
     neg = s.startswith("-")
@@ -135,44 +139,85 @@ def _exact_hex_fraction(token: bytes) -> Fraction:
         whole, frac = s.split(".", 1)
     else:
         whole, frac = s, ""
-    digits = (whole + frac) or "0"
+    digits = (whole + frac).lstrip("0")
+    if not digits:
+        return Fraction(0)
+    stripped_tail = len(digits) - len(digits.rstrip("0"))
+    if stripped_tail:
+        digits = digits[:-stripped_tail]
     num = int(digits, 16)
-    bin_exp = exp - 4 * len(frac)
+    bin_exp = exp - 4 * len(frac) + 4 * stripped_tail
     val = Fraction(num << bin_exp, 1) if bin_exp >= 0 else Fraction(num, 1 << (-bin_exp))
     return -val if neg else val
 
 
+def _exact_dec_fraction(token: bytes) -> Fraction:
+    s = token.decode("ascii")
+    neg = s.startswith("-")
+    if s[0] in "+-":
+        s = s[1:]
+    exp = 0
+    for sep in ("e", "E"):
+        if sep in s:
+            s, exp_s = s.split(sep, 1)
+            exp = int(exp_s)
+            break
+    if "." in s:
+        whole, frac = s.split(".", 1)
+    else:
+        whole, frac = s, ""
+    digits = (whole + frac).lstrip("0")
+    if not digits:
+        return Fraction(0)
+    stripped_tail = len(digits) - len(digits.rstrip("0"))
+    if stripped_tail:
+        digits = digits[:-stripped_tail]
+    num = int(digits, 10)
+    dec_exp = exp - len(frac) + stripped_tail
+    val = Fraction(num * (10 ** dec_exp), 1) if dec_exp >= 0 else Fraction(num, 10 ** (-dec_exp))
+    return -val if neg else val
+
+
 def _stod_finite_py_fallback(field: bytes) -> Optional[float]:
+    """Pure-Python C-locale float parser used only when libc strtod_l is unavailable.
+
+    Applies IEEE-754 after-rounding tininess (|exact| < 2^-1022 - 2^-1076 and inexact)
+    to reject subnormal and DBL_MIN-rounding range errors.
+    """
     hex_match = _STOD_HEX.match(field)
     if hex_match is not None:
         token = hex_match.group(1)
         mantissa = token.lstrip(b"+-")[2:].split(b"p", 1)[0].split(b"P", 1)[0]
+        if _NONZERO_HEX_DIGIT.search(mantissa) is None:
+            return -0.0 if token.startswith(b"-") else 0.0
         try:
             value = float.fromhex(token.decode("ascii"))
         except (ValueError, OverflowError):
             return None
-        if not math.isfinite(value):
+        if not math.isfinite(value) or value == 0.0:
             return None
-        if value == 0.0 and _NONZERO_HEX_DIGIT.search(mantissa) is not None:
-            return None
-        if 0.0 < abs(value) < sys.float_info.min and Fraction(value) != _exact_hex_fraction(token):
-            return None
+        if abs(value) <= sys.float_info.min:
+            exact = _exact_hex_fraction(token)
+            if abs(exact) < _TINY_AFTER_ROUNDING_LIMIT and Fraction(value) != exact:
+                return None
         return value
     dec_match = _STOD_DECIMAL.match(field)
     if dec_match is None:
         return None
     token = dec_match.group(1)
     mantissa = token.split(b"e", 1)[0].split(b"E", 1)[0]
+    if _NONZERO_DEC_DIGIT.search(mantissa) is None:
+        return -0.0 if token.startswith(b"-") else 0.0
     try:
         value = float(token)
     except (ValueError, OverflowError):
         return None
-    if not math.isfinite(value):
+    if not math.isfinite(value) or value == 0.0:
         return None
-    if value == 0.0 and _NONZERO_DEC_DIGIT.search(mantissa) is not None:
-        return None
-    if 0.0 < abs(value) < sys.float_info.min and Fraction(value) != Fraction(token.decode("ascii")):
-        return None
+    if abs(value) <= sys.float_info.min:
+        exact = _exact_dec_fraction(token)
+        if abs(exact) < _TINY_AFTER_ROUNDING_LIMIT and Fraction(value) != exact:
+            return None
     return value
 
 
@@ -369,32 +414,32 @@ def resolve_stock_fabric_hardware(
             "rail_ocs3": "ocs3_topo_file",
         }[kind]
         topo_file = stock_topo.get(file_key)
-        if topo_file:
-            try:
-                is_reg = stat.S_ISREG(os.stat(topo_file).st_mode)
-            except OSError:
-                is_reg = False
-            if is_reg:
-                try:
-                    cfg = _read_fabric_file_settings(kind, str(topo_file))
-                except (ValueError, OSError):
-                    cfg = None
-                if cfg is not None:
-                    if cfg["link_speed_gbps"] > 0.0:
-                        linkspeed_bps = _speed_from_gbps_bps(cfg["link_speed_gbps"])
-                    if kind == "rail3":
-                        hop = cfg["link_latency_ns"] / 1000.0 if cfg["link_latency_ns"] > 0 else 1.0
-                        sw = cfg["switch_latency_ns"] / 1000.0 if cfg["switch_latency_ns"] > 0 else 0.0
-                        return linkspeed_bps, (hop, sw, hop, sw)
-                    link_ns = int(cfg["link_latency_ns"])
-                    sw_ns = int(cfg["switch_latency_ns"])
-                    ocs_link_ns = int(cfg["ocs_link_latency_ns"])
-                    ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
-                    return linkspeed_bps, (
-                        link_ns / 1000.0,
-                        sw_ns / 1000.0,
-                        (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0,
-                        (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0,
-                    )
-        return linkspeed_bps, (1.0, 0.0, 1.0, 0.0)
+        if not topo_file:
+            return linkspeed_bps, (1.0, 0.0, 1.0, 0.0)
+        try:
+            cfg = _read_fabric_file_settings(kind, str(topo_file))
+        except OSError as exc:
+            raise ValueError(
+                f"cannot read stock topology={kind} file {topo_file!r}: {exc}"
+            ) from exc
+        if kind == "rail3" and cfg["gpus_per_server"] is None:
+            raise ValueError(f"stock topology=rail3 file {topo_file} does not state GpusPerServer")
+        if kind in ("rail_ocs", "rail_ocs3") and cfg["link_speed_gbps"] <= 0.0:
+            raise ValueError(f"stock topology={kind} file {topo_file} does not state a positive LinkSpeedGbps")
+        if cfg["link_speed_gbps"] > 0.0:
+            linkspeed_bps = _speed_from_gbps_bps(cfg["link_speed_gbps"])
+        if kind == "rail3":
+            hop = cfg["link_latency_ns"] / 1000.0 if cfg["link_latency_ns"] > 0 else 1.0
+            sw = cfg["switch_latency_ns"] / 1000.0 if cfg["switch_latency_ns"] > 0 else 0.0
+            return linkspeed_bps, (hop, sw, hop, sw)
+        link_ns = int(cfg["link_latency_ns"])
+        sw_ns = int(cfg["switch_latency_ns"])
+        ocs_link_ns = int(cfg["ocs_link_latency_ns"])
+        ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
+        return linkspeed_bps, (
+            link_ns / 1000.0,
+            sw_ns / 1000.0,
+            (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0,
+            (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0,
+        )
     return linkspeed_bps, (1.0, 0.0, 1.0, 0.0)

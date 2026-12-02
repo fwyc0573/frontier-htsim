@@ -2064,3 +2064,344 @@ def test_subnormal_erange_preflight_matches_native_stod_and_preserves_sentinel(t
             assert sentinel.read_bytes() == b'KEEP'
         else:
             assert len(sentinel.read_bytes()) > 4
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_lookup_key_typed_sequence_discrimination_preserves_cache_invariance(tmp_path):
+    from collective_sim_core.schema import _stock_lookup_key
+
+    sizes = [163840, 480, 960]
+    name = 'f601_typed_seq_cache_test'
+    par = ParallelismConfig(ep=16)
+
+    # Distinct typed sequences (bool vs int, 2D bool vs int, float vs int) must never collide.
+    for lp_a, lp_b in (
+        ({'ports': [True, False]}, {'ports': [1, 0]}),
+        ({'grid': [[True, False], [False, True]]}, {'grid': [[1, 0], [0, 1]]}),
+        ({'scale': [1.0, 0.0]}, {'scale': [1, 0]}),
+    ):
+        ca = CollectiveConfig(
+            kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+            placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+            local_parameters=lp_a,
+        )
+        cb = CollectiveConfig(
+            kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+            placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+            local_parameters=lp_b,
+        )
+        assert _stock_lookup_key(name, 2, ca, par) != _stock_lookup_key(name, 2, cb, par)
+
+    # NaN in local_parameters produces a self-equal lookup key.
+    cnan = CollectiveConfig(
+        kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+        local_parameters={'x': float('nan')},
+    )
+    assert _stock_lookup_key(name, 2, cnan, par) == _stock_lookup_key(name, 2, cnan, par)
+
+    # Exact Codex F601 reproducer across all 4 cold/warm x from_dict/registry paths.
+    def run_variant(warm_first: bool, use_registry: bool, lp_outer: dict, lp_child: dict, tag: str) -> float:
+        cached = {}
+
+        def get_child():
+            if 'child' not in cached:
+                cached['child'] = Scenario.from_dict(dict(
+                    data(sizes, 16, 2, name, nchannels=16, local_parameters=lp_child),
+                    network={'linkspeed_mbps': 200_000},
+                ))
+            return cached['child']
+
+        def builder(*, servers, collective, parallelism, network=None, runner=None):
+            if collective.local_parameters == lp_child and repr(collective.local_parameters) == repr(lp_child):
+                speed = 400_000
+            else:
+                ch = get_child()
+                speed = 400_000 if 'network.linkspeed_mbps' in ch.overridden_hardware_fields else 200_000
+            return scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                topology=topology_rail_optimized(servers=servers, gpus_per_server=8),
+                collective=collective,
+                parallelism=parallelism,
+                network=network or NetworkConfig(linkspeed_mbps=speed, rail_selection='receiver_gpu'),
+                runner=runner,
+                intra_server=intra_h200_nvlink(),
+                scenario_profile=name,
+            )
+
+        register_scenario_profile(name, builder, overwrite=True)
+        try:
+            if warm_first:
+                get_child()
+            out_dir = str(tmp_path / tag)
+            if use_registry:
+                sc = get_scenario_profile_builder(name)(
+                    servers=2,
+                    parallelism=par,
+                    collective=CollectiveConfig(
+                        kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+                        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+                        local_parameters=lp_outer,
+                    ),
+                    runner=RunnerConfig(build=False, stop_on_finished=True, out_dir=out_dir),
+                )
+            else:
+                sc = Scenario.from_dict(dict(
+                    data(sizes, 16, 2, name, nchannels=16, local_parameters=lp_outer),
+                    runner={'build': False, 'stop_on_finished': True, 'out_dir': out_dir},
+                ))
+            ch = cached['child']
+            assert ch._profile_stock['network']['linkspeed_mbps'] == 400_000
+            assert 'network.linkspeed_mbps' in ch.overridden_hardware_fields
+            assert sc.network.linkspeed_mbps == 400_000
+            res = predict_collective_time(sc)
+            assert res['raw_runner_payload']['finished_flows'] == 4320
+            return res['predicted_time_ms'] * 1000.0
+        finally:
+            _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+
+    for pair_tag, lp_outer, lp_child in (
+        ('1d', {'ports': [1, 0]}, {'ports': [True, False]}),
+        ('2d', {'grid': [[1, 0], [0, 1]]}, {'grid': [[True, False], [False, True]]}),
+        ('flt', {'scale': [1, 0]}, {'scale': [1.0, 0.0]}),
+    ):
+        vals = [
+            run_variant(warm, reg, lp_outer, lp_child, f'f601_{pair_tag}_{int(warm)}_{int(reg)}')
+            for warm in (False, True) for reg in (False, True)
+        ]
+        assert len(set(vals)) == 1
+        assert abs(vals[0] - 51.1978) < 1e-3, vals
+
+    # 256x256 exact-int list and array('Q') matrices keep C-speed construction.
+    for tag, mat in (
+        ('list', [[0 if i == j else 64 for j in range(256)] for i in range(256)]),
+        ('array', [array.array('Q', [0 if i == j else 64 for j in range(256)]) for i in range(256)]),
+    ):
+        d256 = {
+            'scenario_profile': 'h200_rail',
+            'cluster': {'servers': 32, 'gpus_per_server': 8},
+            'parallelism': {'ep': 256},
+            'collective': {
+                'kind': 'alltoall', 'alltoall_model': 'nccl_pairwise',
+                'tensor_bytes': mat, 'domain_dims': ['EP'], 'placement_order': ['EP'],
+            },
+        }
+        times_ms = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            Scenario.from_dict(d256)
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert statistics.median(times_ms) < 100.0, (tag, times_ms)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_legacy_file_backed_stock_snapshot_without_frozen_baseline_rejected_pre_outdir(tmp_path, capsys):
+    @dataclass(frozen=True)
+    class Rail3Topology(TopologyConfig):
+        rail3_topo_file: str = ''
+
+    sizes = [163840, 480, 960]
+    r3 = tmp_path / 'f602_200g.topo'
+    r3.write_text(
+        'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+        'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps 200\n'
+        'LinkLatencyNs 800\nSwitchLatencyNs 800\n'
+    )
+    name = 'f602_custom_rail3_test'
+
+    def builder(*, servers, collective, parallelism, network=None, runner=None):
+        return scenario_template(
+            cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+            topology=Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(r3)),
+            collective=collective,
+            parallelism=parallelism,
+            network=network or NetworkConfig(linkspeed_mbps=400_000, cwnd=64, rail_selection='receiver_gpu'),
+            runner=runner,
+            intra_server=intra_h200_nvlink(),
+        )
+
+    coll = CollectiveConfig(
+        kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+    )
+    par = ParallelismConfig(ep=16)
+
+    try:
+        register_scenario_profile(name, builder, overwrite=True)
+        head_spec = get_scenario_profile_builder(name)(servers=2, collective=coll, parallelism=par).to_runner_spec()
+        cli = ['--topology', 'rail3', '--rail3-topo-file', str(r3)]
+        rc_h, _, out_h, _ = _run_cli(head_spec, cli, tmp_path, 'f602_head', capsys)
+        assert rc_h == 0
+        jh = json.loads(out_h)
+        assert jh['overridden_hardware_fields'] == []
+        assert abs(jh['makespan_us'] - 54.2357) < 0.05
+
+        # Legacy 1216c1b9-shaped snapshot missing frozen fields (and corrupted bool/NaN variants) must exit 2
+        # before touching pre-seeded tm.cm sentinel.
+        for tag, mutator in (
+            ('missing_both', lambda s: (s.pop('effective_linkspeed_bps', None), s.pop('effective_delays_us', None))),
+            ('missing_speed', lambda s: s.pop('effective_linkspeed_bps', None)),
+            ('bool_speed', lambda s: s.__setitem__('effective_linkspeed_bps', True)),
+            ('bad_delays', lambda s: s.__setitem__('effective_delays_us', [0.8, 0.8])),
+        ):
+            bad_spec = json.loads(json.dumps(head_spec))
+            mutator(bad_spec['scenario_profile_stock'])
+            out_dir = tmp_path / f'f602_{tag}'
+            out_dir.mkdir(parents=True, exist_ok=True)
+            sentinel = out_dir / 'tm.cm'
+            sentinel.write_bytes(b'KEEP')
+            spec_p = tmp_path / f'f602_{tag}.json'
+            spec_p.write_text(json.dumps(bad_spec))
+            rc = runner.main([
+                '--spec', str(spec_p), '--no-build', '--out-dir', str(out_dir), '--stop-on-finished', *cli,
+            ])
+            captured = capsys.readouterr()
+            assert rc == 2 and 're-export' in captured.err
+            assert sentinel.read_bytes() == b'KEEP'
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+
+
+def test_unreadable_explicit_stock_fabric_file_fails_snapshot_creation(tmp_path):
+    @dataclass(frozen=True)
+    class Rail3Topology(TopologyConfig):
+        rail3_topo_file: str = ''
+
+    @dataclass(frozen=True)
+    class RailOcsTopology(TopologyConfig):
+        ocs_topo_file: str = ''
+
+    bad_speed = tmp_path / 'f603_bad_speed.topo'
+    bad_speed.write_text('Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nLinkSpeedGbps bad\n')
+    no_gpu = tmp_path / 'f603_no_gpu.topo'
+    no_gpu.write_text('Type Rail3\nPods 1\nPodsize 16\nLinkSpeedGbps 400\n')
+    missing = tmp_path / 'f603_missing.topo'
+    fifo = tmp_path / 'f603.fifo'
+    os.mkfifo(fifo)
+    ocs_no_spd = tmp_path / 'f603_ocs_nospd.topo'
+    ocs_no_spd.write_text('Type RailOCS\nServers 2\nGpusPerServer 8\nPlanes 8\n')
+
+    coll = CollectiveConfig(
+        kind='allgather', tensor_bytes=[163840, 480, 960], domain_dims=('EP',),
+        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+    )
+    par = ParallelismConfig(ep=16)
+
+    for tag, topo_obj in (
+        ('bad_speed', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(bad_speed))),
+        ('no_gpu', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(no_gpu))),
+        ('missing', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(missing))),
+        ('fifo', Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(fifo))),
+        ('ocs_no_spd', RailOcsTopology(kind='rail_ocs', paths=8, ocs_topo_file=str(ocs_no_spd))),
+    ):
+        pname = f'f603_err_{tag}'
+        try:
+            register_scenario_profile(
+                pname,
+                lambda *, servers, collective, parallelism, network=None, runner=None, _t=topo_obj: scenario_template(
+                    cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                    topology=_t, collective=collective, parallelism=parallelism,
+                    network=network or NetworkConfig(linkspeed_mbps=400_000, cwnd=64, rail_selection='receiver_gpu'),
+                    runner=runner, intra_server=intra_h200_nvlink(),
+                ),
+                overwrite=True,
+            )
+            with pytest.raises(ValueError):
+                get_scenario_profile_builder(pname)(servers=2, collective=coll, parallelism=par)
+        finally:
+            _SCENARIO_PROFILE_REGISTRY.pop(pname, None)
+
+    # Omitted/empty optional stock fabric path still builds cleanly.
+    pname_ok = 'f603_empty_ok'
+    try:
+        register_scenario_profile(
+            pname_ok,
+            lambda *, servers, collective, parallelism, network=None, runner=None: scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                topology=Rail3Topology(kind='rail3', paths=8, rail3_topo_file=''),
+                collective=collective, parallelism=parallelism,
+                network=network or NetworkConfig(linkspeed_mbps=400_000, cwnd=64, rail_selection='receiver_gpu'),
+                runner=runner, intra_server=intra_h200_nvlink(),
+            ),
+            overwrite=True,
+        )
+        sc_ok = get_scenario_profile_builder(pname_ok)(servers=2, collective=coll, parallelism=par)
+        assert sc_ok._profile_stock['effective_linkspeed_bps'] == 400_000_000_000
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(pname_ok, None)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_fallback_and_libc_stod_match_dbl_min_rounding_and_huge_zero_exponents(tmp_path, capsys, monkeypatch):
+    import collective_sim_core.fabric_config as fc
+
+    cases = (
+        ('dec_round_min_err', '2.2250738585072012e-308', 2),
+        ('dec_edge_err', '2.2250738585072012595e-308', 2),
+        ('hex_round_min_err', '0x0.fffffffffffff8p-1022', 2),
+        ('hex_neg_round_min_err', '-0x0.fffffffffffff8p-1022', 2),
+        ('hex_edge_err', '0x0.fffffffffffffbffffp-1022', 2),
+        ('dec_sub', '1e-310', 2),
+        ('hex_inexact', '0x1.1p-1074', 2),
+        ('zero_uf', '1e-400', 2),
+        ('dec_edge_ok', '2.2250738585072012596e-308', 0),
+        ('dec_round_min_ok', '2.2250738585072013e-308', 0),
+        ('hex_edge_ok', '0x0.fffffffffffffcp-1022', 0),
+        ('hex_dbl_min', '0x1p-1022', 0),
+        ('hex_above_min', '0x1.0000000000000001p-1022', 0),
+        ('hex_exact_sub', '0x1p-1023', 0),
+        ('hex_min_sub', '0x1p-1074', 0),
+        ('zero', '0', 0),
+        ('hex_zero_neg_huge', '0x0p-10000', 0),
+        ('hex_zero_pos_huge', '0x0p+999999999999', 0),
+        ('dec_zero_pos_huge', '0e+999999999999', 0),
+        ('f402_dec', '400', 0),
+        ('f402_hex', '0x1.9p8', 0),
+        ('f402_long', '0.' + '0' * 520 + '4e523', 0),
+    )
+
+    for _, raw_s, expect_rc in cases:
+        raw_b = raw_s.encode('ascii')
+        v_libc = fc._stod_finite(raw_b)
+        v_py = fc._stod_finite_py_fallback(raw_b)
+        assert (v_libc is not None) is (expect_rc == 0), (raw_s, v_libc)
+        assert (v_py is not None) is (expect_rc == 0), (raw_s, v_py)
+        assert v_libc == v_py, (raw_s, v_libc, v_py)
+
+    # End-to-end sentinel test under both native libc strtod_l AND forced pure-Python fallback.
+    sizes = [163840, 480, 960]
+    base_h200 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    sentinel_cases = (
+        ('dec_min_err', '2.2250738585072012e-308', 2),
+        ('hex_min_err', '0x0.fffffffffffff8p-1022', 2),
+        ('dec_min_ok', '2.2250738585072013e-308', 0),
+        ('hex_min_ok', '0x1p-1022', 0),
+        ('hex_zero_huge', '0x0p+999999999999', 0),
+    )
+    for mode in ('libc', 'fallback'):
+        with monkeypatch.context() as mp:
+            if mode == 'fallback':
+                mp.setattr(fc, '_C_STRTOD_L', None)
+            for tag, first_val, expect_rc in sentinel_cases:
+                r3 = tmp_path / f'f604_{mode}_{tag}.topo'
+                r3.write_text(
+                    f'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+                    f'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps {first_val}\nLinkSpeedGbps 400\n'
+                    f'LinkLatencyNs 800\nSwitchLatencyNs 800\n'
+                )
+                out_dir = tmp_path / f'f604_out_{mode}_{tag}'
+                out_dir.mkdir(parents=True, exist_ok=True)
+                sentinel = out_dir / 'tm.cm'
+                sentinel.write_bytes(b'KEEP')
+                spec_p = tmp_path / f'f604_spec_{mode}_{tag}.json'
+                spec_p.write_text(json.dumps(base_h200))
+                rc = runner.main([
+                    '--spec', str(spec_p), '--no-build', '--out-dir', str(out_dir), '--stop-on-finished',
+                    '--topology', 'rail3', '--rail3-topo-file', str(r3),
+                ])
+                capsys.readouterr()
+                assert rc == expect_rc, (mode, tag, rc)
+                if expect_rc == 2:
+                    assert sentinel.read_bytes() == b'KEEP'
+                else:
+                    assert len(sentinel.read_bytes()) > 4

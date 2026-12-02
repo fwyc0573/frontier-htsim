@@ -2334,18 +2334,52 @@ _TRACKED_CLI_FLAGS = tuple(dict.fromkeys((
 )))
 
 
+_STOCK_FABRIC_FILE_KEYS = {
+    "rail3": "rail3_topo_file",
+    "rail_ocs": "ocs_topo_file",
+    "rail_ocs3": "ocs3_topo_file",
+}
+
+
+def _require_frozen_stock_fabric_baseline(stock_hw: Dict[str, Any]) -> None:
+    """Reject file-backed stock snapshots that lack validated frozen effective speed and delays."""
+    stock_topo = stock_hw["topology"]
+    kind = str(stock_topo["kind"])
+    file_key = _STOCK_FABRIC_FILE_KEYS.get(kind)
+    if file_key is None or not stock_topo.get(file_key):
+        return
+    speed_bps = stock_hw.get("effective_linkspeed_bps")
+    delays = stock_hw.get("effective_delays_us")
+    valid_speed = type(speed_bps) is int and speed_bps >= 0
+    valid_delays = (
+        isinstance(delays, (list, tuple))
+        and len(delays) == 4
+        and all(type(x) in (int, float) and math.isfinite(x) and x >= 0.0 for x in delays)
+    )
+    if not (valid_speed and valid_delays):
+        raise ValueError(
+            f"file-backed stock snapshot for topology={kind} ({file_key}={stock_topo[file_key]!r}) "
+            "is missing valid frozen effective_linkspeed_bps / effective_delays_us; "
+            "re-export the scenario spec with the current collective_sim_core"
+        )
+
+
 def _stock_effective_linkspeed_bps(stock_hw: Dict[str, Any]) -> int:
     """Return frozen effective native linkspeed in bits/s from a stock hardware snapshot (never reopens disk)."""
     frozen = stock_hw.get("effective_linkspeed_bps")
-    if frozen is not None:
-        return int(frozen)
+    if type(frozen) is int and frozen >= 0:
+        return frozen
     return int(stock_hw["network"]["linkspeed_mbps"]) * 1_000_000
 
 
 def _stock_effective_delays_us(stock_hw: Dict[str, Any]) -> Tuple[float, float, float, float]:
     """Return frozen effective (hop_us, switch_us, ocs_hop_us, ocs_switch_us) from a stock snapshot (never reopens disk)."""
     frozen = stock_hw.get("effective_delays_us")
-    if isinstance(frozen, (list, tuple)) and len(frozen) == 4:
+    if (
+        isinstance(frozen, (list, tuple))
+        and len(frozen) == 4
+        and all(type(x) in (int, float) and math.isfinite(x) and x >= 0.0 for x in frozen)
+    ):
         return float(frozen[0]), float(frozen[1]), float(frozen[2]), float(frozen[3])
     stock_topo = stock_hw["topology"]
     kind = str(stock_topo["kind"])
@@ -2537,6 +2571,7 @@ def _runner_hardware_diffs(
     exported_nvlink_bw_GBps: Optional[float],
 ) -> Tuple[str, ...]:
     """Compare effective runner hardware consumed by the active topology against stock hardware."""
+    _require_frozen_stock_fabric_baseline(stock_hw)
     stock_topo = stock_hw["topology"]
     stock_net = stock_hw["network"]
     stock_intra = stock_hw["intra_server"]
