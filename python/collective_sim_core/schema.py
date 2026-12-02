@@ -66,22 +66,48 @@ def _active_stock_profiles() -> set[tuple[Any, ...]]:
 
 
 def _freeze_lookup_arg(value: Any) -> Any:
+    t = type(value)
+    if t in (int, float, str, bytes, type(None)):
+        return value
+    if t is bool:
+        return (bool, value)
+    if t is bytearray:
+        return (bytes, bytes(value))
+    if t is memoryview:
+        return (bytes, value.tobytes())
     if is_dataclass(value) and not isinstance(value, type):
         return (
-            type(value),
+            t,
             tuple((f.name, _freeze_lookup_arg(getattr(value, f.name))) for f in fields(value)),
         )
     if isinstance(value, Mapping):
         items = [(_freeze_lookup_arg(k), _freeze_lookup_arg(v)) for k, v in value.items()]
         items.sort(key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0])))
         return (Mapping, tuple(items))
-    if isinstance(value, (list, tuple)):
-        return (type(value), tuple(_freeze_lookup_arg(v) for v in value))
     if isinstance(value, (set, frozenset)):
         return (frozenset, frozenset(_freeze_lookup_arg(v) for v in value))
-    if isinstance(value, bool):
-        return (bool, value)
-    return value
+    if _sequence(value):
+        if is_byte_matrix(value):
+            try:
+                rows = tuple(
+                    row if type(row) is tuple else (bytes(row) if isinstance(row, bytearray) else tuple(row))
+                    for row in value
+                )
+                hash(rows)
+                return (Sequence, rows)
+            except TypeError:
+                pass
+        try:
+            frozen = value if t is tuple else tuple(value)
+            hash(frozen)
+            return (Sequence, frozen)
+        except TypeError:
+            return (Sequence, tuple(_freeze_lookup_arg(v) for v in value))
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return (t, id(value))
 
 
 def _stock_lookup_key(
@@ -141,11 +167,19 @@ def diff_hardware_fields(
 
 def stock_hardware_snapshot(stock: "Scenario") -> Dict[str, Any]:
     """Return a JSON-ready hardware snapshot of a stock profile Scenario for subprocess diffing."""
+    from .fabric_config import resolve_stock_fabric_hardware
+
+    topo_dict = asdict(stock.topology)
+    net_dict = asdict(stock.network)
+    intra_dict = asdict(stock.intra_server)
+    eff_linkspeed_bps, eff_delays_us = resolve_stock_fabric_hardware(topo_dict, net_dict)
     return {
         "gpus_per_server": int(stock.cluster.gpus_per_server),
-        "topology": asdict(stock.topology),
-        "network": asdict(stock.network),
-        "intra_server": asdict(stock.intra_server),
+        "topology": topo_dict,
+        "network": net_dict,
+        "intra_server": intra_dict,
+        "effective_linkspeed_bps": int(eff_linkspeed_bps),
+        "effective_delays_us": list(eff_delays_us),
     }
 
 
@@ -521,6 +555,34 @@ class Scenario:
             object.__setattr__(self, "overridden_hardware_fields", tuple(self.overridden_hardware_fields))
         object.__setattr__(self, "_derived_record_ref", None)
         object.__setattr__(self, "_derived_overrides_ref", None)
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        migrated = dict(state)
+        if "_ring_tuning_record" in migrated and "ring_tuning_record" not in migrated:
+            raw_rec = migrated.pop("_ring_tuning_record", None)
+            raw_ov = migrated.pop("_overridden_hardware_fields", ())
+            migrated.pop("_explicit_ring_tuning_record", None)
+            migrated.pop("_explicit_overridden_hardware_fields", None)
+            rec = copy_ring_tuning_record(raw_rec)
+            ov = tuple(raw_ov or ())
+            migrated["ring_tuning_record"] = rec
+            migrated["overridden_hardware_fields"] = ov
+            if migrated.get("scenario_profile") is not None and migrated.get("_profile_stock") is not None:
+                migrated["_derived_record_ref"] = rec
+                migrated["_derived_overrides_ref"] = ov
+            else:
+                migrated["_derived_record_ref"] = None
+                migrated["_derived_overrides_ref"] = None
+        else:
+            migrated.setdefault("ring_tuning_record", None)
+            migrated.setdefault("overridden_hardware_fields", ())
+            migrated.setdefault("scenario_profile", None)
+            migrated.setdefault("_derived_record_ref", None)
+            migrated.setdefault("_derived_overrides_ref", None)
+        migrated.setdefault("_profile_is_builtin", None)
+        migrated.setdefault("_profile_stock", None)
+        for key, val in migrated.items():
+            object.__setattr__(self, key, val)
 
     def allgather_group_diagnostics(self):
         return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)

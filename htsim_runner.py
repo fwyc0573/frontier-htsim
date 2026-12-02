@@ -16,7 +16,6 @@ import json
 import math
 import os
 import re
-import stat
 import subprocess
 import sys
 import time
@@ -34,6 +33,27 @@ MAKE_DIR = REPO_ROOT / "sim"
 
 sys.path.insert(0, str(REPO_ROOT / "python"))
 from collective_sim_core.allgather_plan import channel_work, plan_allgather
+from collective_sim_core.fabric_config import (
+    _FABRIC_FILE_DEFAULTS,
+    _FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED,
+    _FABRIC_HARDWARE_KEYS,
+    _QUOTED_LINE_BYTES,
+    _READ_CHUNK_BYTES,
+    _STOD_DECIMAL,
+    _STOD_HEX,
+    _STOUL_DECIMAL,
+    _STOUL_PREFIX,
+    _UNSIGNED_LONG_DIGITS,
+    _declared_double_value,
+    _declared_value,
+    _fabric_file_server_size,
+    _read_fabric_file_settings,
+    _read_fabric_keys,
+    _require_fabric_file_server_size,
+    _speed_from_gbps_bps,
+    _stod_finite,
+    _stoul_as_uint32,
+)
 from collective_sim_core.layout import pairwise_transfers
 from collective_sim_core.schema import (
     copy_ring_tuning_record, effective_fattree3_tor_up, group_diagnostics, is_byte_matrix, is_byte_vector,
@@ -1240,272 +1260,6 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
     return [on_receiver_rail(flow) for flow in flows]
 
 
-# `GpusPerServer` of a fabric file that does not state it: `rail_ocs_config.h` and
-# `rail_ocs3_config.h` start from eight, and `rail3_config.cpp` refuses the file.
-_FABRIC_FILE_SERVER_SIZE_WHEN_UNSTATED = {"rail3": None, "rail_ocs": 8, "rail_ocs3": 8}
-# Native defaults from rail3_config.h, rail_ocs_config.h, and rail_ocs3_config.h.
-_FABRIC_FILE_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "rail3": {"gpus_per_server": None, "link_speed_gbps": 0.0, "link_latency_ns": 0, "switch_latency_ns": 0},
-    "rail_ocs": {
-        "gpus_per_server": 8, "link_speed_gbps": 0.0, "link_latency_ns": 1000, "switch_latency_ns": 0,
-        "ocs_link_latency_ns": 0, "ocs_switch_latency_ns": 0,
-    },
-    "rail_ocs3": {
-        "gpus_per_server": 8, "link_speed_gbps": 0.0, "link_latency_ns": 1000, "switch_latency_ns": 0,
-        "ocs_link_latency_ns": 0, "ocs_switch_latency_ns": 0,
-    },
-}
-_FABRIC_HARDWARE_KEYS: Dict[str, Dict[bytes, Tuple[str, str]]] = {
-    "rail3": {
-        b"GpusPerServer": ("gpus_per_server", "uint32"),
-        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
-        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
-        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
-    },
-    "rail_ocs": {
-        b"GpusPerServer": ("gpus_per_server", "uint32"),
-        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
-        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
-        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
-        b"OcsLinkLatencyNs": ("ocs_link_latency_ns", "uint32"),
-        b"OcsSwitchLatencyNs": ("ocs_switch_latency_ns", "uint32"),
-    },
-    "rail_ocs3": {
-        b"GpusPerServer": ("gpus_per_server", "uint32"),
-        b"LinkSpeedGbps": ("link_speed_gbps", "double"),
-        b"LinkLatencyNs": ("link_latency_ns", "uint32"),
-        b"SwitchLatencyNs": ("switch_latency_ns", "uint32"),
-        b"OcsLinkLatencyNs": ("ocs_link_latency_ns", "uint32"),
-        b"OcsSwitchLatencyNs": ("ocs_switch_latency_ns", "uint32"),
-    },
-}
-# The part of a field `std::stoul` reads in the C locale: white space, an optional sign, decimal
-# digits; the second group holds the digits after the leading zeroes.
-_STOUL_DECIMAL = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(?=[0-9])0*([0-9]*)")
-# The finite C99 hexadecimal and decimal floating-point prefixes `std::stod` accepts in the C locale.
-_STOD_HEX = re.compile(
-    rb"[ \t\n\v\f\r]*([+-]?0[xX](?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?)"
-)
-_STOD_DECIMAL = re.compile(
-    rb"[ \t\n\v\f\r]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
-)
-_NONZERO_HEX_DIGIT = re.compile(rb"[1-9a-fA-F]")
-_NONZERO_DEC_DIGIT = re.compile(rb"[1-9]")
-# The most decimal digits of a value of `unsigned long` (64 bits).
-_UNSIGNED_LONG_DIGITS = len(str(2**64 - 1))
-# How much of an unreadable line an error message quotes.
-_QUOTED_LINE_BYTES = 80
-# How much of a line the fabric-file reader takes at a time.
-_READ_CHUNK_BYTES = 1 << 16
-# The part of a field that decides `_stoul_as_uint32` of it, matched against what is kept of the
-# field so far and the next piece: the white space before the sign, the sign, the leading zeroes,
-# the digits after them and the character that ends them. Of a field, only the sign, one leading
-# zero, at most one digit more than `_UNSIGNED_LONG_DIGITS` and the ending character are kept.
-_STOUL_PREFIX = re.compile(rb"[ \t\n\v\f\r]*([+-]?)(0*)([0-9]*)(.?)")
-
-
-def _stoul_as_uint32(field: bytes) -> Optional[int]:
-    """`(uint32_t)std::stoul` of a field as the fabric readers compute it, or None where `std::stoul` throws.
-
-    A value beyond `unsigned long` (64 bits) throws; a minus sign negates the value in unsigned
-    arithmetic, and the cast keeps the low 32 bits. Leading zeroes may be any number of digits,
-    and the result does not depend on the interpreter's configurable limit on the decimal digits
-    `int` converts.
-    """
-    number = _STOUL_DECIMAL.match(field)
-    if number is None or number.end(2) - number.start(2) > _UNSIGNED_LONG_DIGITS:
-        return None
-    value = int(number.group(2) or b"0")
-    if value >= 2**64:
-        return None
-    return (-value if number.group(1) == b"-" else value) % 2**32
-
-
-def _stod_finite(field: bytes) -> Optional[float]:
-    """Finite C-locale `std::stod` prefix of a field, or None when unparseable/out-of-range/non-finite."""
-    hex_match = _STOD_HEX.match(field)
-    if hex_match is not None:
-        token = hex_match.group(1)
-        mantissa = token.lstrip(b"+-")[2:].split(b"p", 1)[0].split(b"P", 1)[0]
-        try:
-            value = float.fromhex(token.decode("ascii"))
-        except (ValueError, OverflowError):
-            return None
-        if not math.isfinite(value):
-            return None
-        if value == 0.0 and _NONZERO_HEX_DIGIT.search(mantissa) is not None:
-            return None
-        return value
-    dec_match = _STOD_DECIMAL.match(field)
-    if dec_match is None:
-        return None
-    token = dec_match.group(1)
-    mantissa = token.split(b"e", 1)[0].split(b"E", 1)[0]
-    try:
-        value = float(token)
-    except (ValueError, OverflowError):
-        return None
-    if not math.isfinite(value):
-        return None
-    if value == 0.0 and _NONZERO_DEC_DIGIT.search(mantissa) is not None:
-        return None
-    return value
-
-
-def _declared_value(
-    lines,
-    start: bytes,
-    *,
-    prefix: bytes = b"",
-    line_done: bool = False,
-) -> Tuple[Optional[int], bytes, int]:
-    """`_stoul_as_uint32` of the field after `start`, a line's key and a space, up to the next space;
-    the line's first `_QUOTED_LINE_BYTES` bytes; and the line's length without its line feed. The
-    field is kept only as far as `_STOUL_PREFIX` needs it, and the rest of the line is read past."""
-    field, quoted, length, in_field = b"", start, len(start), True
-    first = True
-    while True:
-        if first:
-            first = False
-            chunk = prefix if prefix or line_done else lines.readline(_READ_CHUNK_BYTES)
-            from_prefix = bool(prefix or line_done)
-        else:
-            chunk = lines.readline(_READ_CHUNK_BYTES)
-            from_prefix = False
-        end = len(chunk) - chunk.endswith(b"\n")
-        if in_field and end > 0:
-            space = chunk.find(b" ", 0, end)
-            piece = chunk[:end if space < 0 else space]
-            sign, zeroes, digits, after = _STOUL_PREFIX.match(field + piece).groups()
-            field = sign + zeroes[:1] + digits[:_UNSIGNED_LONG_DIGITS + 1] + after
-            in_field = space < 0 and not after
-        quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
-        length += end
-        if (from_prefix and line_done) or end < len(chunk) or (not from_prefix and not chunk):
-            return _stoul_as_uint32(field), quoted, length
-
-
-def _declared_double_value(
-    lines,
-    start: bytes,
-    *,
-    prefix: bytes = b"",
-    line_done: bool = False,
-) -> Tuple[Optional[float], bytes, int]:
-    """C-locale `std::stod` of the field after `start` (kept whole per `ConfigLines::value`), draining the rest."""
-    field = bytearray()
-    quoted, length, in_field = start, len(start), True
-    first = True
-    while True:
-        if first:
-            first = False
-            chunk = prefix if prefix or line_done else lines.readline(_READ_CHUNK_BYTES)
-            from_prefix = bool(prefix or line_done)
-        else:
-            chunk = lines.readline(_READ_CHUNK_BYTES)
-            from_prefix = False
-        end = len(chunk) - chunk.endswith(b"\n")
-        if in_field and end > 0:
-            space = chunk.find(b" ", 0, end)
-            if space >= 0:
-                field.extend(chunk[:space])
-                in_field = False
-            else:
-                field.extend(chunk[:end])
-        quoted += chunk[:max(0, min(end, _QUOTED_LINE_BYTES - len(quoted)))]
-        length += end
-        if (from_prefix and line_done) or end < len(chunk) or (not from_prefix and not chunk):
-            return _stod_finite(bytes(field)), quoted, length
-
-
-def _read_fabric_keys(
-    topology: str,
-    fabric_file: str,
-    keys: Dict[bytes, Tuple[str, str]],
-) -> Dict[str, Any]:
-    """Read selected `ConfigLines` keys from a fabric file in bounded memory using native semantics."""
-    values = dict(_FABRIC_FILE_DEFAULTS[topology])
-    max_prefix = max(len(k) for k in keys) + 1
-    with open(fabric_file, "rb") as lines:
-        while True:
-            start = lines.readline(max_prefix)
-            if not start:
-                return values
-            line_done = start.endswith(b"\n")
-            if start[0:1] in (b" ", b"#", b"\n"):
-                if not line_done:
-                    while True:
-                        chunk = lines.readline(_READ_CHUNK_BYTES)
-                        if not chunk or chunk.endswith(b"\n"):
-                            break
-                continue
-            space_idx = start.find(b" ")
-            if space_idx >= 0:
-                key = start[:space_idx]
-                remainder = start[space_idx + 1:]
-                has_space = True
-            else:
-                key = start[:-1] if line_done else start
-                remainder = b""
-                has_space = False
-            spec = keys.get(key)
-            if spec is None:
-                if not line_done:
-                    while True:
-                        chunk = lines.readline(_READ_CHUNK_BYTES)
-                        if not chunk or chunk.endswith(b"\n"):
-                            break
-                continue
-            field_name, kind = spec
-            if not has_space:
-                value, quoted, length = None, key, len(key)
-            else:
-                parser = _declared_double_value if kind == "double" else _declared_value
-                value, quoted, length = parser(lines, key + b" ", prefix=remainder, line_done=line_done)
-            if value is None:
-                quoted_str = repr(quoted.decode(errors="backslashreplace"))
-                if length > _QUOTED_LINE_BYTES:
-                    quoted_str += f" (the first {_QUOTED_LINE_BYTES} of {length} bytes)"
-                raise ValueError(f"topology={topology} file {fabric_file} has an unreadable line {quoted_str}")
-            values[field_name] = value
-
-
-def _fabric_file_server_size(topology: str, fabric_file: str) -> Optional[int]:
-    """The `GpusPerServer` the simulator takes from a fabric file, or None when a `rail3` file states none.
-
-    The simulator's readers take the file's bytes one line at a time, end a line only at a line
-    feed, split it at each single space, take a line whose first field is the key, and keep the
-    last one, so an indented line is not a declaration there either. Like them, this reader keeps
-    only the key and as much of its value as decides the number, and reads past the rest of every line.
-    """
-    return _read_fabric_keys(topology, fabric_file, {b"GpusPerServer": ("gpus_per_server", "uint32")})["gpus_per_server"]
-
-
-def _read_fabric_file_settings(topology: str, fabric_file: str) -> Dict[str, Any]:
-    """Validate regular-file status and read native hardware settings for rail3/rail_ocs/rail_ocs3."""
-    if not stat.S_ISREG(os.stat(fabric_file).st_mode):
-        raise ValueError(f"topology={topology} file {fabric_file} is not a regular file")
-    return _read_fabric_keys(topology, fabric_file, _FABRIC_HARDWARE_KEYS[topology])
-
-
-def _require_fabric_file_server_size(topology: str, fabric_file: str, gpus_per_server: int) -> None:
-    """A fabric read from a file has its own server size; the job's must be the same.
-
-    The traffic matrix places each node on a server, and on a rail, by the job's
-    `gpus_per_server`; the simulator places the same node by the file's `GpusPerServer`.
-    The runner reads the file before the simulator does, so it must be a regular file.
-    """
-    if not stat.S_ISREG(os.stat(fabric_file).st_mode):
-        raise ValueError(f"topology={topology} file {fabric_file} is not a regular file")
-    size = _fabric_file_server_size(topology, fabric_file)
-    if size is None:
-        raise ValueError(f"topology={topology} file {fabric_file} does not state GpusPerServer")
-    if size != gpus_per_server:
-        raise ValueError(
-            f"topology={topology} file {fabric_file} has GpusPerServer {size}, "
-            f"but the job has gpus_per_server={gpus_per_server}")
-
-
 def generate_tm_from_spec(
     out_dir: Path,
     *,
@@ -2580,59 +2334,25 @@ _TRACKED_CLI_FLAGS = tuple(dict.fromkeys((
 )))
 
 
-def _speed_from_gbps_bps(gbps: float) -> int:
-    """Match native sim/config.cpp speedFromGbps(double): (linkspeed_bps)(gbps * 1e9)."""
-    return int(float(gbps) * 1_000_000_000.0)
+def _stock_effective_linkspeed_bps(stock_hw: Dict[str, Any]) -> int:
+    """Return frozen effective native linkspeed in bits/s from a stock hardware snapshot (never reopens disk)."""
+    frozen = stock_hw.get("effective_linkspeed_bps")
+    if frozen is not None:
+        return int(frozen)
+    return int(stock_hw["network"]["linkspeed_mbps"]) * 1_000_000
 
 
-def _stock_effective_linkspeed_bps(stock_topo: Dict[str, Any], stock_net: Dict[str, Any]) -> int:
-    """Return effective native linkspeed in bits/s of a stock hardware snapshot."""
-    kind = str(stock_topo["kind"])
-    if kind in ("rail3", "rail_ocs", "rail_ocs3"):
-        file_key = {
-            "rail3": "rail3_topo_file",
-            "rail_ocs": "ocs_topo_file",
-            "rail_ocs3": "ocs3_topo_file",
-        }[kind]
-        topo_file = stock_topo.get(file_key)
-        if topo_file:
-            cfg = _read_fabric_file_settings(kind, topo_file)
-            if cfg["link_speed_gbps"] > 0.0:
-                return _speed_from_gbps_bps(cfg["link_speed_gbps"])
-    return int(stock_net["linkspeed_mbps"]) * 1_000_000
-
-
-def _stock_effective_delays_us(stock_topo: Dict[str, Any]) -> Tuple[float, float, float, float]:
-    """Return effective (hop_us, switch_us, ocs_hop_us, ocs_switch_us) of a stock topology snapshot."""
+def _stock_effective_delays_us(stock_hw: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Return frozen effective (hop_us, switch_us, ocs_hop_us, ocs_switch_us) from a stock snapshot (never reopens disk)."""
+    frozen = stock_hw.get("effective_delays_us")
+    if isinstance(frozen, (list, tuple)) and len(frozen) == 4:
+        return float(frozen[0]), float(frozen[1]), float(frozen[2]), float(frozen[3])
+    stock_topo = stock_hw["topology"]
     kind = str(stock_topo["kind"])
     if kind in ("rail", "fattree", "fattree3"):
         hop = int(stock_topo["latency_ns"]) / 1000.0
         sw = int(stock_topo["switch_latency_ns"]) / 1000.0
         return hop, sw, hop, sw
-    if kind == "rail3":
-        rail3_file = stock_topo.get("rail3_topo_file")
-        if rail3_file:
-            cfg = _read_fabric_file_settings("rail3", rail3_file)
-            hop = cfg["link_latency_ns"] / 1000.0 if cfg["link_latency_ns"] > 0 else 1.0
-            sw = cfg["switch_latency_ns"] / 1000.0 if cfg["switch_latency_ns"] > 0 else 0.0
-            return hop, sw, hop, sw
-        return 1.0, 0.0, 1.0, 0.0
-    if kind in ("rail_ocs", "rail_ocs3"):
-        file_key = "ocs_topo_file" if kind == "rail_ocs" else "ocs3_topo_file"
-        topo_file = stock_topo.get(file_key)
-        if topo_file:
-            cfg = _read_fabric_file_settings(kind, topo_file)
-            link_ns = int(cfg["link_latency_ns"])
-            sw_ns = int(cfg["switch_latency_ns"])
-            ocs_link_ns = int(cfg["ocs_link_latency_ns"])
-            ocs_sw_ns = int(cfg["ocs_switch_latency_ns"])
-            return (
-                link_ns / 1000.0,
-                sw_ns / 1000.0,
-                (ocs_link_ns if ocs_link_ns > 0 else link_ns) / 1000.0,
-                (ocs_sw_ns if ocs_sw_ns > 0 else sw_ns) / 1000.0,
-            )
-        return 1.0, 0.0, 1.0, 0.0
     return 1.0, 0.0, 1.0, 0.0
 
 
@@ -2844,7 +2564,7 @@ def _runner_hardware_diffs(
         if val not in (None, "", 0, False):
             diffs.add(f"topology.{attr}")
 
-    stock_hop_us, stock_sw_us, stock_ocs_hop_us, stock_ocs_sw_us = _stock_effective_delays_us(stock_topo)
+    stock_hop_us, stock_sw_us, stock_ocs_hop_us, stock_ocs_sw_us = _stock_effective_delays_us(stock_hw)
     if eff["hop_latency_us"] is not None and eff["hop_latency_us"] != stock_hop_us:
         diffs.add(eff["hop_diff_key"])
     if eff["switch_latency_us"] is not None and eff["switch_latency_us"] != stock_sw_us:
@@ -2854,7 +2574,7 @@ def _runner_hardware_diffs(
     if eff["ocs_switch_latency_us"] is not None and eff["ocs_switch_latency_us"] != stock_ocs_sw_us:
         diffs.add("topology.ocs_switch_latency_ns")
 
-    stock_linkspeed_bps = _stock_effective_linkspeed_bps(stock_topo, stock_net)
+    stock_linkspeed_bps = _stock_effective_linkspeed_bps(stock_hw)
     for field_name, eff_val, base_val in (
         *(
             (("network.linkspeed_mbps", eff["linkspeed_bps"], stock_linkspeed_bps),)

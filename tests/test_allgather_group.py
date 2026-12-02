@@ -1,15 +1,19 @@
 """Host schedule, trigger graph, and CPU prices of grouped NCCL ring all-gathers."""
+import array
+import collections.abc
 import copy
 import csv
 import json
 import os
 import pickle
+import statistics
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -44,6 +48,7 @@ from collective_sim_core.schema import (
     NetworkConfig,
     ParallelismConfig,
     RunnerConfig,
+    TopologyConfig,
 )
 
 
@@ -1780,3 +1785,282 @@ def test_nvlink_equal_product_component_attribution_and_edit_controls(tmp_path, 
     # Stock export emits no extra scenario_profile_exported_nvlink_bw_GBps key.
     stock_spec = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
     assert 'scenario_profile_exported_nvlink_bw_GBps' not in stock_spec
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_alltoallv_array_and_custom_sequence_matrices_bind_cleanly(tmp_path):
+    class RowSeq(collections.abc.Sequence):
+        def __init__(self, items):
+            self._items = items
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+        def __len__(self):
+            return len(self._items)
+
+    variants = {
+        'list': [[0, 32], [32, 0]],
+        'array': [array.array('Q', [0, 32]), array.array('Q', [32, 0])],
+        'custom': RowSeq([RowSeq([0, 32]), RowSeq([32, 0])]),
+    }
+    prices = {}
+    tms = {}
+    for tag, mat in variants.items():
+        out_dir = tmp_path / f'f501_{tag}'
+        sc = Scenario.from_dict({
+            'scenario_profile': 'h200_rail',
+            'cluster': {'servers': 2, 'gpus_per_server': 8},
+            'parallelism': {'ep': 16},
+            'collective': {
+                'kind': 'alltoall',
+                'alltoall_model': 'nccl_pairwise',
+                'tensor_bytes': mat,
+                'participant_ranks': [0, 8],
+                'domain_dims': ['EP'],
+                'placement_order': ['EP'],
+            },
+            'runner': {'build': False, 'stop_on_finished': True, 'out_dir': str(out_dir)},
+        })
+        assert sc.overridden_hardware_fields == ()
+        res = predict_collective_time(sc)
+        assert res['raw_runner_payload']['finished_flows'] == 2
+        prices[tag] = res['predicted_time_ms']
+        tms[tag] = (out_dir / 'tm.cm').read_bytes()
+    assert prices['list'] == prices['array'] == prices['custom']
+    assert tms['list'] == tms['array'] == tms['custom']
+
+    # Value-based discrimination in _stock_lookup_key is preserved for distinct array-backed matrices.
+    from collective_sim_core.schema import _stock_lookup_key
+    c_a = CollectiveConfig(
+        kind='alltoall', alltoall_model='nccl_pairwise',
+        tensor_bytes=[array.array('Q', [0, 32]), array.array('Q', [32, 0])],
+        participant_ranks=(0, 8), domain_dims=('EP',), placement_order=('EP',),
+    )
+    c_b = CollectiveConfig(
+        kind='alltoall', alltoall_model='nccl_pairwise',
+        tensor_bytes=[array.array('Q', [0, 64]), array.array('Q', [64, 0])],
+        participant_ranks=(0, 8), domain_dims=('EP',), placement_order=('EP',),
+    )
+    assert _stock_lookup_key('h200_rail', 2, c_a, ParallelismConfig(ep=16)) != _stock_lookup_key(
+        'h200_rail', 2, c_b, ParallelismConfig(ep=16)
+    )
+
+    # 256x256 list matrix construction stays fast (no per-cell Python recursion).
+    m256 = [[0 if i == j else 64 for j in range(256)] for i in range(256)]
+    d256 = {
+        'scenario_profile': 'h200_rail',
+        'cluster': {'servers': 32, 'gpus_per_server': 8},
+        'parallelism': {'ep': 256},
+        'collective': {
+            'kind': 'alltoall', 'alltoall_model': 'nccl_pairwise',
+            'tensor_bytes': m256, 'domain_dims': ['EP'], 'placement_order': ['EP'],
+        },
+    }
+    times_ms = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        Scenario.from_dict(d256)
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    assert statistics.median(times_ms) < 100.0, times_ms
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_scenario_setstate_migrates_parent_8f1df5d8_pickle_layout(tmp_path):
+    sizes = [155648, 155648]
+    base = scenario_profile_h200_rail(
+        servers=2,
+        parallelism=ParallelismConfig(ep=16),
+        collective=CollectiveConfig(
+            kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+            placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+        ),
+    )
+    one_srv = replace(base.collective, participant_ranks=tuple(range(8)))
+
+    def load_8f1d_state(state_dict: dict) -> Scenario:
+        inst = Scenario.__new__(Scenario)
+        inst.__setstate__(state_dict)
+        return pickle.loads(pickle.dumps(inst))
+
+    # Simulate exact 8f1df5d8 __dict__ layout for anonymous explicit tuning, anonymous LL-only, and named h200_rail.
+    anon_exp_state = {
+        'cluster': base.cluster, 'parallelism': base.parallelism, 'topology': base.topology,
+        'collective': one_srv, 'network': base.network,
+        'runner': RunnerConfig(out_dir=str(tmp_path / 'f502_exp'), stop_on_finished=True),
+        'intra_server': base.intra_server, 'scenario_profile': None,
+        '_explicit_ring_tuning_record': copy.deepcopy(base.ring_tuning_record),
+        '_explicit_overridden_hardware_fields': (),
+        '_ring_tuning_record': copy.deepcopy(base.ring_tuning_record),
+        '_overridden_hardware_fields': (),
+        '_profile_is_builtin': None, '_profile_stock': None,
+    }
+    anon_ll_state = {
+        **anon_exp_state,
+        'runner': RunnerConfig(out_dir=str(tmp_path / 'f502_ll'), stop_on_finished=True),
+        '_explicit_ring_tuning_record': None, '_ring_tuning_record': None,
+    }
+    named_state = {
+        'cluster': base.cluster, 'parallelism': base.parallelism, 'topology': base.topology,
+        'collective': one_srv, 'network': base.network,
+        'runner': RunnerConfig(out_dir=str(tmp_path / 'f502_named'), stop_on_finished=True),
+        'intra_server': base.intra_server, 'scenario_profile': 'h200_rail',
+        '_explicit_ring_tuning_record': None, '_explicit_overridden_hardware_fields': None,
+        '_ring_tuning_record': copy.deepcopy(base.ring_tuning_record),
+        '_overridden_hardware_fields': (),
+        '_profile_is_builtin': True, '_profile_stock': copy.deepcopy(base._profile_stock),
+    }
+
+    sc_exp = load_8f1d_state(anon_exp_state)
+    sc_ll = load_8f1d_state(anon_ll_state)
+    sc_named = load_8f1d_state(named_state)
+
+    r_exp = predict_collective_time(sc_exp)
+    r_ll = predict_collective_time(sc_ll)
+    assert r_exp['assumptions']['protocol_source'] == 'tuning_record'
+    assert abs(r_exp['predicted_time_ms'] * 1000.0 - 13.05298) < 1e-4
+    assert r_ll['assumptions']['protocol_source'] == 'll_only'
+    assert abs(r_ll['predicted_time_ms'] * 1000.0 - 9.55298) < 1e-4
+    # Explicit anonymous survives replace; named detaches cleanly on replace(scenario_profile=None).
+    assert replace(sc_exp, runner=RunnerConfig(seed=3)).ring_tuning_record == base.ring_tuning_record
+    detached = replace(
+        sc_named, scenario_profile=None,
+        runner=RunnerConfig(out_dir=str(tmp_path / 'f502_det'), stop_on_finished=True),
+    )
+    assert detached.ring_tuning_record is None
+    assert abs(predict_collective_time(detached)['predicted_time_ms'] * 1000.0 - 9.55298) < 1e-4
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_custom_file_backed_stock_snapshot_freezes_speed_and_delays_against_inplace_edits(tmp_path, capsys):
+    @dataclass(frozen=True)
+    class Rail3Topology(TopologyConfig):
+        rail3_topo_file: str = ''
+
+    sizes = [163840, 480, 960]
+    r3 = tmp_path / 'f503_stock.topo'
+
+    def write_r3(gbps: str, link_ns: int = 800, sw_ns: int = 800):
+        r3.write_text(
+            f'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+            f'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps {gbps}\n'
+            f'LinkLatencyNs {link_ns}\nSwitchLatencyNs {sw_ns}\n'
+        )
+
+    write_r3('400', 800, 800)
+    name = 'f503_custom_rail3_test'
+    name_frac = 'f503_custom_rail3_frac_test'
+
+    def make_builder(mbps: int):
+        def _b(*, servers, collective, parallelism, network=None, runner=None):
+            return scenario_template(
+                cluster=ClusterConfig(servers=servers, gpus_per_server=8),
+                topology=Rail3Topology(kind='rail3', paths=8, rail3_topo_file=str(r3)),
+                collective=collective,
+                parallelism=parallelism,
+                network=network or NetworkConfig(linkspeed_mbps=mbps, cwnd=64, rail_selection='receiver_gpu'),
+                runner=runner,
+                intra_server=intra_h200_nvlink(),
+            )
+        return _b
+
+    coll = CollectiveConfig(
+        kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
+        placement_order=('EP',), allgather_model='nccl_ring', nchannels=16,
+    )
+    par = ParallelismConfig(ep=16)
+
+    try:
+        register_scenario_profile(name, make_builder(400_000), overwrite=True)
+        sc = get_scenario_profile_builder(name)(servers=2, collective=coll, parallelism=par)
+        saved_spec = sc.to_runner_spec()
+        assert saved_spec['scenario_profile_stock']['effective_linkspeed_bps'] == 400_000_000_000
+        assert saved_spec['scenario_profile_stock']['effective_delays_us'] == [0.8, 0.8, 0.8, 0.8]
+
+        cli = ['--topology', 'rail3', '--rail3-topo-file', str(r3)]
+        rc0, _, out0, _ = _run_cli(saved_spec, cli, tmp_path, 'f503_base', capsys)
+        assert rc0 == 0
+        j0 = json.loads(out0)
+        assert j0['overridden_hardware_fields'] == []
+
+        # Edit LinkSpeedGbps in place from 400 -> 200 between runs: must disclose network.linkspeed_mbps.
+        write_r3('200', 800, 800)
+        rc1, _, out1, _ = _run_cli(saved_spec, cli, tmp_path, 'f503_edit200', capsys)
+        assert rc1 == 0
+        j1 = json.loads(out1)
+        assert j1['overridden_hardware_fields'] == ['network.linkspeed_mbps']
+        assert j1['makespan_us'] > j0['makespan_us']
+
+        # Edit LinkLatencyNs in place from 800 -> 2000: must disclose topology.latency_ns.
+        write_r3('400', 2000, 800)
+        rc2, _, out2, _ = _run_cli(saved_spec, cli, tmp_path, 'f503_editlat', capsys)
+        assert rc2 == 0
+        assert json.loads(out2)['overridden_hardware_fields'] == ['topology.latency_ns']
+
+        # Restore original values: returns cleanly to [].
+        write_r3('400', 800, 800)
+        rc3, _, out3, _ = _run_cli(saved_spec, cli, tmp_path, 'f503_rest', capsys)
+        assert rc3 == 0
+        j3 = json.loads(out3)
+        assert j3['overridden_hardware_fields'] == []
+        assert j3['makespan_us'] == j0['makespan_us']
+
+        # Fractional stock 1.0004 Gb/s frozen at export: unchanged -> []; in-place edit to 1.0 -> network.linkspeed_mbps.
+        write_r3('1.0004', 800, 800)
+        register_scenario_profile(name_frac, make_builder(1000), overwrite=True)
+        frac_spec = get_scenario_profile_builder(name_frac)(servers=2, collective=coll, parallelism=par).to_runner_spec()
+        assert frac_spec['scenario_profile_stock']['effective_linkspeed_bps'] == 1_000_400_000
+        rc_f0, _, out_f0, _ = _run_cli(frac_spec, cli, tmp_path, 'f503_frac0', capsys)
+        assert rc_f0 == 0 and json.loads(out_f0)['overridden_hardware_fields'] == []
+        write_r3('1.0', 800, 800)
+        rc_f1, _, out_f1, _ = _run_cli(frac_spec, cli, tmp_path, 'f503_frac1', capsys)
+        assert rc_f1 == 0 and json.loads(out_f1)['overridden_hardware_fields'] == ['network.linkspeed_mbps']
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(name, None)
+        _SCENARIO_PROFILE_REGISTRY.pop(name_frac, None)
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_subnormal_erange_preflight_matches_native_stod_and_preserves_sentinel(tmp_path, capsys):
+    from collective_sim_core.fabric_config import _stod_finite_py_fallback
+
+    for raw, ok in (
+        (b'1e-310', False), (b'0x1.1p-1074', False), (b'1e-400', False), (b'0x1p-10000', False),
+        (b'0x1p-1023', True), (b'0x1p-1074', True), (b'0', True), (b'0x0p-10000', True),
+    ):
+        assert (runner._stod_finite(raw) is not None) is ok
+        assert (_stod_finite_py_fallback(raw) is not None) is ok
+        assert runner._stod_finite(raw) == _stod_finite_py_fallback(raw)
+
+    sizes = [163840, 480, 960]
+    base_h200 = Scenario.from_dict(data(sizes, 16, 2, 'h200_rail', nchannels=16)).to_runner_spec()
+    for tag, first_val, expect_rc in (
+        ('dec_sub', '1e-310', 2),
+        ('hex_inexact', '0x1.1p-1074', 2),
+        ('zero_uf', '1e-400', 2),
+        ('hex_exact', '0x1p-1023', 0),
+        ('zero', '0', 0),
+        ('hex_zero', '0x0p-10000', 0),
+    ):
+        r3 = tmp_path / f'f504_{tag}.topo'
+        r3.write_text(
+            f'Type Rail3\nPods 1\nPodsize 16\nGpusPerServer 8\nServersPerTor 2\n'
+            f'TorUp 4\nAggCount 4\nAggUp 4\nLinkSpeedGbps {first_val}\nLinkSpeedGbps 400\n'
+            f'LinkLatencyNs 800\nSwitchLatencyNs 800\n'
+        )
+        out_dir = tmp_path / f'f504_out_{tag}'
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sentinel = out_dir / 'tm.cm'
+        sentinel.write_bytes(b'KEEP')
+        spec_p = tmp_path / f'f504_spec_{tag}.json'
+        spec_p.write_text(json.dumps(base_h200))
+        rc = runner.main([
+            '--spec', str(spec_p), '--no-build', '--out-dir', str(out_dir), '--stop-on-finished',
+            '--topology', 'rail3', '--rail3-topo-file', str(r3),
+        ])
+        capsys.readouterr()
+        assert rc == expect_rc
+        if expect_rc == 2:
+            assert sentinel.read_bytes() == b'KEEP'
+        else:
+            assert len(sentinel.read_bytes()) > 4
