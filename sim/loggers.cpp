@@ -14,12 +14,15 @@ void LoggedManager::add_logged(Logged* logged) {
     _idmap.push_back(logged);
 }
 
-void LoggedManager::dump_idmap() {
-    std::ofstream fout("idmap.txt");
-    for (size_t i = 0; i < _idmap.size(); i++) {
-        fout << _idmap[i]->get_id() << " " << _idmap[i]->_name << endl;
+bool LoggedManager::dump_idmap(const string& filename) {
+    std::ofstream fout(filename.c_str());
+    if (!fout.is_open()) return false;
+    for (const auto* logged : _idmap) {
+        if (!(fout << logged->get_id() << " " << logged->_name << '\n')) return false;
     }
+    fout.flush();
     fout.close();
+    return static_cast<bool>(fout);
 }
 
 LoggedManager Logged::_logged_manager;

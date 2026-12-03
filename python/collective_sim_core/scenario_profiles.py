@@ -14,8 +14,10 @@ from .schema import (
     RunnerConfig,
     Scenario,
     TopologyConfig,
+    _number_kind,
     copy_ring_tuning_record,
-    is_byte_vector,
+    is_ag_rs_ring,
+    normalize_placement_order,
 )
 
 ScenarioProfileBuilder = Callable[..., Scenario]
@@ -509,7 +511,10 @@ _RING_ALLGATHER_RECORDS = MappingProxyType({
 
 
 def ring_allgather_record(profile, num_ranks, num_servers, nchannels):
-    return copy_ring_tuning_record(_RING_ALLGATHER_RECORDS.get(profile, {}).get((num_ranks, num_servers, nchannels)))
+    if _number_kind(nchannels) != "i":
+        return None
+    key = (num_ranks, num_servers, int(nchannels))
+    return copy_ring_tuning_record(_RING_ALLGATHER_RECORDS.get(profile, {}).get(key))
 
 
 def resolve_ring_tuning_record(
@@ -519,12 +524,12 @@ def resolve_ring_tuning_record(
     collective: CollectiveConfig,
     parallelism: ParallelismConfig,
 ) -> Optional[Dict[str, Tuple[float, float]]]:
-    """Resolve the recorded ring all-gather tuning table for an effective built-in profile group."""
+    """Ring AG and RS share nRanks * rank_bytes, latency, bandwidth and channel thresholds
+    (NCCL v2.30.7-1 enqueue.cc:91-102,2091-2096; graph/tuning.cc:289-329,588-593).
+    """
     if (
         not is_builtin_scenario_profile(profile_name)
-        or collective.kind != "allgather"
-        or collective.allgather_model != "nccl_ring"
-        or not (is_byte_vector(collective.tensor_bytes) and len(collective.tensor_bytes) > 1)
+        or not is_ag_rs_ring(collective.kind, collective.allgather_model, collective.reducescatter_model)
     ):
         return None
     if collective.participant_ranks:
@@ -536,12 +541,10 @@ def resolve_ring_tuning_record(
             not collective.domain_dims
             or not collective.placement_order
             or not all(d in valid_dims for d in collective.domain_dims)
-            or not all(d in valid_dims for d in collective.placement_order)
-            or any(sz > 1 and d not in collective.placement_order for d, sz in dim_sizes.items())
         ):
             return None
         ranks = first_domain_group(
-            placement_order=collective.placement_order,
+            placement_order=normalize_placement_order(collective.placement_order),
             domain_dims=collective.domain_dims,
             dim_sizes=dim_sizes,
         ) or (0,)

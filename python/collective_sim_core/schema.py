@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import array
+import ctypes
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from math import inf, isnan, prod
+from math import inf, isfinite, isnan, prod
 import re
 import sys
 import threading
@@ -23,6 +24,16 @@ MAX_FLOW_BYTES = (1 << 64) - 1
 
 def unique_dims(dims: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(dims))
+
+
+PLACEMENT_DIMS = ("TP", "CP", "DP", "EP")
+
+
+def normalize_placement_order(order: Sequence[str]) -> tuple[str, ...]:
+    """Expand a runner placement shorthand in its default fastest-to-slowest order."""
+    if any(dim not in PLACEMENT_DIMS for dim in order) or len(set(order)) != len(order):
+        raise ValueError(f"placement_order requires distinct dimensions from {PLACEMENT_DIMS}, got {order!r}")
+    return tuple(order) + tuple(dim for dim in PLACEMENT_DIMS if dim not in order)
 
 
 def validate_placement_order(order: Sequence[str], dim_sizes: Dict[str, int]) -> None:
@@ -191,6 +202,77 @@ def stock_hardware_snapshot(stock: "Scenario") -> Dict[str, Any]:
     }
 
 
+RING_PROTOCOLS = ("LL", "LL128", "Simple")  # NCCL enum order breaks timing ties.
+
+
+def _int_to_f32(value: int) -> float:
+    """Round once to the 24-bit significand, even above binary64's exact integer range."""
+    magnitude = abs(value)
+    bits = magnitude.bit_length()
+    if bits <= 24:
+        return float(value)
+    if bits > 128:
+        return -inf if value < 0 else inf
+    shift = bits - 24
+    significand, remainder = divmod(magnitude, 1 << shift)
+    half = 1 << (shift - 1)
+    if remainder > half or (remainder == half and significand & 1):
+        significand += 1
+    rounded = significand << shift
+    result = inf if rounded.bit_length() > 128 else float(rounded)
+    return -result if value < 0 else result
+
+
+def _to_f32(value) -> float:
+    if type(value) is int:
+        return _int_to_f32(value)
+    if type(value) is float:
+        return ctypes.c_float(value).value
+    # Only validated NumPy scalars and zero-dimensional arrays reach this branch.
+    scalar = value[()]
+    if scalar.dtype.kind in "iu":
+        return _int_to_f32(int(scalar))
+    numpy = sys.modules["numpy"]
+    with numpy.errstate(over="ignore", under="ignore"):
+        return float(numpy.float32(scalar))
+
+
+def validate_ring_tuning_record(record) -> None:
+    if not isinstance(record, Mapping) or set(record) != set(RING_PROTOCOLS):
+        raise ValueError(f"ring_tuning_record requires exactly the protocols {RING_PROTOCOLS}")
+    enabled = False
+    for protocol, pair in record.items():
+        if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)) or len(pair) != 2:
+            raise ValueError(f"ring_tuning_record {protocol} requires a (latency, bandwidth) pair")
+        for field, value in zip(("latency", "bandwidth"), pair):
+            error = f"ring_tuning_record {protocol} {field} must be a finite non-negative number"
+            if _number_kind(value) not in ("i", "f"):
+                raise ValueError(error)
+            if value < 0:
+                raise ValueError(error)
+            try:
+                number = float(value)
+            except OverflowError as exc:
+                raise ValueError(error) from exc
+            if not isfinite(number) or number < 0:
+                raise ValueError(error)
+        enabled |= _to_f32(pair[1]) > 0
+    if not enabled:
+        raise ValueError("ring_tuning_record requires positive bandwidth for at least one protocol")
+
+
+def _plain_number(value):
+    if _number_kind(value) == "i":
+        return int(value)
+    if type(value) is not float and value.dtype.itemsize > 8:
+        # Preserve direct rounding across JSON export without emitting Infinity
+        # for a finite record value outside the binary32 range.
+        narrowed = _to_f32(value)
+        if isfinite(narrowed):
+            return narrowed
+    return float(value)
+
+
 def copy_ring_tuning_record(
     record: Optional[Mapping[str, Sequence[float]]],
     *,
@@ -198,8 +280,9 @@ def copy_ring_tuning_record(
 ) -> Optional[Dict[str, Any]]:
     if record is None:
         return None
+    validate_ring_tuning_record(record)
     seq = list if json_ready else tuple
-    return {str(k): seq(v) for k, v in record.items()}
+    return {str(key): seq(_plain_number(item) for item in pair) for key, pair in record.items()}
 
 
 def group_diagnostics(payload, record, overrides):
@@ -257,18 +340,30 @@ def normalize_tensor_bytes(payload):
     return count
 
 
-def validate_tensor_bytes(payload, kind, allgather_model, alltoall_model, nchannels, participants=None):
+def is_ag_rs_ring(kind, allgather_model, reducescatter_model):
+    return ((kind == "allgather" and allgather_model == "nccl_ring") or
+            (kind == "reducescatter" and reducescatter_model == "nccl_ring"))
+
+
+def validate_tensor_bytes(payload, kind, allgather_model, alltoall_model, nchannels, participants=None,
+                          *, reducescatter_model=None):
     """Return canonical bytes after checking the payload against the selected schedule."""
     payload = normalize_tensor_bytes(payload)
     if is_byte_matrix(payload):
         validate_all_to_allv(payload, participants)
         validate_all_to_allv_schedule(kind, alltoall_model)
     elif is_byte_vector(payload):
-        if kind != "allgather" or allgather_model != "nccl_ring":
-            raise ValueError("a byte vector requires collective kind 'allgather' and model 'nccl_ring'")
+        if not is_ag_rs_ring(kind, allgather_model, reducescatter_model) or (len(payload) > 1 and kind != "allgather"):
+            raise ValueError("a byte vector requires nccl_ring allgather or singleton nccl_ring reducescatter")
         if len(payload) > 1:
             from .allgather_plan import validate_group_limits
             validate_group_limits(len(payload), nchannels)
+    if is_ag_rs_ring(kind, allgather_model, reducescatter_model) and not (is_byte_vector(payload) and len(payload) > 1):
+        scalar = payload[0] if is_byte_vector(payload) else payload
+        if _number_kind(scalar) != "i":
+            raise ValueError(f"collective.tensor_bytes for nccl_ring must be an integer byte count, got {scalar!r}")
+        if _number_kind(nchannels) != "i" or int(nchannels) < 1:
+            raise ValueError(f"collective.nchannels must be a positive integer, got {nchannels!r}")
     return payload
 
 
@@ -385,6 +480,8 @@ class CollectiveConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tensor_bytes", normalize_tensor_bytes(self.tensor_bytes))
+        if _number_kind(self.nchannels) == "i":
+            object.__setattr__(self, "nchannels", int(self.nchannels))
         if self.participant_ranks is not None:
             object.__setattr__(self, "participant_ranks", parse_participant_ranks(self.participant_ranks))
         if self.domain_dims is not None:
@@ -405,7 +502,7 @@ class CollectiveConfig:
                     raise ValueError(f"invalid domain dimension in {self.domain_dims}")
                 participants = prod(sizes[d] for d in self.domain_dims)
         validate_tensor_bytes(self.tensor_bytes, self.kind, self.allgather_model, self.alltoall_model,
-                              self.nchannels, participants)
+                              self.nchannels, participants, reducescatter_model=self.reducescatter_model)
 
 
 @dataclass(frozen=True)
@@ -732,6 +829,10 @@ class Scenario:
         self.validate()
         nodes = self.cluster.servers * self.cluster.gpus_per_server
         diagnostics = self.allgather_group_diagnostics()
+        active_ring_record = (
+            self.ring_tuning_record is not None
+            and is_ag_rs_ring(self.collective.kind, self.collective.allgather_model, self.collective.reducescatter_model)
+        )
         profile_meta: Dict[str, Any] = {}
         if self.scenario_profile is not None:
             is_builtin = bool(getattr(self, "_profile_is_builtin", False))
@@ -750,7 +851,7 @@ class Scenario:
                 profile_meta["scenario_profile_exported_nvlink_bw_GBps"] = float(
                     self.intra_server.nvlink_one_way_bw_GBps * self.intra_server.nvlink_efficiency
                 )
-        elif diagnostics:
+        elif diagnostics or active_ring_record:
             # Explicit null distinguishes an intentionally anonymous spec from a legacy profile-less export.
             profile_meta["scenario_profile"] = None
         # htsim_runner.py reads `seed` from top-level spec["seed"] (primary path).
@@ -790,8 +891,9 @@ class Scenario:
                                  if is_byte_matrix(self.collective.tensor_bytes) else
                                  list(self.collective.tensor_bytes) if is_byte_vector(self.collective.tensor_bytes)
                                  else self.collective.tensor_bytes),
-                **({"ring_tuning_record": copy_ring_tuning_record(self.ring_tuning_record, json_ready=True),
-                    **diagnostics} if diagnostics else {}),
+                **({"ring_tuning_record": copy_ring_tuning_record(self.ring_tuning_record, json_ready=True)}
+                   if diagnostics or active_ring_record else {}),
+                **diagnostics,
                 "domain_dims": list(self.collective.domain_dims or ()),
                 "placement_order": list(self.collective.placement_order or ()),
                 "exclude_intra_server": self.collective.exclude_intra_server,
@@ -845,6 +947,10 @@ class Scenario:
         network_raw = dict(data.get("network", {}))
         intra_server_raw = dict(data.get("intra_server", {}))
         profile_name = data.get("scenario_profile")
+        ring_tuning_record = data.get("ring_tuning_record")
+        if profile_name is not None and ring_tuning_record is not None:
+            raise ValueError("ring_tuning_record cannot be combined with scenario_profile; "
+                             "omit scenario_profile to use an explicit tuning record")
         if profile_name is not None:
             # A named profile supplies the hardware sections; an explicit field overrides it.
             from .scenario_profiles import _get_raw_scenario_profile_builder
@@ -885,6 +991,7 @@ class Scenario:
             runner=runner,
             intra_server=intra_server,
             scenario_profile=profile_name,
+            ring_tuning_record=ring_tuning_record,
         )
 
 

@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import pickle
+import shutil
 import statistics
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +39,7 @@ from collective_sim_core.scenario_profiles import (
     _SCENARIO_PROFILE_REGISTRY,
     intra_h200_nvlink,
     network_h200_ib,
+    resolve_ring_tuning_record,
     ring_allgather_record,
     scenario_template,
     topology_rail_optimized,
@@ -198,7 +201,7 @@ def test_cross_item_release_is_rank_and_channel_local():
         offset += len(channel)
         for step in range(len(items)*(n-1)):
             current = channel[step*n:(step+1)*n]
-            assert {f.size for f in current} == {items[step//(n-1)]}
+            assert {f.size for f in current} == {16 * ((items[step//(n-1)] + 7) // 8)}
             if step == 0:
                 assert all(f.start == 0 and f.trigger is None for f in current)
                 continue
@@ -206,26 +209,21 @@ def test_cross_item_release_is_rank_and_channel_local():
             for i, f in enumerate(current):
                 own, incoming = previous[i], previous[i-1]
                 assert f.start is None and f.trigger == incoming.recv_done_trigger
-                assert f.trigger == (own.send_start_trigger if own.intra_server_ps is None else own.send_done_trigger)
+                assert f.trigger == (own.send_start_trigger if own.intra_server_tx_ps is None else own.send_done_trigger)
     assert offset == len(emitted)
 
 
-def test_local_egress_sums_only_local_outgoing_channels():
-    emitted, _ = flows([4096,4096],8,2,2)
-    for f in emitted:
-        if f.src//4 != f.dst//4:
-            assert f.intra_server_ps is None
-        else:
-            assert f.intra_server_ps == (4096 if f.src % 4 in (0,3) else 8192)*1000
-
-
-def test_local_egress_uses_current_stripe_on_this_channel_and_maximum_on_the_other():
-    # Rank 1 has local outgoing edges on both rings. Channel 0 carries two
-    # different sizes; channel 1 charges only the larger of them.
+def test_local_egress_receives_only_the_current_framed_stripe():
+    # The same sender has an unequal sequence of stripes on two channels.
+    # Posting work for another channel here would duplicate it in htsim.
     emitted, _ = flows([3072, 7184, 3073], 8, 2, 2)
-    charges = {(f.size, f.intra_server_ps) for f in emitted if f.src == 1}
-    assert charges == {(3072, (3072 + 7184) * 1000), (3073, (3073 + 7184) * 1000),
-                       (7184, (7184 + 3073) * 1000)}
+    assert {f.size for f in emitted if f.src == 1} == {6144, 14368, 6160}
+    for f in emitted:
+        assert f.intra_server_ps is None
+        if f.src // 4 == f.dst // 4:
+            assert (f.intra_server_lat_ps, f.intra_server_tx_ps) == (0, f.size * 1000)
+        else:
+            assert f.intra_server_lat_ps is f.intra_server_tx_ps is None
 
 
 def test_legacy_one_server_steps():
@@ -483,12 +481,294 @@ def test_scalar_and_singleton_nchannels_zero_preserve_spec_channels_while_group_
     assert rc_grp == 2 and not out_grp.exists() and '1..64' in err_grp
 
 
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_scalar_singleton_and_custom_profile_specs_reject_mismatched_gpus_per_server_before_sim(tmp_path):
+    """Mismatched --gpus-per-server rejects scalar, singleton, grouped, and custom specs before simulation."""
+    parts = list(range(8)) + list(range(16, 24))
+
+    def build_spec(kind, payload, profile='h200_rail'):
+        return Scenario.from_dict({
+            'scenario_profile': profile,
+            'cluster': {'servers': 4, 'gpus_per_server': 8},
+            'parallelism': {'ep': 32},
+            'collective': {
+                'kind': kind,
+                'tensor_bytes': payload,
+                'domain_dims': ['EP'],
+                'placement_order': ['EP'],
+                'nchannels': 16,
+                'participant_ranks': parts,
+            },
+        }).to_runner_spec()
+
+    custom_name = 'f005_custom_h200_8gpu_test'
+    register_scenario_profile(custom_name, scenario_profile_h200_rail, overwrite=True)
+    try:
+        cases = {
+            'ag_scalar': (build_spec('allgather', 8192), 'h200_rail'),
+            'rs_scalar': (build_spec('reducescatter', [8192]), 'h200_rail'),
+            'ag_grouped': (build_spec('allgather', [24, 48, 8192]), 'h200_rail'),
+            'custom_ag_scalar': (build_spec('allgather', 8192, profile=custom_name), custom_name),
+        }
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(custom_name, None)
+
+    env = dict(os.environ)
+    env['PYTHONPATH'] = f"{REPO / 'python'}{os.pathsep}{env['PYTHONPATH']}" if env.get('PYTHONPATH') else str(REPO / 'python')
+
+    def run_direct(label, spec_dict, servers, gpus_per_server):
+        spec_path = tmp_path / f'{label}.json'
+        out_dir = tmp_path / f'out_{label}'
+        spec_path.write_text(json.dumps(spec_dict))
+        proc = subprocess.run(
+            [sys.executable, str(REPO / 'htsim_runner.py'), '--spec', str(spec_path), '--no-build',
+             '--stop-on-finished', '--servers', str(servers), '--gpus-per-server', str(gpus_per_server),
+             '--out-dir', str(out_dir)],
+            capture_output=True, text=True, env=env, cwd=tmp_path,
+        )
+        return proc, out_dir
+
+    for label, (spec_dict, pname) in cases.items():
+        proc, out_dir = run_direct(f'bad_{label}', spec_dict, servers=2, gpus_per_server=16)
+        assert proc.returncode == 2
+        assert f"scenario profile {pname!r} describes servers with 8 GPUs; the cluster has 16" in proc.stderr
+        assert not out_dir.exists()
+
+    for label in ('ag_scalar', 'rs_scalar'):
+        spec_dict, _ = cases[label]
+        proc, out_dir = run_direct(f'ok_{label}', spec_dict, servers=4, gpus_per_server=8)
+        assert proc.returncode == 0
+        payload = json.loads(proc.stdout)
+        assert (out_dir / 'tm.cm').is_file()
+        assert payload['finished_flows'] == payload['expected_flows'] == 480
+        assert payload['tm_total_bytes'] == 491_520
+        assert payload['makespan_us'] == 12.6113
+        assert 'protocol_source' not in payload
+        assert 'overridden_hardware_fields' not in payload
+        assert 'ring_tuning_record' not in payload
+
+
+@pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
+def test_f011_to_f015_width_binding_export_integer_and_cwd_guards(tmp_path, monkeypatch, capsys):
+    """Cover non-ring/collective width checks, dynamic custom & legacy C8 overrides, inactive records, fractional widths, and caller idmap.txt isolation."""
+    parts_ep16 = list(range(8)) + list(range(16, 24))
+    env = dict(os.environ)
+    env['PYTHONPATH'] = f"{REPO / 'python'}{os.pathsep}{env['PYTHONPATH']}" if env.get('PYTHONPATH') else str(REPO / 'python')
+
+    def run_cli_sub(label, spec_dict, extra_args=()):
+        work_dir = tmp_path / label
+        work_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = work_dir / 'spec.json'
+        out_dir = work_dir / 'out'
+        spec_path.write_text(json.dumps(spec_dict))
+        proc = subprocess.run(
+            [sys.executable, str(REPO / 'htsim_runner.py'), '--spec', str(spec_path), '--no-build',
+             '--stop-on-finished', '--out-dir', str(out_dir), *extra_args],
+            capture_output=True, text=True, env=env, cwd=work_dir,
+        )
+        return proc, out_dir
+
+    def mk_spec(profile, *, servers=4, gpus_per_server=8, kind='allgather', payload=8192,
+                domain='EP', placement=None, parallel=None, nchannels=16, model_key='allgather_model', model_val='nccl_ring',
+                parts=None):
+        par = parallel or {'ep': servers * gpus_per_server}
+        coll = {
+            'kind': kind,
+            'tensor_bytes': payload,
+            'domain_dims': [domain],
+            'placement_order': placement or [domain],
+            'nchannels': nchannels,
+            model_key: model_val,
+        }
+        if parts is not None:
+            coll['participant_ranks'] = parts
+        return Scenario.from_dict({
+            'scenario_profile': profile,
+            'cluster': {'servers': servers, 'gpus_per_server': gpus_per_server},
+            'parallelism': par,
+            'collective': coll,
+        }).to_runner_spec()
+
+    # F011: built-in non-ring models and non-AG/RS collectives validate stock server width before output,
+    # while valid 4x8 and anonymous 2x16 controls succeed.
+    ag_h200 = mk_spec('h200_rail', parts=parts_ep16)
+    rs_h200 = mk_spec('h200_rail', kind='reducescatter', payload=8192, model_key='reducescatter_model', parts=parts_ep16)
+    ar_h200 = mk_spec('h200_rail', kind='allreduce', domain='TP', placement=['TP', 'DP'], parallel={'tp': 8, 'dp': 4},
+                      model_key='allreduce_model', model_val='nccl_ring')
+    a2a_h200 = mk_spec('h200_rail', kind='alltoall', model_key='alltoall_model', model_val='pairwise_steps')
+
+    mismatch_jobs = (
+        ('f011_ag_ring_steps_bad', ag_h200, ['--servers', '2', '--gpus-per-server', '16', '--allgather-model', 'ring_steps']),
+        ('f011_ag_hier_bad', ag_h200, ['--servers', '2', '--gpus-per-server', '16', '--allgather-model', 'hierarchical']),
+        ('f011_rs_ring_steps_bad', rs_h200, ['--servers', '2', '--gpus-per-server', '16', '--reducescatter-model', 'ring_steps']),
+        ('f011_ar_bad', ar_h200, ['--servers', '2', '--gpus-per-server', '16']),
+        ('f011_a2a_bad', a2a_h200, ['--servers', '2', '--gpus-per-server', '16']),
+    )
+    for label, spec_dict, cli_args in mismatch_jobs:
+        proc, out_dir = run_cli_sub(label, spec_dict, cli_args)
+        assert proc.returncode == 2 and not out_dir.exists()
+        assert "scenario profile 'h200_rail' describes servers with 8 GPUs; the cluster has 16" in proc.stderr
+
+    custom_hier_name = 'f011_custom_hier_8gpu'
+    register_scenario_profile(custom_hier_name, scenario_profile_h200_rail, overwrite=True)
+    try:
+        custom_hier_spec = mk_spec(custom_hier_name, parts=parts_ep16)
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(custom_hier_name, None)
+    proc_ch, out_ch = run_cli_sub('f011_custom_hier_bad', custom_hier_spec,
+                                  ['--servers', '2', '--gpus-per-server', '16', '--allgather-model', 'hierarchical'])
+    assert proc_ch.returncode == 2 and not out_ch.exists()
+    assert f"scenario profile {custom_hier_name!r} describes servers with 8 GPUs; the cluster has 16" in proc_ch.stderr
+
+    for label, spec_dict, cli_args in (
+        ('f011_ag_ring_steps_ok', ag_h200, ['--allgather-model', 'ring_steps']),
+        ('f011_ag_hier_ok', ag_h200, ['--allgather-model', 'hierarchical']),
+        ('f011_rs_ring_steps_ok', rs_h200, ['--reducescatter-model', 'ring_steps']),
+        ('f011_ar_ok', ar_h200, []),
+        ('f011_a2a_ok', a2a_h200, []),
+        ('f011_anon_a2a_2x16', mk_spec(None, servers=2, gpus_per_server=16, kind='alltoall',
+                                       model_key='alltoall_model', model_val='pairwise_steps'), []),
+    ):
+        proc_ok, _ = run_cli_sub(label, spec_dict, cli_args)
+        assert proc_ok.returncode == 0
+
+    # F012: dynamic custom builder binding changes, missing scenario_profile_stock, and legacy C8 ll_only scalar overrides reject before output.
+    dyn_name = 'f012_dynamic_width_custom'
+    register_scenario_profile(
+        dyn_name,
+        lambda *, servers, collective, parallelism, network=None, runner=None: scenario_template(
+            cluster=ClusterConfig(servers=servers, gpus_per_server=8 if servers == 4 else 16),
+            topology=topology_rail_optimized(servers=servers, gpus_per_server=8 if servers == 4 else 16),
+            collective=collective,
+            parallelism=parallelism,
+            network=network or NetworkConfig(linkspeed_mbps=400_000, q=64, cwnd=64),
+            runner=runner,
+            intra_server=intra_h200_nvlink(),
+        ),
+        overwrite=True,
+    )
+    try:
+        dyn_spec_4x8 = mk_spec(dyn_name, servers=4, gpus_per_server=8)
+        with pytest.raises(ValueError, match='describes servers with 16 GPUs; the cluster has 8'):
+            Scenario.from_dict({
+                'scenario_profile': dyn_name,
+                'cluster': {'servers': 2, 'gpus_per_server': 8},
+                'parallelism': {'ep': 16},
+                'collective': {
+                    'kind': 'allgather', 'tensor_bytes': 8192, 'domain_dims': ['EP'],
+                    'placement_order': ['EP'], 'nchannels': 16, 'allgather_model': 'nccl_ring',
+                },
+            })
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(dyn_name, None)
+
+    proc_dyn, out_dyn = run_cli_sub('f012_dyn_rebind', dyn_spec_4x8, ['--servers', '2', '--nodes', '16', '--ep', '16'])
+    assert proc_dyn.returncode == 2 and not out_dyn.exists() and 'process-local' in proc_dyn.stderr
+
+    no_stock = json.loads(json.dumps(custom_hier_spec))
+    no_stock.pop('scenario_profile_stock', None)
+    proc_ns, out_ns = run_cli_sub('f012_no_stock_bad', no_stock, ['--servers', '2', '--gpus-per-server', '16'])
+    assert proc_ns.returncode == 2 and not out_ns.exists() and 'scenario_profile_stock' in proc_ns.stderr
+    proc_ns2, out_ns2 = run_cli_sub('f012_no_stock_plain', no_stock)
+    assert proc_ns2.returncode == 2 and not out_ns2.exists() and 'scenario_profile_stock' in proc_ns2.stderr
+
+    named_c8_grouped = mk_spec('h200_rail', payload=[24, 48, 8192], nchannels=8, parts=parts_ep16)
+    legacy_c8_grouped = json.loads(json.dumps(named_c8_grouped))
+    legacy_c8_grouped.pop('scenario_profile', None)
+    legacy_c8_grouped.pop('scenario_profile_is_builtin', None)
+    assert legacy_c8_grouped['collective']['protocol_source'] == 'll_only'
+    assert legacy_c8_grouped['collective']['ring_tuning_record'] is None
+    proc_leg_sc, out_leg_sc = run_cli_sub('f012_legacy_c8_scalar', legacy_c8_grouped, ['--tensor-bytes', '8192'])
+    assert proc_leg_sc.returncode == 2 and not out_leg_sc.exists() and 'scenario_profile' in proc_leg_sc.stderr
+    proc_pos_c16, _ = run_cli_sub('f012_named_c8_to_c16_scalar', named_c8_grouped,
+                                    ['--nchannels', '16', '--tensor-bytes', '8192'])
+    assert proc_pos_c16.returncode == 0
+    pos_payload = json.loads(proc_pos_c16.stdout)
+    assert pos_payload['finished_flows'] == pos_payload['expected_flows'] == 480
+    assert pos_payload['tm_total_bytes'] == 491_520
+    assert pos_payload['makespan_us'] == 12.6113
+
+    # F013: inactive ring_tuning_record never leaks into unrelated anonymous runner exports, while active scalar AG/RS retains it.
+    explicit_record = resolve_ring_tuning_record(
+        'h200_rail', gpus_per_server=8,
+        collective=CollectiveConfig(kind='allgather', tensor_bytes=8192, domain_dims=('EP',),
+                                    placement_order=('EP',), allgather_model='nccl_ring', nchannels=16),
+        parallelism=ParallelismConfig(ep=16),
+    )
+    anon_ag_active = Scenario(
+        cluster=ClusterConfig(servers=2, gpus_per_server=8),
+        topology=topology_rail_optimized(servers=2, gpus_per_server=8),
+        parallelism=ParallelismConfig(ep=16),
+        collective=CollectiveConfig(kind='allgather', tensor_bytes=8192, domain_dims=('EP',),
+                                    placement_order=('EP',), allgather_model='nccl_ring', nchannels=16),
+        ring_tuning_record=explicit_record,
+    )
+    assert anon_ag_active.to_runner_spec()['scenario_profile'] is None
+    assert anon_ag_active.to_runner_spec()['collective']['ring_tuning_record'] is not None
+
+    anon_rs_active = replace(anon_ag_active, collective=replace(anon_ag_active.collective, kind='reducescatter',
+                                                                reducescatter_model='nccl_ring'))
+    assert anon_rs_active.to_runner_spec()['scenario_profile'] is None
+    assert anon_rs_active.to_runner_spec()['collective']['ring_tuning_record'] is not None
+
+    ar_coll = replace(anon_ag_active.collective, kind='allreduce', allreduce_model='nccl_ring')
+    for inactive_coll in (
+        ar_coll,
+        replace(anon_ag_active.collective, kind='alltoall', alltoall_model='pairwise_steps'),
+        replace(anon_ag_active.collective, kind='allgather', allgather_model='ring_steps'),
+    ):
+        inactive_spec = replace(anon_ag_active, collective=inactive_coll).to_runner_spec()
+        assert 'scenario_profile' not in inactive_spec
+        assert 'ring_tuning_record' not in inactive_spec['collective']
+
+    ar_inactive_spec = replace(anon_ag_active, collective=ar_coll).to_runner_spec()
+    ar_ctrl_spec = replace(anon_ag_active, ring_tuning_record=None, collective=ar_coll).to_runner_spec()
+    proc_f013, _ = run_cli_sub('f013_ar_replay_as_ag', ar_inactive_spec, ['--collective-type', 'allgather', '--allgather-model', 'nccl_ring'])
+    proc_ctrl, _ = run_cli_sub('f013_ar_replay_ctrl', ar_ctrl_spec, ['--collective-type', 'allgather', '--allgather-model', 'nccl_ring'])
+    assert proc_f013.returncode == 0 and proc_ctrl.returncode == 0
+    f013_payload, ctrl_payload = json.loads(proc_f013.stdout), json.loads(proc_ctrl.stdout)
+    assert f013_payload['finished_flows'] == ctrl_payload['finished_flows'] == 3840
+    assert f013_payload['tm_total_bytes'] == ctrl_payload['tm_total_bytes']
+    assert f013_payload['makespan_us'] == ctrl_payload['makespan_us']
+
+    # F014: fractional and boolean widths fail before out_dir creation.
+    frac_custom = json.loads(json.dumps(custom_hier_spec))
+    frac_custom['scenario_profile_stock']['gpus_per_server'] = 8.5
+    frac_builtin = json.loads(json.dumps(ag_h200))
+    frac_builtin['job'] = {'servers': 2, 'gpus_per_server': 8.5, 'nodes': 17}
+    bool_builtin = json.loads(json.dumps(ag_h200))
+    bool_builtin['job'] = {'servers': 4, 'gpus_per_server': True, 'nodes': 32}
+    for label, spec_dict in (('f014_frac_stock', frac_custom), ('f014_frac_job', frac_builtin), ('f014_bool_job', bool_builtin)):
+        proc_f, out_f = run_cli_sub(label, spec_dict)
+        assert proc_f.returncode == 2 and not out_f.exists() and 'positive integer' in proc_f.stderr
+
+    # F015: isolated caller CWD sentinel idmap.txt remains byte-identical across subprocess and in-process runs.
+    sentinel_cwd = tmp_path / 'caller_sentinel'
+    sentinel_cwd.mkdir(parents=True, exist_ok=True)
+    sentinel_idmap = sentinel_cwd / 'idmap.txt'
+    sentinel_bytes = b'f015_idmap_sentinel\n'
+    sentinel_idmap.write_bytes(sentinel_bytes)
+    monkeypatch.chdir(sentinel_cwd)
+    sub_tmp = tmp_path / 'f015_inner_tmp'
+    sub_tmp.mkdir(parents=True, exist_ok=True)
+    test_scalar_singleton_and_custom_profile_specs_reject_mismatched_gpus_per_server_before_sim(sub_tmp)
+    assert sentinel_idmap.read_bytes() == sentinel_bytes
+    inproc_spec = sentinel_cwd / 'inproc_spec.json'
+    inproc_spec.write_text(json.dumps(anon_ag_active.to_runner_spec()))
+    rc_inproc = runner.main(['--spec', str(inproc_spec), '--no-build', '--stop-on-finished', '--out-dir', 'rel_f015_out'])
+    capsys.readouterr()
+    assert rc_inproc == 0
+    assert (sentinel_cwd / 'rel_f015_out' / 'idmap.txt').is_file()
+    assert sentinel_idmap.read_bytes() == sentinel_bytes
+
+
 def test_runner_nchannels_help_distinguishes_scalar_and_grouped_payloads(capsys):
     with pytest.raises(SystemExit) as exc:
         runner.main(['--help'])
     assert exc.value.code == 0
     help_text = ' '.join(capsys.readouterr().out.split()).replace('one- element', 'one-element')
-    assert 'For scalar or one-element vector payloads, each channel independently carries 1/nchannels of the data.' in help_text
+    assert 'Without a tuning record, scalar and one-element payloads split evenly across channels.' in help_text
+    assert 'With a record, cross-server ring allgather/reducescatter uses the planned channels.' in help_text
     assert 'For grouped allgather vectors of two or more tensors, nchannels is the pool of available channels' in help_text
     assert 'unused channels carry no traffic' in help_text
 
@@ -600,7 +880,9 @@ def test_custom_and_overwritten_registered_profiles_work_across_runner_subproces
 
         # Hardware CLI override on custom profile diffs against serialized stock; binding override rejects.
         custom_spec = sc_custom.to_runner_spec()
-        rc_hw, _, stdout_hw, _ = _run_cli(custom_spec, ['--linkspeed-mbps', '200000'], tmp_path, 'custom_hw', capsys)
+        # The inactive reduce-scatter selector does not change this AG communicator.
+        rc_hw, _, stdout_hw, _ = _run_cli(custom_spec, ['--linkspeed-mbps', '200000', '--reducescatter-model',
+                                                       'hierarchical'], tmp_path, 'custom_hw', capsys)
         assert rc_hw == 0
         assert json.loads(stdout_hw)['overridden_hardware_fields'] == ['network.linkspeed_mbps']
         rc_bind, out_bind, _, err_bind = _run_cli(custom_spec, ['--nchannels', '8'], tmp_path, 'custom_bind', capsys)
@@ -1151,7 +1433,11 @@ def test_replace_detach_option_a_and_dataclass_compatibility(tmp_path):
     assert replace(copy.deepcopy(base), scenario_profile=None).ring_tuning_record is None
     assert pickle.loads(pickle.dumps(base)) == base
     assert replace(pickle.loads(pickle.dumps(base)), scenario_profile=None).ring_tuning_record is None
-    assert Scenario.from_dict(asdict(base)) == base
+    # The named profile must derive its record when reconstructing a scenario dictionary.
+    with pytest.raises(ValueError, match='ring_tuning_record cannot be combined with scenario_profile'):
+        Scenario.from_dict(dumped)
+    del dumped['ring_tuning_record']
+    assert Scenario.from_dict(dumped) == base
 
 
 @pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
@@ -1225,15 +1511,18 @@ def test_rail_ocs_generate_and_file_mode_defaults_disclosure_and_legacy_guard(tm
 
 
 @pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
-def test_mixnet_pacer_and_rail3_derived_cwnd_linkspeed_classification(tmp_path, capsys):
+def test_mixnet_pacer_and_rail3_derived_cwnd_linkspeed_classification(tmp_path, capsys, monkeypatch):
     sizes = [4194304, 128]
     # 1. MixNet: NdpPullPacer consumes CLI -linkspeed even when OCS speed is pinned and cwnd is explicit.
-    eps_topo = tmp_path / 'mix_eps.topo'
+    caller = tmp_path / 'mix space'
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    eps_topo = Path('mix_eps.topo')
     runner.generate_leaf_spine_topo(
         eps_topo, nodes=4, link_gbps=400, tor_down=2, tor_up=2, spines=2,
         latency_ns=800, switch_latency_ns=800, oversub=1,
     )
-    ocs_sched = tmp_path / 'mix_ocs.schedule'
+    ocs_sched = Path('mix_ocs.schedule')
     runner.generate_rail_ocs_schedule(
         ocs_sched, tors=16, planes=1, pairs=[(i, (i + 8) % 16) for i in range(8)],
     )
@@ -1248,14 +1537,16 @@ def test_mixnet_pacer_and_rail3_derived_cwnd_linkspeed_classification(tmp_path, 
             'ocs_planes': 1, 'ocs_link_speed_gbps': 400.0,
         },
     })
-    rc_m400, _, out_m400, _ = _run_cli(mix_spec, [], tmp_path, 'mix_400', capsys)
-    rc_m25, _, out_m25, _ = _run_cli(mix_spec, ['--linkspeed-mbps', '25000'], tmp_path, 'mix_25', capsys)
+    rc_m400, dir_m400, out_m400, _ = _run_cli(mix_spec, [], Path('.'), 'mix_400', capsys)
+    rc_m25, _, out_m25, _ = _run_cli(mix_spec, ['--linkspeed-mbps', '25000'], Path('.'), 'mix_25', capsys)
     assert rc_m400 == rc_m25 == 0
     j_m400, j_m25 = json.loads(out_m400), json.loads(out_m25)
+    assert j_m400['finished_flows'] == j_m400['expected_flows'] == 4080
+    assert (dir_m400 / 'idmap.txt').stat().st_size > 0 and not Path('idmap.txt').exists()
     assert j_m25['makespan_us'] != j_m400['makespan_us']
     assert 'network.linkspeed_mbps' in j_m25['overridden_hardware_fields']
     legacy_mix = {k: v for k, v in mix_spec.items() if not k.startswith('scenario_profile')}
-    rc_lMix, out_lMix, _, _ = _run_cli(legacy_mix, ['--linkspeed-mbps', '25000'], tmp_path, 'mix_leg', capsys)
+    rc_lMix, out_lMix, _, _ = _run_cli(legacy_mix, ['--linkspeed-mbps', '25000'], Path('.'), 'mix_leg', capsys)
     assert rc_lMix == 2 and not out_lMix.exists()
 
     # 2. Rail3 pinned LinkSpeedGbps 400: omitted cwnd makes --linkspeed-mbps active; explicit cwnd makes it inert.
@@ -2156,6 +2447,7 @@ def test_lookup_key_typed_sequence_discrimination_preserves_cache_invariance(tmp
             assert sc.network.linkspeed_mbps == 400_000
             res = predict_collective_time(sc)
             assert res['raw_runner_payload']['finished_flows'] == 4320
+            assert res['raw_runner_payload']['tm_total_bytes'] == 2 * 15 * 2 * sum(sizes)
             return res['predicted_time_ms'] * 1000.0
         finally:
             _SCENARIO_PROFILE_REGISTRY.pop(name, None)
@@ -2170,7 +2462,7 @@ def test_lookup_key_typed_sequence_discrimination_preserves_cache_invariance(tmp
             for warm in (False, True) for reg in (False, True)
         ]
         assert len(set(vals)) == 1
-        assert abs(vals[0] - 51.1978) < 1e-3, vals
+        assert abs(vals[0] - 37.7725) < 1e-3, vals
 
     # 256x256 exact-int list and array('Q') matrices keep C-speed construction.
     for tag, mat in (
@@ -2234,7 +2526,8 @@ def test_legacy_file_backed_stock_snapshot_without_frozen_baseline_rejected_pre_
         assert rc_h == 0
         jh = json.loads(out_h)
         assert jh['overridden_hardware_fields'] == []
-        assert abs(jh['makespan_us'] - 54.2357) < 0.05
+        assert jh['tm_total_bytes'] == 2 * 15 * 2 * sum(sizes)
+        assert abs(jh['makespan_us'] - 45.0288) < 0.05
 
         # Legacy 1216c1b9-shaped snapshot missing frozen fields (and corrupted bool/NaN variants) must exit 2
         # before touching pre-seeded tm.cm sentinel.
@@ -2481,3 +2774,1478 @@ def test_stock_fabric_snapshot_enforces_gpus_per_server_equality(tmp_path):
             _SCENARIO_PROFILE_REGISTRY.pop(pname, None)
         for ok_name in ok_names:
             _SCENARIO_PROFILE_REGISTRY.pop(ok_name, None)
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('topology', ['rail_ocs', 'rail_ocs3'])
+def test_relative_optical_schedules_use_caller_directory(tmp_path, monkeypatch, capsys, topology):
+    from test_rail_selection import FABRIC_FILES, STATES_EIGHT, one_transfer_on_a_fabric_file
+
+    caller = tmp_path / 'caller with spaces'
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    spec_path, fabric = one_transfer_on_a_fabric_file(Path('.'), topology, STATES_EIGHT, 8, 'sender_gpu')
+    relative_topo = Path('external fabric.topo')
+    fabric.rename(relative_topo)
+    spec = json.loads(spec_path.read_text())
+    spec['topology'][FABRIC_FILES[topology][0]] = str(relative_topo)
+    rc, out, stdout, stderr = _run_cli(spec, [], Path('.'), 'optical replay', capsys)
+    assert rc == 0, stderr
+    result = json.loads(stdout)
+    assert result['finished_flows'] == result['expected_flows'] == 1
+    assert (out / 'idmap.txt').stat().st_size > 0
+    assert not Path('idmap.txt').exists()
+
+
+@pytest.fixture
+def custom_binding_profile():
+    name = 'test_custom_effective_binding'
+    register_scenario_profile(name, scenario_profile_h200_rail)
+    try:
+        yield name
+    finally:
+        _SCENARIO_PROFILE_REGISTRY.pop(name)
+
+
+@pytest.fixture
+def custom_binding_spec(custom_binding_profile):
+    def export(kind, payload=8192, servers=4, **fields):
+        src = data(payload, servers * 8, servers, custom_binding_profile, kind=kind, **fields)
+        if fields.get('exclude_intra_server') is False:
+            src['intra_server'] = {'model': 'legacy_fabric'}
+        return Scenario.from_dict(src).to_runner_spec()
+    return export
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind,payload', [('allgather', 8192), ('allgather', [8192, 24]),
+                                          ('reducescatter', [8192]), ('p2p', 8192)])
+def test_custom_profile_equal_bindings_replay_identically(custom_binding_spec, kind, payload, tmp_path, capsys):
+    fields = {'p2p_dst_index': 8} if kind == 'p2p' else {'participant_ranks': [0, 8]}
+    spec = custom_binding_spec(kind, payload, exclude_intra_server=False, **fields)
+    # Exercise inferred/default values as well as explicit values from the export.
+    spec['job'].pop('servers')
+    spec['collective'].pop('exclude_intra_server')
+    extra = (['--p2p-dst-index', '8', '--p2p-direction', 'forward'] if kind == 'p2p' else
+             ['--participant-ranks', '0,8', '--nchannels', '16', f'--{kind}-model', 'nccl_ring'])
+    flags = ['--servers', '4', '--gpus-per-server', '8', '--domain-dims', 'ep', '--placement-order', ' ep ',
+             '--no-exclude-intra-server', *extra]
+    results = []
+    for label, cli in [('saved', []), ('repeated', flags)]:
+        rc, out, stdout, stderr = _run_cli(spec, cli, tmp_path, label, capsys)
+        assert rc == 0, stderr
+        payload_out = json.loads(stdout)
+        assert payload_out['finished_flows'] == payload_out['expected_flows'] > 0
+        results.append(((out / 'tm.cm').read_bytes(), {k: v for k, v in payload_out.items()
+                                                       if k not in ('out_dir', 'out_log', 'err_log')}))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize('kind,fields,flags', [
+    ('p2p', {'p2p_dst_index': 8}, ['--p2p-dst-index', '16']),
+    ('p2p', {}, ['--p2p-src-index', '2']), ('p2p', {}, ['--p2p-direction', 'bidir']),
+    ('allgather', {'exclude_intra_server': False}, ['--exclude-intra-server']),
+    ('allgather', {}, ['--no-exclude-intra-server']), ('allgather', {}, ['--nchannels', '8']),
+    ('allreduce', {'use_triggers': False}, ['--use-triggers']), ('allreduce', {}, ['--no-use-triggers']),
+    ('allreduce', {}, ['--nchannels', '8']), ('allreduce', {}, ['--allreduce-model', 'ring_steps']),
+    ('reducescatter', {}, ['--reducescatter-model', 'ring_steps']),
+    ('alltoall', {}, ['--alltoall-channels', '1']), ('alltoall', {}, ['--alltoall-chunk-bytes', '512']),
+    ('alltoall', {}, ['--alltoall-chunk-inflight-per-peer', '4']),
+])
+def test_custom_profile_binding_changes_fail_before_output(custom_binding_spec, kind, fields, flags, tmp_path, capsys):
+    spec = custom_binding_spec(kind, **fields)
+    rc, out, _, stderr = _run_cli(spec, flags, tmp_path, 'changed', capsys)
+    assert rc == 2 and 'process-local' in stderr and not out.exists()
+
+
+@pytest.mark.parametrize('meta', ['custom', 'legacy', 'anonymous'])
+def test_metadata_guard_scans_hardware_only_for_hardware_flags(custom_binding_spec, tmp_path, meta):
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    from test_rail_selection import STATES_EIGHT, one_transfer_on_a_fabric_file
+
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, 'rail3', STATES_EIGHT, 8, 'sender_gpu')
+    spec = custom_binding_spec('allgather', servers=2, participant_ranks=[0, 8])
+    spec['topology'].update(type='rail3', rail3_topo_file=str(fabric))
+    spec['collective']['ring_tuning_record'] = {'LL': [1, 400], 'LL128': [0, 0], 'Simple': [1, 200]}
+    if meta == 'legacy':
+        spec.pop('scenario_profile')
+    elif meta == 'anonymous':
+        spec['scenario_profile'] = None
+    parser = runner._runner_parser()
+    for cli in ([], ['--reducescatter-model', 'hierarchical'], ['--mtu', '1500', '--q', '32']):
+        args = parser.parse_args(cli)
+        flags = {key for key in runner._TRACKED_CLI_FLAGS if getattr(args, key) is not None}
+        runner._merge_spec_into_args(args, spec)
+        runner._normalize_runner_binding(args, spec, cli_nchannels=None)
+        conflict = meta != 'custom' and 'mtu' in flags
+        expected = pytest.raises(ValueError, match='scenario_profile') if conflict else nullcontext()
+        with patch.object(runner, '_resolve_effective_runner_hardware', wraps=runner._resolve_effective_runner_hardware) as hw, \
+             patch.object(runner, '_read_fabric_file_settings', wraps=runner._read_fabric_file_settings) as read, expected:
+            runner._resolve_runner_group_profile(args, spec, parser=parser, cli_flags=flags, cli_nvlink_bw_GBps=None,
+                                                 cwnd_was_derived=False, paths_was_derived=False, rail_ocs_gen=None)
+        assert hw.call_count == read.call_count == int(conflict)
+
+
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+@pytest.mark.parametrize('payload', [8192, [8192]], ids=['scalar', 'singleton'])
+@pytest.mark.parametrize('bad', [16.5, True, False, 0.0, -1])
+def test_scalar_ring_channels_require_exact_positive_integer(tmp_path, capsys, kind, payload, bad):
+    src = data(payload, kind=kind)
+    spec = Scenario.from_dict(src).to_runner_spec()
+    src['collective']['nchannels'] = spec['collective']['nchannels'] = bad
+    with pytest.raises(ValueError, match='collective.nchannels'):
+        Scenario.from_dict(src)
+    rc, out, _, err = _run_cli(spec, [], tmp_path, 'bad_channels', capsys)
+    assert rc == 2 and 'collective.nchannels' in err and not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind,payload', [('allgather', 8192), ('reducescatter', [8192])])
+def test_unset_scalar_ring_channels_default_to_one(tmp_path, capsys, kind, payload):
+    spec = Scenario.from_dict(data(payload, kind=kind, participant_ranks=[0, 8])).to_runner_spec()
+    spec['collective'].pop('nchannels')
+    matrices = []
+    for channels in ('0', '1'):
+        rc, out, stdout, err = _run_cli(spec, ['--nchannels', channels], tmp_path, channels, capsys)
+        assert rc == 0, err
+        result = json.loads(stdout)
+        assert result['finished_flows'] == result['expected_flows'] == 2
+        matrices.append((out / 'tm.cm').read_bytes())
+    assert matrices[0] == matrices[1]
+
+
+@pytest.mark.parametrize('section,field', [('job', 'servers'), ('parallel', 'cp'), ('parallel', 'dp'), ('parallel', 'ep')])
+@pytest.mark.parametrize('bad', [False, 0.0])
+def test_non_integer_zero_is_not_a_missing_job_dimension(tmp_path, capsys, section, field, bad):
+    spec = Scenario.from_dict(data(8192)).to_runner_spec()
+    spec[section][field] = bad
+    rc, out, _, err = _run_cli(spec, [], tmp_path, 'bad_dimension', capsys)
+    assert rc == 2 and f'{section}.{field} must be a positive integer' in err and not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+@pytest.mark.parametrize('model,servers', [('ring_steps', 2), ('hierarchical_ring', 4)])
+def test_custom_triggered_ring_binding(custom_binding_spec, kind, model, servers, tmp_path, capsys):
+    spec = custom_binding_spec(kind, servers=servers, use_triggers=True, **{f'{kind}_model': model})
+    rc, out, stdout, err = _run_cli(spec, ['--use-triggers'], tmp_path, 'equal', capsys)
+    assert rc == 0, err
+    result = json.loads(stdout)
+    assert result['finished_flows'] == result['expected_flows'] > 0
+    assert ' barrier count ' in (out / 'tm.cm').read_text()
+    rc, out, _, err = _run_cli(spec, ['--no-use-triggers'], tmp_path, 'changed', capsys)
+    assert rc == 2 and 'use_triggers' in err and not out.exists()
+
+
+@pytest.fixture
+def hierarchical_dp_spec(custom_binding_profile):
+    def export(kind, ranks=None):
+        src = data(8192, 16, 2, custom_binding_profile, kind=kind, domain_dims=['DP'],
+                   placement_order=['TP', 'DP'], participant_ranks=ranks, use_triggers=True,
+                   exclude_intra_server=False, **{f'{kind}_model': 'hierarchical'})
+        src.update(parallelism={'tp': 8, 'dp': 2}, intra_server={'model': 'legacy_fabric'})
+        return Scenario.from_dict(src).to_runner_spec()
+    return export
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+def test_plain_hierarchical_builds_layout_once(kind, tmp_path, capsys):
+    from unittest.mock import patch
+
+    src = data(8192, n=4, profile=None, kind=kind, **{f'{kind}_model': 'hierarchical'})
+    spec = Scenario.from_dict(src).to_runner_spec()
+    with patch.object(runner, '_build_layout', wraps=runner._build_layout) as layout:
+        rc, _, stdout, err = _run_cli(spec, [], tmp_path, 'plain', capsys)
+    assert rc == 0, err
+    result = json.loads(stdout)
+    assert result['finished_flows'] == result['expected_flows'] == 4
+    assert layout.call_count == 1
+
+
+def _hierarchical_spec(kind, topology):
+    return {
+        'job': {'nodes': 16, 'servers': 2, 'gpus_per_server': 8},
+        'parallel': {'tp': 8, 'dp': 2},
+        'collective': {'type': kind, f'{kind}_model': 'hierarchical', 'tensor_bytes': 8192,
+                       'domain_dims': ['DP'], 'placement_order': ['TP', 'DP']},
+        'topology': {'type': topology, 'spines': 8, 'servers_per_tor': 2},
+        'sim': {'end_us': 100},
+    }
+
+
+def _run_saved_spec(spec_path, out):
+    return subprocess.run([sys.executable, str(REPO / 'htsim_runner.py'), '--spec', str(spec_path),
+                           '--out-dir', str(out), '--no-build', '--no-print-args', '--stop-on-finished'],
+                          cwd=spec_path.parent, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+def test_saved_rail_ocs_idmap_collision_and_replay(tmp_path):
+    out = tmp_path / 'run_dir'
+    out.mkdir()
+    schedule = tmp_path / 'rail.schedule'
+    runner.generate_rail_ocs_schedule(schedule, tors=8, planes=8, pairs=[(0, 1), (2, 3), (4, 5), (6, 7)])
+    fabric_bytes = (f'Type RailOCS\nServers 2\nGpusPerServer 8\nPlanes 8\nLinkSpeedGbps 400\n'
+                    f'SlotUs 5\nScheduleFile {schedule}\n').encode()
+    idmap = out / 'idmap.txt'
+    idmap.write_bytes(fabric_bytes)
+    alias = tmp_path / 'alias.topo'
+    alias.symlink_to(idmap)
+    spec = _hierarchical_spec('allgather', 'rail_ocs')
+    spec_path = tmp_path / 'spec.json'
+    for fabric in (idmap, alias):
+        spec['topology']['ocs_topo_file'] = str(fabric)
+        spec_path.write_text(json.dumps(spec))
+        result = _run_saved_spec(spec_path, out)
+        assert result.returncode == 2, result.stderr
+        assert 'Error:' in result.stderr and 'Traceback' not in result.stderr
+        assert 'ocs_topo_file' in result.stderr and str(fabric) in result.stderr and str(idmap) in result.stderr
+        assert idmap.read_bytes() == fabric_bytes
+        assert not (out / 'tm.cm').exists() and not (out / 'run.out').exists()
+
+    fabric = idmap.rename(out / 'fabric.txt')
+    spec['topology']['ocs_topo_file'] = str(fabric)
+    spec_path.write_text(json.dumps(spec))
+    for previous_map in (None, b'old unrelated map\n'):
+        if previous_map is not None:
+            idmap.write_bytes(previous_map)
+        result = _run_saved_spec(spec_path, out)
+        assert result.returncode == 0, result.stderr
+        counts = json.loads(result.stdout)
+        assert counts['finished_flows'] == counts['expected_flows'] == 16
+        assert fabric.read_bytes() == fabric_bytes
+        assert idmap.stat().st_size > 0 and idmap.read_bytes() != previous_map
+
+
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+@pytest.mark.parametrize('topology', [
+    'rail', pytest.param('rail_ocs', marks=pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')),
+])
+@pytest.mark.parametrize('servers,tp,dp,error', [
+    (3, 8, 2, 'nodes(16) must equal servers(3)*gpus_per_server(8)'),
+    (2, 16, 1, 'require gpus_per_server % tp == 0'),
+], ids=['server-count', 'tp-packing'])
+def test_invalid_hierarchical_layout_preserves_output(kind, topology, servers, tp, dp, error, tmp_path):
+    spec = _hierarchical_spec(kind, topology)
+    spec_path, out = tmp_path / 'spec.json', tmp_path / 'out'
+
+    def replay():
+        spec_path.write_text(json.dumps(spec))
+        return _run_saved_spec(spec_path, out)
+
+    before = {}
+    if topology == 'rail_ocs':
+        spec['topology']['rail_ocs'] = {'generate': True, 'schedule': {'pairs': [[0, 1], [2, 3], [4, 5], [6, 7]]}}
+        valid = replay()
+        assert valid.returncode == 0, valid.stderr
+        result = json.loads(valid.stdout)
+        assert result['finished_flows'] == result['expected_flows'] > 0
+        before = {name: (out / name).read_bytes() for name in ('rail_ocs.topo', 'rail_ocs.schedule', 'tm.cm', 'run.out')}
+
+    spec['job']['servers'] = servers
+    spec['parallel'].update(tp=tp, dp=dp)
+    invalid = replay()
+    assert invalid.returncode == 2, invalid.stderr
+    assert f'Error: {error}' in invalid.stderr and 'Traceback' not in invalid.stderr
+    if topology == 'rail_ocs':
+        for name, content in before.items():
+            assert (out / name).read_bytes() == content, name
+    else:
+        assert not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+@pytest.mark.parametrize('ranks,flag,flows,barriers,us', [
+    ([0, 1, 2, 3], '--use-triggers', 12, 2, 30.2374),  # local override of the DP domain
+    (None, '--no-use-triggers', 16, 0, 2.7712),         # eight cross-server DP groups
+])
+def test_hierarchical_trigger_replay(hierarchical_dp_spec, kind, ranks, flag, flows, barriers, us, tmp_path, capsys):
+    spec = hierarchical_dp_spec(kind, ranks)
+    matrices = []
+    for label, flags in [('saved', []), ('replay', [flag])]:
+        rc, out, stdout, err = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 0, err
+        result = json.loads(stdout)
+        assert result['finished_flows'] == result['expected_flows'] == flows
+        assert result['makespan_us'] == us
+        matrix = (out / 'tm.cm').read_bytes()
+        assert matrix.count(b' barrier count ') == barriers
+        matrices.append(matrix)
+    assert matrices[0] == matrices[1]
+
+
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+@pytest.mark.parametrize('profile', ['custom', 'legacy', 'anonymous'])
+def test_local_hierarchical_trigger_override_rejected(hierarchical_dp_spec, kind, profile, tmp_path, capsys):
+    spec = hierarchical_dp_spec(kind, [0, 1, 2, 3])
+    if profile != 'custom':
+        spec.pop('scenario_profile')
+        if profile == 'anonymous':
+            spec['scenario_profile'] = None
+        spec['collective']['overridden_hardware_fields'] = ['network.mtu']
+    rc, out, _, err = _run_cli(spec, ['--no-use-triggers'], tmp_path, 'changed', capsys)
+    assert rc == 2 and 'use_triggers' in err and not out.exists()
+
+
+@pytest.fixture
+def custom_step_spec(custom_binding_profile):
+    from test_grouped_plan_input import scenario, workload
+
+    def export(phase, model='nccl_ring', channels=11):
+        sc = scenario(workload(phase=phase))
+        selector = 'allgather_model' if phase == 'dispatch' else 'reducescatter_model'
+        collective = replace(sc.collective, nchannels=channels, **{selector: model})
+        return replace(sc, collective=collective, scenario_profile=custom_binding_profile).to_runner_spec()
+    return export
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('phase,active,inactive,flows', [('dispatch', 'allgather', 'reducescatter', 656),
+                                                       ('combine', 'reducescatter', 'allgather', 176)])
+def test_custom_frozen_step_bindings(custom_step_spec, phase, active, inactive, flows, tmp_path, capsys):
+    spec = custom_step_spec(phase)
+    active_flag, inactive_flag = f'--{active}-model', f'--{inactive}-model'
+    results = []
+    for label, flags in [('saved', []), ('equal', [active_flag, 'nccl_ring', '--nchannels', '11', '--use-triggers']),
+                         ('inactive', [inactive_flag, 'ring_steps']), ('inherit', ['--nchannels', '0'])]:
+        rc, out, stdout, err = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 0, err
+        result = json.loads(stdout)
+        assert result['finished_flows'] == result['expected_flows'] == flows
+        results.append(((out / 'tm.cm').read_bytes(), result['makespan_us']))
+    assert all(r == results[0] for r in results)
+    for field, flags in [('nchannels', ['--nchannels', '1']), (active + '_model', [active_flag, 'ring_steps']),
+                         ('use_triggers', ['--no-use-triggers'])]:
+        rc, out, _, err = _run_cli(spec, flags, tmp_path, field, capsys)
+        assert rc == 2 and field in err and not out.exists()
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(spec, ['--nchannels', '1.5'], tmp_path, 'fractional', capsys)
+    assert exc.value.code == 2 and not (tmp_path / 'out_fractional').exists()
+
+
+@pytest.mark.parametrize('phase', ['dispatch', 'combine'])
+@pytest.mark.parametrize('model,custom', [('nccl_ring', True), ('ring_steps', True), ('ring_steps', False)])
+@pytest.mark.parametrize('saved,override', [(11.5, '11'), (True, '1'), (0.0, '1')])
+def test_frozen_step_rejects_invalid_saved_channels(custom_step_spec, phase, model, custom, saved, override,
+                                                    tmp_path, capsys):
+    spec = custom_step_spec(phase, model)
+    if not custom:
+        spec.pop('scenario_profile')
+    spec['collective']['nchannels'] = saved
+    for label, flags in [('saved', []), ('override', ['--nchannels', override])]:
+        rc, out, _, err = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 2 and 'collective.nchannels must be a positive integer' in err and not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('phase,flows', [('dispatch', 64), ('combine', 16)])
+def test_frozen_step_one_channel_schedule(custom_step_spec, phase, flows, tmp_path, capsys):
+    steps = custom_step_spec(phase, 'ring_steps')
+    rc, out, _, err = _run_cli(steps, ['--nchannels', '-1'], tmp_path, 'negative', capsys)
+    assert rc == 2 and 'collective.nchannels' in err and not out.exists()
+
+    def schedule(spec, flags, label):
+        rc, out, stdout, err = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 0, err
+        result = json.loads(stdout)
+        assert result['finished_flows'] == result['expected_flows'] == flows
+        return (out / 'tm.cm').read_bytes(), result['makespan_us']
+
+    assert schedule(steps, [], 'saved') == schedule(steps, ['--nchannels', '7'], 'inactive')
+    nccl = custom_step_spec(phase, channels=1)
+    one = schedule(nccl, [], 'one')
+    nccl['collective']['nchannels'] = 0
+    assert schedule(nccl, ['--nchannels', '0'], 'zero') == one
+
+
+@pytest.mark.parametrize('meta', ['legacy', 'anonymous'])
+@pytest.mark.parametrize('flags', [['--use-triggers'], ['--allgather-model', 'ring_steps'], ['--nchannels', '11']])
+def test_step_metadata_guards_active_flags_without_profile(meta, flags, tmp_path, capsys):
+    from test_grouped_plan_input import scenario, workload
+
+    spec = scenario(workload(phase='dispatch')).to_runner_spec()
+    spec['collective']['allgather_model'] = 'ring_steps'  # channels are inactive but still guarded for unbound metadata
+    if meta == 'anonymous':
+        spec['scenario_profile'] = None
+    # Explicit override metadata is enough to protect an exported non-ring binding.
+    spec['collective']['overridden_hardware_fields'] = ['network.mtu']
+    rc, out, _, err = _run_cli(spec, flags, tmp_path, 'guard', capsys)
+    assert rc == 2 and 'cannot resolve CLI override' in err and not out.exists()
+
+
+@pytest.fixture
+def one_flow_network_spec():
+    src = data(8192, profile=None, kind='p2p', p2p_dst_index=8)
+    src['topology'] = {'kind': 'rail', 'servers_per_tor': 2}
+    spec = Scenario.from_dict(src).to_runner_spec()
+    spec['sim']['end_us'] = 100
+    return spec
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file descriptors')
+@pytest.mark.parametrize('stdout,stderr,invalid', [
+    ('spec-link', None, ''), ('matrix', None, ''), (None, 'spec', 'syntax'),
+    ('spec', 'stdout', ''), ('spec', 'matrix', ''), (None, 'matrix', 'network'),
+    ('spec-link', 'diagnostic', 'syntax'), (None, 'matrix', 'topology'),
+])
+def test_runner_rejects_redirected_files(tmp_path, one_flow_network_spec, stdout, stderr, invalid):
+    out = tmp_path / 'out'
+    out.mkdir()
+    # Take out_dir only from the spec, including when both streams alias different files.
+    one_flow_network_spec['runner']['out_dir'] = str(out)
+    if invalid == 'network':
+        one_flow_network_spec['network']['mtu'] = -1
+    elif invalid == 'topology':
+        one_flow_network_spec['topology'] = {'type': 'fattree', 'oversub': 'invalid'}
+    original = b'{' if invalid == 'syntax' else json.dumps(one_flow_network_spec).encode()
+    paths = {'spec': tmp_path / 'spec.json', 'spec-link': tmp_path / 'alias', 'matrix': out / 'tm.cm',
+             'diagnostic': tmp_path / 'diagnostic.log'}
+    paths['spec'].write_bytes(original)
+    os.link(paths['spec'], paths['spec-link'])
+    paths['matrix'].write_bytes(b'previous matrix\n')
+    with ExitStack() as stack:
+        def sink(name):
+            if name == 'stdout':
+                return subprocess.STDOUT
+            return stack.enter_context(paths[name].open('ab')) if name else subprocess.PIPE
+        proc = subprocess.run([sys.executable, '-B', REPO / 'htsim_runner.py', '--spec', paths['spec'], '--no-build'],
+                              cwd=tmp_path, stdout=sink(stdout), stderr=sink(stderr))
+    assert proc.returncode == 2
+    diagnostic = paths['diagnostic'].read_bytes() if stderr == 'diagnostic' else (proc.stderr or proc.stdout or b'')
+    if not stdout or not stderr or stderr == 'diagnostic':
+        assert b'Error:' in diagnostic and (b'stdout' if stdout else b'stderr') in diagnostic
+    assert paths['spec'].read_bytes() == original
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {'tm.cm': b'previous matrix\n'}
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file descriptors')
+def test_runner_checks_both_streams_against_topology_paths(tmp_path, one_flow_network_spec):
+    fabric, reach = tmp_path / 'fabric', tmp_path / 'reach'
+    fabric.write_bytes(b'previous topology\n')
+    reach.write_bytes(b'previous reachability\n')
+    spec = tmp_path / 'spec.json'
+    one_flow_network_spec['topology'] = {'type': 'rail_ocs3', 'ocs3_topo_file': str(fabric)}
+    one_flow_network_spec['runner']['ocs3_dump_reach_file'] = str(reach)
+    spec.write_text(json.dumps(one_flow_network_spec))
+    out = tmp_path / 'out'
+    with fabric.open('ab') as stdout, reach.open('ab') as stderr:
+        proc = subprocess.run([sys.executable, '-B', REPO / 'htsim_runner.py', '--spec', spec, '--out-dir', out],
+                              cwd=tmp_path, stdout=stdout, stderr=stderr)
+    assert proc.returncode == 2 and not out.exists()
+    assert fabric.read_bytes() == b'previous topology\n' and reach.read_bytes() == b'previous reachability\n'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX file descriptors')
+@pytest.mark.parametrize('dest', ['reach', 'agg', 'pipe'])
+def test_runner_protects_topology_paths_on_invalid_fattree_dim(tmp_path, one_flow_network_spec, dest):
+    agg_schedule = tmp_path / 'agg.schedule'
+    fabric = tmp_path / 'fabric.topo'
+    reach = tmp_path / 'reach'
+    agg_orig = b'previous agg schedule\n'
+    fabric_orig = f'AggOcsScheduleFile {agg_schedule}\n'.encode()
+    reach_orig = b'previous reachability\n'
+    agg_schedule.write_bytes(agg_orig)
+    fabric.write_bytes(fabric_orig)
+    reach.write_bytes(reach_orig)
+    spec = tmp_path / 'spec.json'
+    one_flow_network_spec['topology'] = {'type': 'rail_ocs3', 'ocs3_topo_file': str(fabric), 'podsize': 8.0}
+    one_flow_network_spec['runner']['ocs3_dump_reach_file'] = str(reach)
+    spec_orig = json.dumps(one_flow_network_spec).encode()
+    spec.write_bytes(spec_orig)
+    out = tmp_path / 'out'
+    target = {'reach': reach, 'agg': agg_schedule}.get(dest)
+    with ExitStack() as stack:
+        stderr = stack.enter_context(target.open('ab')) if target is not None else subprocess.PIPE
+        proc = subprocess.run([sys.executable, '-B', REPO / 'htsim_runner.py', '--spec', spec, '--out-dir', out],
+                              cwd=tmp_path, stdout=subprocess.PIPE, stderr=stderr)
+    assert proc.returncode == 2 and not out.exists()
+    if target is not None:
+        assert b'Error:' in proc.stdout and b'stderr' in proc.stdout
+    else:
+        assert proc.stdout == b'' and b'Error: topology.podsize must be a non-negative integer, got 8.0.' in proc.stderr
+    assert agg_schedule.read_bytes() == agg_orig and fabric.read_bytes() == fabric_orig
+    assert reach.read_bytes() == reach_orig and spec.read_bytes() == spec_orig
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('to_file', [False, True], ids=['pipe', 'regular-file'])
+def test_runner_distinct_result_destination(tmp_path, one_flow_network_spec, to_file):
+    path, out = tmp_path / 'spec.json', tmp_path / 'out'
+    original = json.dumps(one_flow_network_spec).encode()
+    path.write_bytes(original)
+    result = tmp_path / 'result.json'
+    with ExitStack() as stack:
+        stdout = stack.enter_context(result.open('ab')) if to_file else subprocess.PIPE
+        proc = subprocess.run([sys.executable, '-B', REPO / 'htsim_runner.py', '--spec', path, '--out-dir', out,
+                               '--no-build', '--stop-on-finished'], cwd=tmp_path, stdout=stdout, stderr=subprocess.PIPE)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(result.read_bytes() if to_file else proc.stdout)
+    assert (payload['expected_flows'], payload['finished_flows'], payload['makespan_us']) == (1, 1, 2.7712)
+    assert path.read_bytes() == original
+    assert (out / 'tm.cm').read_bytes() == b'Nodes 16\nConnections 1\nTriggers 0\n0->8 id 1 start 0 size 8192\n'
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('field', ['linkspeed_mbps', 'mtu', 'q', 'cwnd'])
+@pytest.mark.parametrize('sentinel', [0.0, False])
+def test_saved_network_zero_uses_defaults(one_flow_network_spec, field, sentinel, tmp_path, capsys):
+    spec = one_flow_network_spec
+    spec['network'][field] = sentinel
+    rc, _, stdout, err = _run_cli(spec, [], tmp_path, 'defaulted', capsys)
+    assert rc == 0, err
+    result = json.loads(stdout)
+    assert [result[k] for k in ('linkspeed_mbps', 'mtu_bytes', 'q_pkts', 'cwnd_pkts')] == [400000, 9216, 64, 64]
+    assert result['finished_flows'] == result['expected_flows'] == 1
+    assert result['makespan_us'] == 2.7712
+
+
+@pytest.mark.parametrize('field', ['linkspeed_mbps', 'mtu', 'q', 'cwnd'])
+@pytest.mark.parametrize('source,value', [('cli', 0), ('cli', -1), ('spec', -1), ('spec', 1.5),
+                                         ('spec', True), ('spec', 'invalid')])
+def test_invalid_network_count_fails_before_output(one_flow_network_spec, source, field, value, tmp_path, capsys):
+    spec = one_flow_network_spec
+    flags = []
+    if source == 'cli':
+        flags = ['--' + field.replace('_', '-'), str(value)]
+    else:
+        spec['network'][field] = value
+    rc, out, _, err = _run_cli(spec, flags, tmp_path, 'invalid', capsys)
+    assert rc == 2 and f'network.{field} must be a positive integer' in err and not out.exists()
+
+
+@pytest.mark.parametrize('source', ['cli', 'spec'])
+@pytest.mark.parametrize('values,us,error_field', [
+    ({'mtu': 65471}, 5.0214, None),
+    ({'mtu': 65472}, None, 'mtu'),
+    ({'mtu': 32768, 'cwnd': 131071}, 3.71328, None),
+    ({'mtu': 32768, 'cwnd': 131072}, None, 'cwnd * network.mtu'),
+    ({'mtu': 32768, 'linkspeed_mbps': 819_200_000}, None, 'cwnd * network.mtu'),  # derived cwnd = 131072
+    ({'q': 1 << 31}, None, 'q'),
+    ({'cwnd': 1 << 31, 'mtu': 1}, None, 'cwnd'),
+    ({'linkspeed_mbps': 18_446_744_073_710, 'cwnd': 8}, None, 'linkspeed_mbps'),
+    ({'mtu': 0}, None, 'mtu'),
+])
+def test_native_network_limits(one_flow_network_spec, source, values, us, error_field, tmp_path, capsys):
+    if us is not None and not runner.HTSIM_BIN.is_file():
+        pytest.skip('needs htsim_ndp')
+    spec = one_flow_network_spec
+    spec['network'].pop('cwnd')  # exercise derivation whenever no explicit window is supplied
+    flags = []
+    if source == 'cli':
+        for field, value in values.items():
+            flags.extend(['--' + field.replace('_', '-'), str(value)])
+    else:
+        spec['network'].update(values)
+    rc, out, stdout, err = _run_cli(spec, flags, tmp_path, 'boundary', capsys)
+    if error_field is not None:
+        assert rc == 2 and f'network.{error_field}' in err and not out.exists()
+        if error_field == 'mtu':
+            assert f"Invalid -mtu '{values['mtu']}': NDP payload" in err
+            assert 'network.mtu must be a positive integer' in err
+    else:
+        assert rc == 0, err
+        result = json.loads(stdout)
+        assert result['finished_flows'] == result['expected_flows'] == 1
+        assert result['makespan_us'] == us
+
+
+@pytest.mark.parametrize(('topology', 'key', 'schedule'), [
+    ('rail_ocs', 'ScheduleFile', 'rail'), ('rail_ocs3', 'AggOcsScheduleFile', 'agg'),
+    ('rail_ocs3', 'CoreOcsScheduleFile', 'core'),
+])
+@pytest.mark.parametrize('dest', ['idmap.txt', 'run'])
+def test_saved_optical_schedule_alias_preserves_every_output(tmp_path, monkeypatch, topology, key, schedule, dest):
+    from test_all_to_allv import RAIL_RUN
+    from test_rail_selection import FABRIC_FILES, STATES_EIGHT, one_transfer_on_a_fabric_file
+
+    monkeypatch.chdir(tmp_path)
+    spec_path, fabric = one_transfer_on_a_fabric_file(tmp_path, topology, STATES_EIGHT, 8, 'sender_gpu')
+    out = tmp_path / 'out'
+    out.mkdir()
+    originals = {name: f'previous {name}\n'.encode() for name in ['tm.cm', 'run.out', 'run.err', 'idmap.txt', 'run']}
+    originals[dest] = (tmp_path / f'{schedule}.schedule').read_bytes()
+    for name, data in originals.items():
+        (out / name).write_bytes(data)
+    os.link(out / dest, 'schedule.alias')
+    # The last active key wins; the alias exists only in the caller's cwd.
+    subdir = tmp_path / 'config'
+    subdir.mkdir()
+    fabric = fabric.rename(subdir / 'optical.topo')
+    with fabric.open('ab') as config:
+        config.write(f'{key} schedule.alias unused\n {key} ignored\n#{key} ignored\n'.encode())
+    field = FABRIC_FILES[topology][0]
+    spec = json.loads(spec_path.read_text())
+    spec['topology'][field] = str(fabric)
+    spec_path.write_text(json.dumps(spec))
+    cli = _run_saved_spec(spec_path, out)
+    assert cli.returncode == 2 and 'Traceback' not in cli.stderr, cli.stderr
+    assert key in cli.stderr and 'schedule.alias' in cli.stderr and str(out / dest) in cli.stderr
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == originals
+
+    options = dict(RAIL_RUN, topology=topology, **{field: str(fabric)})
+    with pytest.raises(ValueError, match=key) as error:
+        runner.run_htsim(out, collective_spec=runner.CollectiveSpec('p2p', ('EP',), ('EP',), False),
+                         nodes=16, servers=2, gpus_per_server=8, tp=1, cp=1, dp=1, ep=16,
+                         tensor_bytes=2048, seed=0, **options)
+    assert 'schedule.alias' in str(error.value) and str(out / dest) in str(error.value)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == originals
+
+
+def test_file_schedule_reader_uses_native_bytes_and_bounded_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, '_READ_CHUNK_BYTES', 7)
+    fabric = tmp_path / 'supplied.topo'
+    fabric.write_bytes(b'ScheduleFile ignored\n Space ignored\n\n#' + b'x' * 1000 + b'\n'
+                       + b'ScheduleFile\tignored x\nScheduleFile ./path-\xff-with-tabs\tand-cr\r tail')
+    assert runner._read_fabric_schedule_paths('rail_ocs', str(fabric)) == [
+        ('RailOCS ScheduleFile', os.fsdecode(b'./path-\xff-with-tabs\tand-cr\r'))]
+    assert runner._read_fabric_schedule_paths('rail_ocs', str(tmp_path)) == []
+    assert runner._read_fabric_schedule_paths('rail_ocs', str(tmp_path / 'missing')) == []
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+def test_generated_optical_fabric_ignores_file_mode_schedule(tmp_path):
+    out = tmp_path / 'out'
+    out.mkdir()
+    ignored = tmp_path / 'ignored.topo'
+    idmap = out / 'idmap.txt'
+    idmap.write_text('previous map')
+    ignored.write_text(f'ScheduleFile {idmap}\n')
+    spec = _hierarchical_spec('allgather', 'rail_ocs')
+    spec['topology'].update(ocs_topo_file=str(ignored), rail_ocs={
+        'generate': True, 'schedule': {'pairs': [(0, 1), (2, 3), (4, 5), (6, 7)]}})
+    path = tmp_path / 'spec.json'
+    path.write_text(json.dumps(spec))
+    result = _run_saved_spec(path, out)
+    assert result.returncode == 0, result.stderr
+    counts = json.loads(result.stdout)
+    assert counts['finished_flows'] == counts['expected_flows'] == 16
+    assert (out / 'rail_ocs.schedule').is_file() and idmap.read_text() != 'previous map'
+
+
+def test_runner_reach_output_collision_precedes_build_and_directory_creation(tmp_path, monkeypatch, capsys):
+    from test_rail_selection import STATES_EIGHT, one_transfer_on_a_fabric_file
+    path, _ = one_transfer_on_a_fabric_file(tmp_path, 'rail_ocs3', STATES_EIGHT, 8, 'sender_gpu')
+    out = tmp_path / 'fresh'
+    monkeypatch.setattr(runner, '_build_htsim_if_needed', lambda *_: pytest.fail('preflight must precede build'))
+    assert runner.main(['--spec', str(path), '--out-dir', str(out), '--build', '--ocs3-dump-reach-file',
+                        str(out / 'run.out')]) == 2
+    assert str(out / 'run.out') in capsys.readouterr().err and not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='needs htsim_ndp')
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+def test_custom_singleton_equal_scalar_override_preserves_matrix_and_price(custom_binding_spec, kind, tmp_path, capsys):
+    spec = custom_binding_spec(kind, [8192], servers=2, participant_ranks=[0, 8])
+    matrices = []
+    for label, flags in [('saved', []), ('equal', ['--tensor-bytes', '8192'])]:
+        rc, out, stdout, stderr = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 0, stderr
+        result = json.loads(stdout)
+        assert (result['finished_flows'], result['expected_flows'], result['makespan_us']) == (32, 32, 5.55648)
+        matrices.append((out / 'tm.cm').read_bytes())
+    assert matrices[0] == matrices[1]
+    rc, out, _, stderr = _run_cli(spec, ['--tensor-bytes', '8193'], tmp_path, 'unequal', capsys)
+    assert rc == 2 and 'tensor_bytes' in stderr and not out.exists()
+    if kind == 'allgather':
+        multi = custom_binding_spec(kind, [8192, 8192], servers=2, participant_ranks=[0, 8])
+        rc, out, _, stderr = _run_cli(multi, ['--tensor-bytes', '8192'], tmp_path, 'multi', capsys)
+        assert rc == 2 and 'tensor_bytes' in stderr and not out.exists()
+
+
+@pytest.mark.parametrize('case', ['mixnet-space', 'mixnet-eps-utf8', 'mixnet-ocs-utf8', 'mixnet-map-utf8',
+                                  'rail-nul', 'missing-schedule'])
+def test_cli_and_direct_optical_path_preflight_preserves_inputs_and_outputs(tmp_path, monkeypatch, capsys, case):
+    from test_all_to_allv import RAIL_RUN
+    from test_rail_selection import STATES_EIGHT, one_transfer_on_a_fabric_file
+
+    monkeypatch.chdir(tmp_path)
+    path, fabric = one_transfer_on_a_fabric_file(tmp_path, 'rail_ocs', STATES_EIGHT, 8, 'sender_gpu')
+    config = fabric.read_bytes()
+    spec = json.loads(path.read_text())
+    out = tmp_path / (os.fsdecode(b'out-\xff') if case == 'mixnet-map-utf8' else 'out')
+    out.mkdir()
+    for name in ('run.out', 'run.err', 'run', 'idmap.txt', 'tm.cm', 'ep_group.map', 'mixnet.topo'):
+        if not (name == 'tm.cm' and case == 'missing-schedule'):
+            (out / name).write_bytes(f'previous {name}'.encode())
+    options = dict(RAIL_RUN, mtu=9216, paths=1, seed=1, topology='rail_ocs', ocs_topo_file=str(fabric))
+    if case.startswith('mixnet-'):
+        eps_copy = tmp_path / {'mixnet-space': 'run.err copy', 'mixnet-eps-utf8': os.fsdecode(b'eps-\xff')}.get(case, 'eps')
+        schedule = tmp_path / (os.fsdecode(b'ocs-\xff') if case == 'mixnet-ocs-utf8' else 'rail.schedule')
+        runner.generate_leaf_spine_topo(eps_copy, nodes=4, link_gbps=400, tor_down=2, tor_up=2, spines=2,
+                                        latency_ns=800, switch_latency_ns=800, oversub=1)
+        (out / 'run.err').write_bytes(eps_copy.read_bytes())
+        mix = dict(eps_topo_file=str(eps_copy), ocs_schedule_file=str(schedule), ocs_planes=2,
+                   ocs_link_speed_gbps=400, ocs_queue_pkts=8, ocs_link_latency_ns=50, ocs_switch_latency_ns=0)
+        spec['topology'] = dict(type='mixnet', mixnet=mix)
+        options.update(topology='mixnet', **{'mixnet_' + k: v for k, v in mix.items()})
+        pairs = '0-8 1-9 2-10 3-12 4-11 5-13 6-14 7-15'
+        schedule.write_text(f'slot 0\nplane 0 {pairs}\nplane 1 {pairs}\n')
+        error = 'whitespace' if case == 'mixnet-space' else 'not valid UTF-8'
+    else:
+        spec['collective']['participant_ranks'] = [3, 11]
+        target = b'out/tm.cm' if case == 'missing-schedule' else b'out/run.err\x00ignored'
+        fabric.write_bytes(config + b'ScheduleFile ' + target + b'\n')
+        (out / 'run.err').write_bytes((tmp_path / 'rail.schedule').read_bytes())
+        error = 'would overwrite' if case == 'missing-schedule' else 'NUL'
+    path.write_text(json.dumps(spec))
+
+    def direct():
+        coll = runner.CollectiveSpec('p2p', ('EP',), ('EP',), False,
+                                     participant_ranks=tuple(spec['collective']['participant_ranks']))
+        return runner.run_htsim(out, collective_spec=coll, nodes=16, servers=2, gpus_per_server=8,
+                                tp=1, cp=1, dp=1, ep=16, tensor_bytes=1024, **options)
+
+    args = ['--spec', str(path), '--out-dir', str(out), '--no-build']
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob('*') if p.is_file()}
+    before = snapshot()
+    with monkeypatch.context() as m:
+        m.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+        assert runner.main(args) == 2
+        stderr = capsys.readouterr().err
+        assert error in stderr and 'Error:' in stderr and 'Traceback' not in stderr
+        assert snapshot() == before
+        with pytest.raises(ValueError, match=error):
+            direct()
+        assert snapshot() == before
+
+    if not runner.HTSIM_BIN.is_file():
+        return
+    if case.startswith('mixnet-'):
+        out = tmp_path / 'out'
+        for field, source, clean in [('eps_topo_file', eps_copy, 'eps'), ('ocs_schedule_file', schedule, 'schedule')]:
+            (tmp_path / clean).write_bytes(source.read_bytes())
+            mix[field] = options['mixnet_' + field] = clean
+        args = ['--spec', str(path), '--out-dir', str(out), '--no-build']
+        path.write_text(json.dumps(spec))
+        finish = '2.66064'
+    else:
+        fabric.write_bytes(config)
+        finish = '4.37376'
+    assert runner.main(args) == 0
+    assert json.loads(capsys.readouterr().out)['finished_flows'] == 1
+    assert f'finished at {finish} ' in (out / 'run.out').read_text()
+    assert direct().finished_flows == 1
+    assert f'finished at {finish} ' in (out / 'run.out').read_text()
+
+
+@pytest.mark.parametrize('schedule', ['external path', None])
+def test_generated_rail_ocs_rejects_unrepresentable_schedule_path(tmp_path, capsys, schedule):
+    spec = _hierarchical_spec('allgather', 'rail_ocs')
+    cfg = {'pairs': [(0, 1), (2, 3), (4, 5), (6, 7)]}
+    if schedule:
+        cfg['file'] = str(tmp_path / schedule)
+    spec['topology']['rail_ocs'] = {'generate': True, 'schedule': cfg}
+    path = tmp_path / 'spec.json'
+    path.write_text(json.dumps(spec))
+    out = tmp_path / ('fresh' if schedule else 'space in output')
+    assert runner.main(['--spec', str(path), '--out-dir', str(out)]) == 2
+    assert 'ScheduleFile path contains whitespace' in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize('field', ['spec', 'out_dir', 'rail3_topo_file', 'ocs3_dump_reach_file'])
+def test_nul_in_selected_paths_is_an_input_error_before_build(tmp_path, field, monkeypatch, capsys):
+    from test_rail_selection import STATES_EIGHT, one_transfer_on_a_fabric_file
+    path, _ = one_transfer_on_a_fabric_file(tmp_path, 'rail3' if field == 'rail3_topo_file' else 'rail_ocs3',
+                                             STATES_EIGHT, 8, 'sender_gpu')
+    out = tmp_path / 'fresh'
+    argv = ['--spec', str(path), '--out-dir', str(out), '--build']
+    argv += ['--' + field.replace('_', '-'), str(out) + '\0suffix']
+    monkeypatch.setattr(runner, '_build_htsim_if_needed', lambda *_: pytest.fail('must not build'))
+    assert runner.main(argv) == 2
+    assert 'NUL' in capsys.readouterr().err and not out.exists()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('kind', ['allgather', 'reducescatter'])
+def test_custom_profile_expanded_placement_replay(custom_binding_profile, kind, tmp_path, capsys):
+    spec = Scenario.from_dict(dict(scenario_profile=custom_binding_profile, cluster=dict(servers=4, gpus_per_server=8),
+        parallelism=dict(ep=16, dp=2), collective=dict(kind=kind, domain_dims=['EP'], placement_order=['EP', 'DP'],
+        allgather_model='nccl_ring', reducescatter_model='nccl_ring', nchannels=16, tensor_bytes=8192))).to_runner_spec()
+    results = []
+    for label, flags in [('saved', []), ('expanded', ['--placement-order', 'EP,DP,TP,CP'])]:
+        rc, out, stdout, stderr = _run_cli(spec, flags, tmp_path, label, capsys)
+        assert rc == 0, stderr
+        result = json.loads(stdout)
+        assert (result['finished_flows'], result['expected_flows'], result['tm_total_bytes'],
+                result['makespan_us']) == (7680, 7680, 491520, 12.3147)
+        # Only the echoed CLI spelling and per-run file locations may differ.
+        result['placement_order'] = runner.normalize_placement_order(result['placement_order'])
+        results.append(((out / 'tm.cm').read_bytes(), {k: v for k, v in result.items()
+                                                       if k not in ('out_dir', 'out_log', 'err_log')}))
+    assert results[0] == results[1]
+    rc, out, _, err = _run_cli(spec, ['--placement-order', 'DP,EP'], tmp_path, 'different', capsys)
+    assert rc == 2 and 'placement_order' in err and not out.exists()
+
+
+def _direct_p2p(out, **options):
+    from test_all_to_allv import RAIL_RUN
+    coll = runner.CollectiveSpec('p2p', ('EP',), ('EP',), False, participant_ranks=(3, 11))
+    return runner.run_htsim(out, collective_spec=coll, nodes=16, servers=2, gpus_per_server=8, tp=1, cp=1, dp=1,
+                            ep=16, tensor_bytes=1024, seed=1, **(RAIL_RUN | {'servers_per_tor': 2} | options))
+
+
+def _generate_test_rail_topology(topo_path, schedule, queue_type='fifo'):
+    return runner.generate_rail_ocs_topo(topo_path, servers=2, gpus_per_server=8, servers_per_tor=2,
+        planes=2, link_speed_gbps=400, link_latency_ns=800, switch_latency_ns=800, ocs_queue_pkts=1,
+        ocs_no_drop=True, ocs_queue_type=queue_type, ocs_cut_through=False, ocs_link_latency_ns=50,
+        ocs_switch_latency_ns=0, slot_us=5, reconfig_us=0, schedule_file=schedule)
+
+
+@pytest.mark.parametrize('kind', ['same-name', 'symlink', 'hard-link', 'missing-parent', 'distinct'])
+def test_standalone_rail_topology_preserves_schedule(tmp_path, kind):
+    schedule = tmp_path / 'schedule'
+    original = b'slot 0\nplane 0 0-1 2-3 4-5 6-7\n'
+    schedule.write_bytes(original)
+    topo = tmp_path / 'output.topo'
+    if kind == 'same-name':
+        topo = schedule
+    elif kind == 'symlink':
+        topo.symlink_to(schedule)
+    elif kind == 'hard-link':
+        os.link(schedule, topo)
+    elif kind == 'missing-parent':
+        topo = tmp_path / 'missing' / '..' / schedule.name
+    if kind == 'distinct':
+        assert _generate_test_rail_topology(topo, schedule) == topo
+        assert f'ScheduleFile {schedule}'.encode() in topo.read_bytes().splitlines()
+    else:
+        with pytest.raises(ValueError, match='would overwrite active ScheduleFile input'):
+            _generate_test_rail_topology(topo, schedule)
+    assert schedule.read_bytes() == original and not (tmp_path / 'missing').exists()
+
+
+@pytest.mark.parametrize('path_kind', ['external', 'external-decoy', 'resolved', 'generated'])
+def test_rail_ocs_generated_schedule_utf8_before_writes(tmp_path, path_kind, capsys, monkeypatch):
+    from test_rail_selection import RAIL_SCHEDULE, STATES_EIGHT, one_transfer_on_a_fabric_file
+    path, _ = one_transfer_on_a_fabric_file(tmp_path, 'rail_ocs', STATES_EIGHT, 8, 'sender_gpu')
+    spec = json.loads(path.read_text())
+    external = tmp_path / os.fsdecode(b'caf\xe9.schedule')
+    external.write_text(RAIL_SCHEDULE)
+    decoy = tmp_path / os.fsdecode('caf\u00e9.schedule'.encode('utf-8'))
+    if path_kind == 'external-decoy':
+        decoy.write_bytes(b'slot 0\nplane 512 0-1\n')
+    else:
+        assert not decoy.exists()
+    out = tmp_path / (os.fsdecode(b'out-\xff') if path_kind == 'generated' else 'out')
+    out.mkdir()
+    generated = out / 'rail_ocs.schedule'
+    schedule = generated if path_kind == 'generated' else external
+    if path_kind == 'resolved':
+        schedule = tmp_path / 'ascii-alias'
+        schedule.symlink_to(external)
+    spec['collective']['participant_ranks'] = [3, 11]
+    cfg = {} if path_kind == 'generated' else {'file': str(schedule)}
+    spec['topology'].update(rail_ocs={'generate': True, 'schedule': cfg}, servers_per_tor=2)
+    path.write_text(json.dumps(spec))
+    originals = {name: f'previous {name}'.encode() for name in
+                 ('tm.cm', 'run.out', 'run.err', 'idmap.txt', 'run', 'rail_ocs.topo', generated.name)}
+    for name, content in originals.items():
+        (out / name).write_bytes(content)
+    args = ['--spec', str(path), '--out-dir', str(out), '--no-build', '--no-print-args']
+    # run_htsim accepts a generated RailOCS topology through its preparation callback.
+    def generate():
+        return str(_generate_test_rail_topology(out / 'rail_ocs.topo', schedule.resolve()))
+
+    with monkeypatch.context() as m:
+        m.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+        assert runner.main(args) == 2
+        error = capsys.readouterr().err
+        assert 'ScheduleFile path is not valid UTF-8' in error and 'Traceback' not in error
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == originals
+        with pytest.raises(ValueError, match='ScheduleFile path is not valid UTF-8'):
+            _direct_p2p(out, topology='rail_ocs', _prepare_launch=generate)
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == originals
+    if runner.HTSIM_BIN.is_file():
+        out = tmp_path / 'ascii-out'
+        schedule = tmp_path / 'rail.schedule'
+        spec['topology']['rail_ocs']['schedule'] = {'file': str(schedule)}
+        path.write_text(json.dumps(spec))
+        assert runner.main(['--spec', str(path), '--out-dir', str(out), '--no-build', '--no-print-args']) == 0
+        assert json.loads(capsys.readouterr().out)['finished_flows'] == 1
+        assert _direct_p2p(out, topology='rail_ocs', _prepare_launch=generate).finished_flows == 1
+
+
+@pytest.mark.parametrize('mtu', [4096.5, True, 4096.0])
+def test_direct_mtu_rejects_before_launch(tmp_path, monkeypatch, mtu):
+    originals = {name: f'previous {name}'.encode() for name in ('tm.cm', 'run', 'run.err', 'run.out', 'idmap.txt')}
+    for name, content in originals.items():
+        (tmp_path / name).write_bytes(content)
+    monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('NDP launched'))
+    with pytest.raises(ValueError, match='network.mtu must be a positive integer'):
+        _direct_p2p(tmp_path, mtu=mtu)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == originals
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+def test_direct_mtu_passes_canonical_integer_to_ndp(tmp_path, monkeypatch):
+    np = pytest.importorskip('numpy')
+    launch = runner._run_with_heartbeat
+    def check(cmd, **kwargs):
+        assert cmd[cmd.index('-mtu') + 1] == '4096'
+        return launch(cmd, **kwargs)
+    monkeypatch.setattr(runner, '_run_with_heartbeat', check)
+    for mtu in (4096, np.int32(4096)):
+        result = _direct_p2p(tmp_path, mtu=mtu)
+        assert result.finished_flows == result.expected_flows == 1
+
+
+@pytest.mark.parametrize('hard_link', [False, True], ids=['same-name', 'hard-link'])
+def test_missing_intermediate_output_dir_preserves_spec(tmp_path, one_flow_network_spec, monkeypatch, capsys, hard_link):
+    out = tmp_path / 'out'
+    out.mkdir()
+    matrix = out / 'tm.cm'
+    path = tmp_path / 'spec.json' if hard_link else matrix
+    original = json.dumps(one_flow_network_spec).encode()
+    path.write_bytes(original)
+    if hard_link:
+        os.link(path, matrix)
+    missing = out / 'missing'
+    monkeypatch.setattr(runner, '_build_htsim_if_needed', lambda *_: pytest.fail('must not build'))
+    monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+    assert runner.main(['--spec', str(path), '--out-dir', str(missing / '..'), '--build']) == 2
+    assert f'would overwrite active spec input {path}' in capsys.readouterr().err
+    assert not missing.exists() and list(out.iterdir()) == [matrix]
+    assert matrix.read_bytes() == path.read_bytes() == original
+
+
+def test_missing_intermediate_output_dir_preserves_rail_ocs_input(tmp_path, monkeypatch):
+    from test_rail_selection import STATES_EIGHT, one_transfer_on_a_fabric_file
+
+    _, fabric = one_transfer_on_a_fabric_file(tmp_path, 'rail_ocs', STATES_EIGHT, 8, 'sender_gpu')
+    out = tmp_path / 'out'
+    out.mkdir()
+    matrix = out / 'tm.cm'
+    os.link(fabric, matrix)
+    original = fabric.read_bytes()
+    missing = out / 'missing'
+    monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+    with pytest.raises(ValueError, match='would overwrite active ocs_topo_file input'):
+        _direct_p2p(missing / '..', topology='rail_ocs', ocs_topo_file=str(matrix))
+    assert not missing.exists() and list(out.iterdir()) == [matrix]
+    assert matrix.read_bytes() == fabric.read_bytes() == original
+
+
+def test_missing_intermediate_output_dir_accepts_distinct_spec(tmp_path, one_flow_network_spec, capsys):
+    out = tmp_path / 'out'
+    out.mkdir()
+    path = tmp_path / 'spec.json'
+    original = json.dumps(one_flow_network_spec).encode()
+    path.write_bytes(original)
+    spelling = out / 'missing' / '..'
+    runner._reject_output_collisions(spelling, [('spec', str(path))])
+    assert not (out / 'missing').exists()
+    if runner.HTSIM_BIN.is_file():
+        assert runner.main(['--spec', str(path), '--out-dir', str(spelling), '--no-build', '--stop-on-finished']) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['expected_flows'] == result['finished_flows'] == 1
+        assert (out / 'tm.cm').read_bytes().startswith(b'Nodes 16\n')
+        assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize('finite_chain', [False, True], ids=['self-loop', '41-links'])
+def test_cli_and_direct_output_symlink_loop(tmp_path, one_flow_network_spec, capsys, monkeypatch, finite_chain):
+    out = tmp_path / 'out'
+    out.mkdir()
+    path = tmp_path / 'spec.json'
+    path.write_text(json.dumps(one_flow_network_spec))
+    originals = {name: f'previous {name}'.encode() for name in ('tm.cm', 'run', 'run.err', 'run.out')}
+    for name, content in originals.items():
+        (out / name).write_bytes(content)
+    loop = out / 'idmap.txt'
+    target = tmp_path / 'target'
+    if finite_chain:
+        target.write_bytes(b'previous map')
+        next_link = target
+        for i in range(40):
+            link = tmp_path / f'link-{i}'
+            link.symlink_to(next_link)
+            next_link = link
+        loop.symlink_to(next_link)
+    else:
+        loop.symlink_to(loop.name)
+    original_link = os.readlink(loop)
+
+    def assert_preserved():
+        assert os.readlink(loop) == original_link
+        if finite_chain:
+            assert target.read_bytes() == b'previous map'
+        assert {p.name: p.read_bytes() for p in out.iterdir() if p != loop} == originals
+
+    args = ['--spec', str(path), '--out-dir', str(out), '--no-build', '--stop-on-finished']
+    with monkeypatch.context() as m:
+        m.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+        assert runner.main(args) == 2
+        error = capsys.readouterr().err
+        assert f'cannot resolve symlink loop for path {loop}' in error and 'Traceback' not in error
+        assert_preserved()
+        with pytest.raises(ValueError, match='cannot resolve symlink loop') as exc:
+            _direct_p2p(out)
+        assert str(loop) in str(exc.value)
+        assert_preserved()
+        with pytest.raises(ValueError, match='cannot resolve symlink loop'):
+            runner._resolved_path(loop)
+
+    loop.unlink()
+    if finite_chain:
+        loop.symlink_to(tmp_path / 'link-38')  # idmap plus 39 more links.
+    else:
+        target = out / 'fresh-map'
+        loop.symlink_to(target.name)
+    runner._reject_output_collisions(out, [])
+    assert runner._resolved_path(loop) == target
+    if runner.HTSIM_BIN.is_file():
+        assert runner.main(args) == 0
+        assert json.loads(capsys.readouterr().out)['finished_flows'] == 1
+        assert target.read_bytes() == loop.read_bytes() not in (b'', b'previous map')
+        assert _direct_p2p(out).finished_flows == 1
+
+
+@pytest.fixture(scope='module')
+def latin1_env(tmp_path_factory):
+    if not shutil.which('localedef'):
+        pytest.skip('requires localedef')
+    locale_root = tmp_path_factory.mktemp('locales')
+    locale_name = 'en_US.ISO-8859-1'
+    subprocess.run(['localedef', '--no-archive', '-i', 'en_US', '-f', 'ISO-8859-1',
+                    str(locale_root / locale_name)], check=True)
+    return dict(os.environ, LOCPATH=str(locale_root), LC_ALL=locale_name, PYTHONUTF8='0', PYTHONCOERCECLOCALE='0',
+                PYTHONDONTWRITEBYTECODE='1', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
+                PYTHONPATH=os.pathsep.join(map(str, (REPO, REPO / 'python', REPO / 'tests'))))
+
+
+def test_generated_config_paths_in_latin1_locale(tmp_path, latin1_env):
+    # The filesystem codec is fixed at interpreter startup.
+    tests = [f'{__file__}::test_rail_ocs_generated_schedule_utf8_before_writes[{case}]'
+             for case in ('external', 'external-decoy', 'resolved', 'generated')]
+    tests += [f'{__file__}::test_cli_and_direct_optical_path_preflight_preserves_inputs_and_outputs[{case}]'
+              for case in ('mixnet-eps-utf8', 'mixnet-ocs-utf8', 'mixnet-map-utf8')]
+    probe = (r"import os, pytest; assert os.fsencode('caf\u00e9.schedule') == b'caf\xe9.schedule'; "
+             "raise SystemExit(pytest.main())")
+    result = subprocess.run([sys.executable, '-B', '-c', probe, '-q', '-p', 'no:cacheprovider', '--import-mode=importlib',
+                             f'--basetemp={tmp_path / "cases"}', *tests], cwd=tmp_path, env=latin1_env,
+                            capture_output=True)
+    assert result.returncode == 0, (result.stdout + result.stderr).decode('latin1')
+
+
+def _rail_generation_case(tmp_path, **config):
+    spec = _hierarchical_spec('allgather', 'rail_ocs')
+    spec['topology']['rail_ocs'] = {'generate': True, 'schedule': {'pairs': [(0, 1), (2, 3), (4, 5), (6, 7)]},
+                                   **config}
+    path, out = tmp_path / 'spec.json', tmp_path / 'out'
+    path.write_text(json.dumps(spec))
+    out.mkdir()
+    previous = {name: f'previous {name}'.encode() for name in
+                ('rail_ocs.schedule', 'rail_ocs.topo', 'tm.cm', 'run.out', 'run.err', 'idmap.txt', 'run')}
+    for name, content in previous.items():
+        (out / name).write_bytes(content)
+    args = ['--spec', str(path), '--out-dir', str(out), '--no-build', '--stop-on-finished']
+    return args, out, previous
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('external', [False, True])
+def test_generated_config_header_via_non_utf8_script(tmp_path, external):
+    config = {}
+    if external:
+        schedule = tmp_path / 'external.schedule'
+        content = b'slot 0\n' + b''.join(f'plane {p} 0-1 2-3 4-5 6-7\n'.encode() for p in range(8))
+        schedule.write_bytes(content)
+        config['schedule'] = {'file': str(schedule)}
+    args, out, previous = _rail_generation_case(tmp_path, **config)
+    script = tmp_path / os.fsdecode(b'runner-\xff.py')
+    script.symlink_to(REPO / 'htsim_runner.py')
+    run = subprocess.run([sys.executable, str(script), *args], cwd=tmp_path, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    counts = json.loads(run.stdout)
+    assert counts['finished_flows'] == counts['expected_flows'] == 16
+    header = b'# Auto-generated by htsim_runner.py'
+    assert header in (out / 'rail_ocs.topo').read_bytes().splitlines()
+    if external:
+        assert schedule.read_bytes() == content
+        assert (out / 'rail_ocs.schedule').read_bytes() == previous['rail_ocs.schedule']
+    else:
+        assert header in (out / 'rail_ocs.schedule').read_bytes().splitlines()
+
+
+def _preflight_subprocess(args, cwd, locale):
+    # Run with the startup filesystem codec. A source-only tree can reach schedule
+    # validation with an existing binary path; any attempt to start make or NDP fails.
+    probe = ("import subprocess, sys; from pathlib import Path; from unittest.mock import patch; "
+             "import htsim_runner as runner; runner.HTSIM_BIN = Path(sys.executable); "
+             "guard = patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected subprocess')); "
+             "guard.start(); sys.exit(runner.main(sys.argv[1:]))")
+    env = dict(os.environ, LC_ALL=locale, PYTHONUTF8='0', PYTHONCOERCECLOCALE='0',
+               PYTHONPATH=os.pathsep.join(map(str, (REPO, REPO / 'python'))))
+    return subprocess.run([sys.executable, '-B', '-c', probe, *args], cwd=cwd, env=env, capture_output=True)
+
+
+@pytest.mark.parametrize('locale', ['C', 'C.UTF-8'])
+@pytest.mark.parametrize('escape', [False, True], ids=['literal', 'escaped'])
+def test_utf8_json_preserves_schedule_identity(tmp_path, locale, escape):
+    actual, decoy = tmp_path / 'café.schedule', tmp_path / 'caf.schedule'
+    actual.write_bytes(b'slot 0\nplane 666 0-1\n')
+    runner.generate_rail_ocs_schedule(decoy, tors=8, planes=8, pairs=[(0, 1), (2, 3), (4, 5), (6, 7)])
+    args, out, previous = _rail_generation_case(tmp_path, schedule={'file': str(actual)})
+    path = tmp_path / 'spec.json'
+    spec = json.dumps(json.loads(path.read_bytes()), ensure_ascii=escape).encode('utf-8')
+    path.write_bytes(spec)
+    result = _preflight_subprocess(args, tmp_path, locale)
+    assert result.returncode == 2, result.stderr
+    error = (b'ScheduleFile path is not valid UTF-8' if locale == 'C'
+             else b'rail_ocs schedule: plane out of range (planes=8): 666')
+    assert error in result.stderr and b'Traceback' not in result.stderr
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+    assert path.read_bytes() == spec
+
+
+@pytest.mark.parametrize('suffix,content,error', [
+    ('.json', b'{"value":"\xff"}', b'not valid JSON'), ('.spec', b'{', b'not valid JSON'),
+    ('.yaml', b'value: \xff', b'not valid UTF-8 YAML'), ('.yml', b'value: [', b'not valid UTF-8 YAML'),
+])
+def test_invalid_spec_bytes_or_syntax_precede_build_and_writes(tmp_path, suffix, content, error):
+    _, out, previous = _rail_generation_case(tmp_path)
+    path = tmp_path / ('invalid' + suffix)
+    path.write_bytes(content)
+    result = _preflight_subprocess(['--spec', str(path), '--out-dir', str(out), '--build'], tmp_path, 'C')
+    assert result.returncode == 2, result.stderr
+    assert b'Error: spec file' in result.stderr and error in result.stderr and b'Traceback' not in result.stderr
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+def test_unrepresentable_output_path_rejected_in_c_locale(tmp_path, one_flow_network_spec):
+    one_flow_network_spec['runner']['out_dir'] = str(tmp_path / 'café')
+    path = tmp_path / 'spec.json'
+    path.write_bytes(json.dumps(one_flow_network_spec).encode('ascii'))
+    result = _preflight_subprocess(['--spec', str(path), '--build'], tmp_path, 'C')
+    assert result.returncode == 2, result.stderr
+    assert b'output path is not representable in the filesystem encoding' in result.stderr
+    assert b'Traceback' not in result.stderr and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize('token', ['\udcff', 'fifo drop', 'fifo\nBad 1', 'fifo\x00', 'fifo\x7f',
+                                   'fif0', False, True, 123])
+def test_invalid_generated_queue_token_precedes_build_or_write(tmp_path, monkeypatch, capsys, token):
+    args, out, previous = _rail_generation_case(tmp_path, ocs_queue_type=token)
+    monkeypatch.setattr(runner, '_build_htsim_if_needed', lambda *_: pytest.fail('must not build'))
+    monkeypatch.setattr(runner, 'run_htsim', lambda *a, **kw: pytest.fail('must reject before run_htsim'))
+    assert runner.main(args) == 2
+    err = capsys.readouterr().err
+    assert f'OcsQueueType must be one of fifo|composite|random, got {token!r}' in err and 'Traceback' not in err
+    for topo in (out / 'rail_ocs.topo', tmp_path / 'fresh' / 'rail_ocs.topo'):
+        with pytest.raises(ValueError, match='OcsQueueType'):
+            _generate_test_rail_topology(topo, out / 'rail_ocs.schedule', token)
+    assert not (tmp_path / 'fresh').exists()
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+@pytest.mark.parametrize('token', ['FiFo', 'COMPOSITE', 'Random', None, ''])
+def test_valid_generated_queue_types(tmp_path, capsys, token):
+    args, out, _ = _rail_generation_case(tmp_path, ocs_queue_type=token)
+    declaration = f"OcsQueueType {token or 'fifo'}".encode()
+    topo = _generate_test_rail_topology(tmp_path / 'standalone.topo', out / 'rail_ocs.schedule', token)
+    assert declaration in topo.read_bytes().splitlines()
+    if runner.HTSIM_BIN.is_file():
+        assert runner.main(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['expected_flows'] == result['finished_flows'] == 16
+        assert declaration in (out / 'rail_ocs.topo').read_bytes().splitlines()
+
+
+def test_topology_render_failure_preserves_generated_schedule(tmp_path, monkeypatch, capsys):
+    args, out, previous = _rail_generation_case(tmp_path, slot_us=0)
+    monkeypatch.setattr(runner, 'HTSIM_BIN', Path(sys.executable))  # Exists even in a source-only tree.
+    monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+    assert runner.main(args) == 2
+    assert 'rail_ocs topo: slot_us must be > 0' in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('directory', ['ascii', 'café'])
+def test_latin1_predictor_writes_portable_spec(tmp_path, latin1_env, directory):
+    spec = data(8192, profile=None, kind='p2p', p2p_dst_index=8)
+    spec.update(topology={'kind': 'rail', 'servers_per_tor': 2}, runner={'out_dir': str(tmp_path / directory)})
+    probe = (r"import json, os, sys; assert os.fsencode('caf\u00e9') == b'caf\xe9'; "
+             "from collective_sim_core import predict_collective_time; "
+             "print(json.dumps(predict_collective_time(json.loads(sys.argv[1]))['raw_runner_payload']))")
+    proc = subprocess.run([sys.executable, '-B', '-c', probe, json.dumps(spec)], cwd=tmp_path, env=latin1_env,
+                          capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert (result['finished_flows'], result['expected_flows'], result['makespan_us']) == (1, 1, 2.7712)
+    assert (tmp_path / os.fsdecode(directory.encode('latin1')) / 'tm.cm').is_file()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('directory', ['-results', 'plain'])
+def test_predictor_relative_output_directory(tmp_path, monkeypatch, directory):
+    monkeypatch.chdir(tmp_path)
+    spec = data(8192, profile=None, kind='p2p', p2p_dst_index=8)
+    spec.update(topology={'kind': 'rail', 'servers_per_tor': 2}, runner={'out_dir': directory})
+    payload = predict_collective_time(spec)['raw_runner_payload']
+    assert payload['out_dir'] == directory
+    assert (payload['expected_flows'], payload['finished_flows'], payload['makespan_us']) == (1, 1, 2.7712)
+    assert (tmp_path / directory / 'tm.cm').is_file()
+
+
+@pytest.mark.skipif(not runner.HTSIM_BIN.is_file(), reason='requires htsim_ndp')
+@pytest.mark.parametrize('directory,child_io', [
+    pytest.param(os.fsdecode(b'cafe-\xff'), 'utf-8', id='surrogateescape'),
+    pytest.param('ascii', 'utf-8', id='ascii-control'),
+    pytest.param('café', 'latin-1', id='latin1-child'),
+    pytest.param('café', 'utf-8', id='matching-utf8'),
+    pytest.param('diagnostic-ÿþ\x80', 'latin-1', id='non-utf8-stderr'),
+    pytest.param(os.fsdecode(b'cafe-\xff'), 'latin-1', id='surrogateescape-latin1-child'),
+    pytest.param('line\u2028separator', 'utf-8', id='line-separator'),
+    pytest.param('paragraph\u2029separator', 'utf-8', id='paragraph-separator'),
+    pytest.param('普通', 'utf-8', id='ordinary-unicode'),
+    pytest.param('café', 'utf-16', id='wide-stdio'),
+])
+def test_predictor_result_channel(tmp_path, directory, child_io):
+    out = str(tmp_path / directory)
+    spec = data(8192, profile=None, kind='p2p', p2p_dst_index=8)
+    spec.update(topology={'kind': 'rail', 'servers_per_tor': 2}, runner={'out_dir': out, 'progress': True})
+    # Start the predictor in a UTF-8 locale; only its runner inherits child_io.
+    env = dict(os.environ, LC_ALL='C.UTF-8', PYTHONIOENCODING='utf-8', PYTHONPATH=str(REPO / 'python'))
+    probe = ("import json, os, sys; from collective_sim_core import predict_collective_time; "
+             "os.environ['PYTHONIOENCODING'] = sys.argv[2]; "
+             "print(json.dumps(predict_collective_time(json.loads(sys.argv[1]))))")
+    proc = subprocess.run([sys.executable, '-B', '-c', probe, json.dumps(spec), child_io], cwd=tmp_path,
+                          env=env, capture_output=True, check=True)
+    result = json.loads(proc.stdout)
+    payload = result['raw_runner_payload']
+    assert result['predicted_time_ms'] == 2.7712 / 1000
+    assert (payload['expected_flows'], payload['finished_flows'], payload['makespan_us']) == (1, 1, 2.7712)
+    assert payload['out_dir'] == out
+    stdout = payload['_stdout']
+    assert stdout.isascii() and stdout.count('\n') == 1 and stdout.endswith('}\n')
+    if directory.startswith('diagnostic-'):
+        # Progress includes the original path as raw ff fe 80 on the child's stderr.
+        assert 'diagnostic-\ufffd\ufffd\ufffd' in payload['_stderr']
+
+
+def test_runner_json_reader_uses_only_lf_as_delimiter():
+    from collective_sim_core.runner import _extract_json_from_stdout
+    # Tolerate non-JSON output, even following a UTF-8 result with literal U+2028.
+    assert _extract_json_from_stdout('{"path":"a\u2028b"}\n'.encode() + b'{\xff}\n') == {'path': 'a\u2028b'}
+
+
+@pytest.mark.parametrize('encoding', ['surrogate-path', 'surrogate-note', 'utf-8-sig', 'utf-16-le', 'utf-16-be',
+                                      'utf-32-le', 'utf-32-be', 'utf-16', 'utf-32', 'utf-8'])
+def test_json_wire_encoding_before_writes(tmp_path, one_flow_network_spec, encoding):
+    spec = one_flow_network_spec
+    if encoding == 'surrogate-path':
+        out = tmp_path / os.fsdecode(b'out-\xff')
+        spec['runner']['out_dir'] = str(tmp_path / 'out-MARKER')
+    else:
+        out = tmp_path / 'out-good'
+        spec['runner']['out_dir'] = str(out)
+    spec['note'] = 'MARKER' if encoding == 'surrogate-note' else 'café'
+    text = json.dumps(spec, ensure_ascii=False)
+    if encoding.startswith('surrogate-'):
+        raw = text.encode('utf-8').replace(b'MARKER', b'\xed\xb3\xbf' if encoding == 'surrogate-path' else b'\xed\xa0\x80')
+    else:
+        raw = text.encode(encoding)
+    path = tmp_path / 'spec.json'
+    path.write_bytes(raw)
+    out.mkdir()
+    matrix = out / 'tm.cm'
+    matrix.write_bytes(b'previous matrix')
+    if encoding == 'utf-8':
+        assert runner._load_spec_file(path) == spec
+        if runner.HTSIM_BIN.is_file():
+            proc = _run_saved_spec(path, out)
+            assert proc.returncode == 0 and json.loads(proc.stdout)['finished_flows'] == 1, proc.stderr
+    else:
+        proc = _preflight_subprocess(['--spec', str(path), '--build'], tmp_path, 'C.UTF-8')
+        assert proc.returncode == 2 and b'is not valid JSON' in proc.stderr and b'Traceback' not in proc.stderr
+        assert list(out.iterdir()) == [matrix] and matrix.read_bytes() == b'previous matrix'
+
+
+@pytest.mark.parametrize('before,after,leaf,target_exists', [
+    (0, 0, 41, True), (0, 41, 0, True), (20, 0, 21, True),
+    (0, 0, 40, True), (0, 40, 0, True), (20, 0, 20, True),
+    (0, 0, 41, False), (0, 0, 1, False), (0, 0, 'loop', False),
+])
+def test_missing_parent_symlink_budget(tmp_path, one_flow_network_spec, monkeypatch, capsys,
+                                       before, after, leaf, target_exists):
+    def chain(first, links, target):
+        for i in reversed(range(1, links)):
+            next_link = first.with_name(f'{first.name}-{i}')
+            next_link.symlink_to(os.path.relpath(target, next_link.parent))
+            target = next_link
+        first.symlink_to(target)  # Absolute targets also count toward the same lookup.
+        return first
+
+    out = tmp_path / 'out'
+    out.mkdir()
+    anchor = chain(tmp_path / 'prefix', before, out) if before else out
+    spelling = anchor / 'missing' / '..'
+    if after:
+        chain(out / 'dir', after, tmp_path / 'storage')
+        spelling = spelling / 'dir'
+        out = tmp_path / 'storage'
+        out.mkdir()
+    target = tmp_path / 'map' if leaf else out / 'idmap.txt'
+    if target_exists:
+        target.write_bytes(b'previous map')
+    if leaf == 'loop':
+        (out / 'idmap.txt').symlink_to('idmap.txt')
+    elif leaf:
+        chain(out / 'idmap.txt', leaf, target)
+    path = tmp_path / 'spec.json'
+    path.write_text(json.dumps(one_flow_network_spec))
+    old = {name: name.encode() for name in ('tm.cm', 'run', 'run.out', 'run.err')}
+    for name, content in old.items():
+        (out / name).write_bytes(content)
+    args = ['--spec', str(path), '--out-dir', str(spelling), '--no-build', '--stop-on-finished']
+    if leaf == 'loop' or before + after + leaf > 40:
+        monkeypatch.setattr(runner, '_build_htsim_if_needed', lambda *_: pytest.fail('must not build'))
+        monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+        assert runner.main(args) == 2
+        assert 'cannot resolve symlink loop' in capsys.readouterr().err
+        assert not (anchor / 'missing').exists() and {name: (out / name).read_bytes() for name in old} == old
+        assert target.read_bytes() == b'previous map' if target_exists else not target.exists()
+    else:
+        assert runner._resolved_path(spelling / 'idmap.txt') == target
+        if runner.HTSIM_BIN.is_file():
+            assert runner.main(args) == 0
+            assert json.loads(capsys.readouterr().out)['finished_flows'] == 1
+            assert target.read_bytes() not in (b'', b'previous map')
+
+
+@pytest.mark.parametrize('row', [b'plane 0', b'plane 0 \xff0-1', b'plane 0 0-1\xc2\xa02-3',
+                                 b'plane 0 +0-1', b'plane 0 0-1x', b'plane 0 0-0_1', b'plane +0 0-1',
+                                 b'plane 0_0 0-1', b'slot'])
+def test_external_schedule_byte_grammar_precedes_writes(tmp_path, monkeypatch, capsys, row):
+    path = tmp_path / 'external.schedule'
+    other_planes = b''.join(b'plane %d 0-1 2-3 4-5 6-7\n' % p for p in range(1, 8))
+    path.write_bytes(b'slot 0\n' + row + b'\n' + other_planes)
+    args, out, previous = _rail_generation_case(tmp_path, schedule={'file': str(path)})
+    monkeypatch.setattr(runner, 'HTSIM_BIN', Path(sys.executable))
+    monkeypatch.setattr(runner, '_run_with_heartbeat', lambda *a, **kw: pytest.fail('must not launch'))
+    assert runner.main(args) == 2 and 'rail_ocs schedule: bad ' in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+def test_external_schedule_matches_native_peer_arrays(tmp_path):
+    if not shutil.which('g++'):
+        pytest.skip('requires native toolchain')
+    dc = REPO / 'sim/datacenter'
+    oracle = tmp_path / 'read-schedule'
+    source = r'''
+#include "rail_ocs_schedule.h"
+#include <iostream>
+int main(int argc, char** argv) {
+    RailOcsStaticSchedule s;
+    if (!load_rail_ocs_static_schedule_slot0(argv[1], 8, 8, s)) return 1;
+    for (const auto& plane : s.peer) {
+        for (auto peer : plane) std::cout << peer << ' ';
+        std::cout << '\n';
+    }
+}
+'''
+    subprocess.run(['g++', '-std=c++11', '-I', dc, dc / 'rail_ocs_schedule.cpp', '-x', 'c++', '-', '-o', oracle],
+                   input=source, text=True, capture_output=True, check=True)
+    schedule = tmp_path / 'external.schedule'
+    pairs = [(0, 1), (2, 3), (4, 5), (6, 7)]
+    runner.generate_rail_ocs_schedule(schedule, tors=8, planes=8, pairs=pairs)
+    generated = schedule.read_bytes()
+    # Include comments with opaque bytes, all C whitespace, ignored slots and plane redefinition.
+    for raw, all_planes in [(generated, True), (generated + b'slot 1\nplane 0\nslot 0\nplane\t03\v1-7\f2-4\r\n', True),
+                            (b' \t#\xff\nslot 00\nplane 1 junk\nslot 0\nplane 6 1-3\n', False)]:
+        schedule.write_bytes(raw)
+        runner.validate_rail_ocs_schedule_file(schedule, tors=8, planes=8, require_all_planes=all_planes)
+        peers = [[-1] * 8 for _ in range(8)]
+        for p, mapping in runner._rail_ocs_slot0_planes(schedule, 8, 8):
+            peers[p] = [-1] * 8
+            for a, b in mapping:
+                peers[p][a], peers[p][b] = b, a
+        rows = subprocess.check_output([oracle, schedule], text=True).splitlines()
+        assert peers == [list(map(int, row.split())) for row in rows]
+
+
+@pytest.mark.parametrize('value', ['', ['']])
+def test_array_queue_type_cannot_replace_topology(tmp_path, monkeypatch, capsys, value):
+    np = pytest.importorskip('numpy')
+    token = np.array(value)
+    args, out, previous = _rail_generation_case(tmp_path)
+    with pytest.raises(ValueError, match='OcsQueueType'):
+        _generate_test_rail_topology(out / 'rail_ocs.topo', out / 'rail_ocs.schedule', token)
+    # These values can reach the generator from Python, but JSON has no array scalar type.
+    spec = runner._load_spec_file(tmp_path / 'spec.json')
+    spec['topology']['rail_ocs']['ocs_queue_type'] = token
+    monkeypatch.setattr(runner, '_load_spec_file', lambda _: spec)
+    assert runner.main(args) == 2 and 'OcsQueueType' in capsys.readouterr().err
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+def test_generated_schedule_path_error_in_c_locale(tmp_path):
+    _, out, previous = _rail_generation_case(tmp_path)
+    path = tmp_path / 'spec.json'
+    spec = json.loads(path.read_bytes())
+    spec['runner'] = {'out_dir': str(out / 'café')}
+    path.write_text(json.dumps(spec), encoding='utf-8')
+    proc = _preflight_subprocess(['--spec', str(path), '--build'], tmp_path, 'C')
+    assert proc.returncode == 2 and b'ScheduleFile path is not valid UTF-8' in proc.stderr, proc.stderr
+    assert b'Traceback' not in proc.stderr and {p.name: p.read_bytes() for p in out.iterdir()} == previous
+
+
+@pytest.mark.parametrize('section,field,value,label,kind', [
+    ('topology', 'podsize', 8.0, 'topology.podsize', 'non-negative'),
+    ('topology', 'tor_down', True, 'topology.tor_down', 'non-negative'),
+    ('topology', 'tor_up', False, 'topology.tor_up', 'non-negative'),
+    ('topology', 'tor_up', -1, 'topology.tor_up', 'non-negative'),
+    ('topology', 'oversub', '1', 'topology.oversub', 'non-negative'),
+    ('topology', 'oversub', '', 'topology.oversub', 'non-negative'),
+    ('job', 'nodes', 16.0, 'nodes', 'non-negative'),
+    ('network', 'linkspeed_mbps', 0.0, 'network.linkspeed_mbps', 'positive'),
+])
+def test_fattree_filename_requires_exact_ints(tmp_path, one_flow_network_spec, section, field, value, label, kind):
+    spec = one_flow_network_spec
+    spec['topology'] = dict(type='fattree3', podsize=8, tor_down=4, tor_up=0, oversub=1)
+    spec[section][field] = value
+    path, out = tmp_path / 'spec.json', tmp_path / 'out'
+    original = json.dumps(spec).encode()
+    path.write_bytes(original)
+    out.mkdir()
+    topo = out / 'fattree3_16n_pod8_td4_tu4_nb_400000mbps.topo'
+    os.link(path, topo)
+
+    proc = _run_saved_spec(path, out)
+    assert proc.returncode == 2 and proc.stdout == '', proc.stderr
+    assert f'Error: {label} must be a {kind} integer, got {value!r}' in proc.stderr and 'Traceback' not in proc.stderr
+    assert list(out.iterdir()) == [topo] and topo.samefile(path) and path.read_bytes() == original
+
+
+@pytest.mark.parametrize('podsize,error', [(8.0, 'topology.podsize must be a non-negative integer'),
+                                           (8, 'would overwrite active spec input')])
+def test_direct_fattree_protects_spec(tmp_path, podsize, error):
+    path, out = tmp_path / 'spec.json', tmp_path / 'out'
+    path.write_bytes(b'{"keep": true}')
+    out.mkdir()
+    topo = out / 'fattree3_16n_pod8_td4_tu4_nb_400000mbps.topo'
+    os.link(path, topo)
+    with pytest.raises(ValueError, match=error):
+        _direct_p2p(out, topology='fattree3', tor_down=4, podsize=podsize, _protected_inputs=[('spec', path)])
+    assert list(out.iterdir()) == [topo] and topo.samefile(path) and path.read_bytes() == b'{"keep": true}'
+
+
+def test_run_htsim_runner_from_leading_dash_checkout(tmp_path, monkeypatch):
+    from collective_sim_core.runner import run_htsim_runner
+
+    monkeypatch.chdir(tmp_path)
+    checkout = Path('-checkout')
+    checkout.mkdir()
+    (checkout / 'htsim_runner.py').write_text(
+        'import argparse, json\nfrom pathlib import Path\n'
+        'parser = argparse.ArgumentParser()\nparser.add_argument("--spec", type=Path, required=True)\n'
+        'print(json.dumps({"seen": json.loads(parser.parse_args().spec.read_text())["marker"]}))\n'
+    )
+    result = run_htsim_runner(repo_root=checkout, spec={'marker': 'dash-root'})
+    assert result['seen'] == 'dash-root'

@@ -4,6 +4,10 @@
 #include <string.h>
 #include <stdio.h>
 #include <iostream>
+#include <cctype>
+#include <climits>
+#include <cmath>
+#include <stdexcept>
 #include "math.h"
 
 ConnectionMatrix::ConnectionMatrix(uint32_t n)
@@ -652,11 +656,11 @@ bool ConnectionMatrix::load(const char * filename){
 }
 */
 
-bool ConnectionMatrix::load(const char * filename){
+bool ConnectionMatrix::load(const char * filename, bool allow_intra_server_gps){
     //init conns.
     std::ifstream file(filename);
     if (file.is_open()) {
-        bool success = load(file);
+        bool success = load(file, allow_intra_server_gps);
         file.close();
         return success; 
     } else {
@@ -673,7 +677,25 @@ void tokenize(string const &str, const char delim, vector<string> &out)
     }
 }
 
-bool ConnectionMatrix::load(istream& file){
+// Integer tokens have a separate, exact parser. Legacy tokens may include a fraction or exponent.
+static bool parse_legacy_start(const string& token, simtime_picosec& start) {
+    if (token.empty() || std::isspace(static_cast<unsigned char>(token.front()))) return false;
+    size_t pos;
+    double value;
+    try {
+        value = std::stod(token, &pos);
+    } catch (const std::invalid_argument&) {
+        return false;
+    } catch (const std::out_of_range&) {
+        return false;
+    }
+    if (pos != token.size() || !std::isfinite(value) || value < 0 || value >= std::ldexp(1.0, 64))
+        return false;
+    start = static_cast<simtime_picosec>(value);
+    return start != NO_START && start != TRIGGER_START;
+}
+
+bool ConnectionMatrix::load(istream& file, bool allow_intra_server_gps){
     uint32_t conns_size = 0, triggers_size = 0, failures_size = 0;
   
     assert(!conns);
@@ -706,6 +728,7 @@ bool ConnectionMatrix::load(istream& file){
     // parse header
     while (std::getline(file, line)) {
                 linecount++;
+                while (!line.empty() && line.back() == '\r') line.pop_back();
                 vector<string> tokens;
                 tokenize(line, ' ', tokens);
                 
@@ -730,6 +753,7 @@ bool ConnectionMatrix::load(istream& file){
     //parse rest of file
     do {
         linecount++;
+        while (!line.empty() && line.back() == '\r') line.pop_back();
         vector<string> tokens;
         tokenize(line, ' ', tokens);
         if (tokens.size() < 1) {
@@ -747,16 +771,38 @@ bool ConnectionMatrix::load(istream& file){
             c->trigger = 0;
             c->intra_server = false;
             c->intra_server_ps = 0;
-            c->src = stoi(tokens[0]);
-            c->dst = stoi(tokens[0].substr(dstix));
+            auto endpoint = [&](const string& tok) -> int {
+                uint64_t val;
+                istringstream input(tok);
+                if (tok.empty() || tok.find_first_not_of("0123456789") != string::npos ||
+                    !(input >> val) || !input.eof() || N == 0 || val >= N || val > INT_MAX) {
+                    cerr << "Error: invalid flow endpoint '" << tok << "' for Nodes " << N
+                         << " at line " << linecount << endl;
+                    exit(1);
+                }
+                return static_cast<int>(val);
+            };
+            c->src = endpoint(tokens[0].substr(0, dstix - 2));
+            c->dst = endpoint(tokens[0].substr(dstix));
             c->priority = 2000000;
             c->start = NO_START;
-            bool has_size = false;
+            bool has_size = false, has_lat = false, has_tx = false;
             for (size_t i = 1; i < tokens.size(); i++) {
                 if (tokens[i] == "start") {
-                    i++;
-                    double start = stof(tokens[i]);
-                    c->start = start; // start is in picoseconds already
+                    if (++i == tokens.size()) {
+                        cerr << "Missing start time at line " << linecount << endl;
+                        exit(1);
+                    }
+                    if (!tokens[i].empty() && tokens[i].find_first_not_of("0123456789") == string::npos) {
+                        istringstream ps(tokens[i]);
+                        if (!(ps >> c->start) || c->start == NO_START || c->start == TRIGGER_START) {
+                            cerr << "Invalid integer start time at line " << linecount << endl;
+                            exit(1);
+                        }
+                    } else if (!parse_legacy_start(tokens[i], c->start)) {
+                        cerr << "Invalid start time at line " << linecount << endl;
+                        exit(1);
+                    }
                 } else if (tokens[i] == "size") {
                     if (++i == tokens.size()) {
                         cerr << "Missing flow size at line " << linecount << endl;
@@ -812,11 +858,35 @@ bool ConnectionMatrix::load(istream& file){
                     i++;
                     c->intra_server = true;
                     c->intra_server_ps = stoull(tokens[i]);
+                } else if (tokens[i] == "intra_server_lat_ps" || tokens[i] == "intra_server_tx_ps") {
+                    const string& field = tokens[i];
+                    if (!allow_intra_server_gps) {
+                        cerr << "Error: unsupported token " << field << " at line " << linecount << endl;
+                        exit(1);
+                    }
+                    bool latency = field == "intra_server_lat_ps";
+                    bool& seen = latency ? has_lat : has_tx;
+                    auto& value = latency ? c->intra_server_lat_ps : c->intra_server_tx_ps;
+                    istringstream ps(++i == tokens.size() ? "" : tokens[i]);
+                    ps >> ws;
+                    if (seen || ps.peek() == '-' || !(ps >> value) || !(ps >> ws).eof()) {
+                        cerr << "Expected one unsigned 64-bit " << field << " at line " << linecount << endl;
+                        exit(1);
+                    }
+                    seen = true;
                 } else {
                     cerr << "Error: unknown token: " << tokens[i] << " at line "
                          << linecount << endl;
                     exit(1);
                 }
+            }
+            if (has_lat || has_tx) {
+                if (!has_lat || !has_tx || c->intra_server ||
+                    c->intra_server_lat_ps > UINT64_MAX - c->intra_server_tx_ps) {
+                    cerr << "Invalid intra-server timing fields at line " << linecount << endl;
+                    exit(1);
+                }
+                c->intra_server = c->has_intra_server_gps = true;
             }
             if (!has_size) {
                 cerr << "Missing flow size at line " << linecount << endl;

@@ -4,7 +4,12 @@ Models ncclInt8 tasks, 512 threads/channel, default thread thresholds, effective
 workArgsBytes=4096, no tuner plugin or registered buffers. Stripe sizes are host
 planner predictions; no device protocol timing is inferred from them.
 """
+import ctypes
 from dataclasses import dataclass
+from math import isfinite
+from typing import Optional
+
+from .schema import MAX_FLOW_BYTES, RING_PROTOCOLS as PROTOCOLS, _number_kind, _to_f32, validate_ring_tuning_record
 
 
 MIN_TRAFFIC = 32 << 10
@@ -12,10 +17,12 @@ MAX_CHANNELS = 64
 RING_THREADS = 512
 CELL_ALIGNMENT = 16
 WORK_ARGS_BYTES = 4096
-PROTOCOLS = ("LL", "LL128", "Simple")  # NCCL enum order breaks timing ties.
+FLT_MAX = ctypes.c_float(3.4028234663852886e+38).value
 
 
 def validate_group_limits(tasks, nchannels):
+    if _number_kind(nchannels) == "i":
+        nchannels = int(nchannels)
     if type(nchannels) is not int or not 1 <= nchannels <= MAX_CHANNELS:
         raise ValueError(f"multi-tensor allgather requires 1..{MAX_CHANNELS} channels, got {nchannels!r}")
     # 32-byte header, 128 bytes per task, at most one 16-byte batch per task/channel.
@@ -54,10 +61,32 @@ def _plan_runs(sizes, n, nchannels, record):
         traffic = n * sum(sizes[i] for i in run)
         protocol = "LL"
         if record is not None:
-            def time(p):
+            # NCCL compares costs computed in single precision, in protocol enum order.
+            try:
+                waves_f = _to_f32(waves)
+                traffic_f = _to_f32(traffic)
+                if not isfinite(waves_f) or not isfinite(traffic_f):
+                    raise OverflowError("ring traffic exceeds single-precision range")
+            except OverflowError as exc:
+                raise ValueError("ring traffic exceeds the range of protocol timing") from exc
+
+            best_cost = FLT_MAX
+            best_protocol = None
+            for p in PROTOCOLS:
                 latency, bandwidth = record[p]
-                return latency * waves + traffic / (1000 * bandwidth)
-            protocol = min((p for p in PROTOCOLS if record[p][1]), key=time)
+                bw = _to_f32(bandwidth)
+                if not bw > 0.0:
+                    continue
+                lat = _to_f32(latency)
+                denom = _to_f32(_to_f32(1000) * bw)
+                if denom == 0.0:
+                    continue
+                cost = _to_f32(_to_f32(lat * waves_f) + _to_f32(traffic_f / denom))
+                if isfinite(cost) and 0.0 <= cost < best_cost:
+                    best_protocol, best_cost = p, cost
+            if best_protocol is None:
+                raise ValueError("no eligible ring protocol has finite single-precision cost below FLT_MAX")
+            protocol = best_protocol
         threshold = {"LL": 8 * n, "LL128": 8, "Simple": 64}[protocol]
         limit = max(1, min(nchannels, traffic // (RING_THREADS * threshold)))
         for i in run:
@@ -65,8 +94,33 @@ def _plan_runs(sizes, n, nchannels, record):
         begin = end
 
 
+def _positive_int(value, label):
+    if _number_kind(value) != "i" or int(value) <= 0:
+        raise ValueError(f"{label} must be a positive integer")
+    return int(value)
+
+
 def plan_allgather(sizes, n, nchannels, record):
     """Return tasks in plan order, with their consecutive nonempty channel stripes."""
+    if record is not None:
+        validate_ring_tuning_record(record)
+    if not isinstance(sizes, (list, tuple)):
+        raise ValueError("ring plan requires tensor sizes as a nonempty list or tuple")
+    sizes = [_positive_int(size, "tensor size") for size in sizes]
+    if not sizes:
+        raise ValueError("ring plan requires at least one tensor size")
+    n = _positive_int(n, "rank count")
+    nchannels = _positive_int(nchannels, "channel count")
+    if len(sizes) > 1:
+        validate_group_limits(len(sizes), nchannels)
+        for size in sizes:
+            if size > MAX_FLOW_BYTES:
+                raise ValueError(
+                    f"tensor size {size} exceeds the unsigned 64-bit flow size of {MAX_FLOW_BYTES} bytes"
+                )
+    elif sizes[0] > nchannels * MAX_FLOW_BYTES:
+        capacity = nchannels * MAX_FLOW_BYTES
+        raise ValueError(f"tensor size {sizes[0]} exceeds the {nchannels}-channel capacity of {capacity} bytes")
     runs = list(_plan_runs(sizes, n, nchannels, record))
     k = min(sum(limit for _, _, limit in runs), nchannels)
     weights = [n * (4 if proto == "LL" else 1) for _, proto, _ in runs]
@@ -114,10 +168,33 @@ def plan_allgather(sizes, n, nchannels, record):
     return tasks
 
 
-def channel_work(tasks, nchannels):
-    """Stripes in execution order for each ring, including empty channels."""
+def channel_stripes(tasks, nchannels):
+    """Logical stripes and their selected protocol, in execution order per ring."""
     work = [[] for _ in range(nchannels)]
     for task in tasks:
         for channel, stripe in enumerate(task.stripes, task.first_channel):
-            work[channel].append(stripe)
+            work[channel].append((stripe, task.protocol))
     return work
+
+
+def channel_work(tasks, nchannels):
+    """Logical byte counts for each ring, including empty channels."""
+    return [[size for size, _ in items] for items in channel_stripes(tasks, nchannels)]
+
+
+def wire_bytes(logical_bytes: int, protocol: Optional[str]) -> int:
+    """Bytes posted for one planned stripe (NCCL v2.30.7-1, ordinary ring).
+
+    device.h:75-87 and prims_ll.h:253 send 16 B per 8 B of LL payload.
+    For LL128, enqueue.cc:2225-2227 sets chunk capacity, but device.h:110-118
+    and prims_ll128.h:292-306 round the send to warp slices: 256 wire words,
+    240 data words (2048/1920 B). waitSend posts this size to the FIFO (:70-79);
+    transport/net.cc:1362-1374,1414 passes the FIFO size to isend.
+    """
+    if protocol in (None, "Simple"):
+        return logical_bytes
+    if protocol == "LL":
+        return 16 * _ceil_div(logical_bytes, 8)
+    if protocol == "LL128":
+        return 2048 * _ceil_div(logical_bytes, 1920)
+    raise ValueError(f"unknown ring protocol: {protocol!r}")

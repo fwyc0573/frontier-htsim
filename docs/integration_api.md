@@ -52,6 +52,28 @@ NVLink parameter semantics:
 - Constraint:
   - when `intra_server.model="nvlink_analytic"`, you must set `collective.exclude_intra_server=True`
 
+For `nccl_ring` all-gather and reduce-scatter, `tensor_bytes` counts whole logical bytes per
+rank: `8192.0` is accepted as a scalar, but `8192.5` is rejected. Across servers, a scalar
+or one-element payload uses the communicator's recorded ring plan when available; without
+a record it splits evenly over channels. A grouped all-gather uses the planner's LL fallback
+when there is no record. The runner frames each planned stripe once:
+LL sends 16 bytes per 8 data bytes, LL128 sends 2048 per 1920, with partial units rounded up.
+Simple and unplanned scalar stripes keep their original length. Each byte-vector element
+is bounded by `UINT64_MAX` (`2**64 - 1`), including a one-element vector. Across servers, lowering a scalar
+`nccl_ring` payload to network flows limits it to `nchannels * UINT64_MAX` logical bytes.
+Each emitted network flow must fit in `UINT64_MAX` bytes after framing and rounding to whole
+packets. A single-server collective with `exclude_intra_server=True` emits no cross-server
+flows, so this cross-server scalar limit does not apply.
+
+An anonymous scenario dictionary can supply a top-level `ring_tuning_record` to select the ring protocol.
+Combining a non-`None` `ring_tuning_record` with a named `scenario_profile` raises `ValueError`.
+
+A timed local hop submits its framed stripe to the sending GPU. Concurrent copies share that
+GPU's one-way bandwidth equally until serialization ends; propagation adds latency without
+occupying the sender. Traffic matrices express these components as `intra_server_tx_ps` and
+`intra_server_lat_ps`. The legacy `intra_server_ps` still specifies a fixed delay. Neither
+format contributes to the cross-server byte total.
+
 ## Common Scenario Profiles (H100/H800 + Rail/Fat-Tree)
 
 ```python
@@ -193,6 +215,8 @@ To model 800G NICs, set `linkspeed_mbps=800000`.
 
 `collective.domain_dims` and `collective.placement_order` are required.
 They directly define communication scope and rank-to-layout mapping.
+The public `CollectiveConfig` removes repeated placement dimensions, keeping their first
+occurrence. A raw runner `--placement-order` override rejects repeated dimension names.
 
 For `kind="p2p"`, you can optionally set:
 

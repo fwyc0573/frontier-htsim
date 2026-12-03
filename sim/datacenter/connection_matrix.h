@@ -23,10 +23,11 @@ struct connection{
     triggerid_t trigger;
     simtime_picosec start;
     int priority;
-    // An intra-server transfer sends no network packet and completes
-    // intra_server_ps after it starts.
+    // A local transfer has either one fixed duration or separate propagation and sender work.
     bool intra_server;
     simtime_picosec intra_server_ps;
+    bool has_intra_server_gps = false;
+    simtime_picosec intra_server_lat_ps = 0, intra_server_tx_ps = 0;
 };
 
 typedef enum {UNSPECIFIED, SINGLE_SHOT, MULTI_SHOT, BARRIER} trigger_type;
@@ -73,9 +74,9 @@ public:
 
     bool save(const char * filename);
     bool save(FILE*);
-    bool load(const char * filename);  
+    bool load(const char * filename, bool allow_intra_server_gps = false);
     /*bool load(FILE*);*/
-    bool load(istream& file);
+    bool load(istream& file, bool allow_intra_server_gps = false);
   
     vector<connection*>* getAllConnections();
     Trigger* getTrigger(triggerid_t id, EventList& eventlist);

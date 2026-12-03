@@ -77,7 +77,9 @@ ep_group_ocs_topology.o: ep_group_ocs_topology.cpp ep_group_ocs_topology.h rail_
 main_tcp.o: main_tcp.cpp ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c main_tcp.cpp
 
-main_ndp.o: main_ndp.cpp rail3_config.h rail3_topology.h rail_ocs3_config.h rail_ocs3_topology.h mixnet_config.h mixnet_topology.h ${DEPS}
+main_tcp.o main_roce.o main_hpcc.o main_swift.o main_eqds.o shortflows.o connection_matrix.o main_ndp.o: connection_matrix.h
+
+main_ndp.o: main_ndp.cpp intra_server_transfer.h gps_work.h rail3_config.h rail3_topology.h rail_ocs3_config.h rail_ocs3_topology.h mixnet_config.h mixnet_topology.h ${DEPS}
 	$(CC) $(INCLUDE) $(CFLAGS) -c main_ndp.cpp 
 
 main_roce.o: main_roce.cpp ${DEPS}

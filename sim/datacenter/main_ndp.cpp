@@ -6,6 +6,11 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <limits.h>
+#endif
 #include <fstream>
 #include <cctype>
 #include "network.h"
@@ -41,6 +46,7 @@
 #include "intra_server_transfer.h"
 
 #include <list>
+#include <memory>
 
 // Simulation params
 
@@ -58,6 +64,95 @@ int DEFAULT_NODES = 432;
 #define FIRST_FIT_INTERVAL 100
 
 EventList eventlist;
+
+static string idmap_path_for_output(const string& out_path) {
+#ifdef _WIN32
+    const size_t slash = out_path.find_last_of("/\\");
+#else
+    const size_t slash = out_path.find_last_of('/');
+#endif
+    return slash == string::npos ? "idmap.txt" : out_path.substr(0, slash + 1) + "idmap.txt";
+}
+
+static bool same_existing_file(const string& a, const string& b) {
+    if (a.empty() || b.empty()) return false;
+#ifndef _WIN32
+    struct stat sa, sb;
+    return stat(a.c_str(), &sa) == 0 && stat(b.c_str(), &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#else
+    return a == b;
+#endif
+}
+
+// A dangling symlink still names a destination that a later open can create.
+static string target_path(string path) {
+#ifndef _WIN32
+    string pending = path;
+    string dir = path.empty() || path.front() != '/' ? "." : "/";
+    char* root = realpath(dir.c_str(), nullptr);
+    if (!root) { perror("realpath"); exit(1); }
+    dir = root;
+    free(root);
+    unsigned hops = 0;
+    while (!pending.empty()) {
+        const size_t slash = pending.find('/');
+        const string part = pending.substr(0, slash);
+        pending = slash == string::npos ? "" : pending.substr(slash + 1);
+        if (part.empty() || part == ".") continue;
+        const string next = (dir == "/" ? dir : dir + "/") + part;
+        if (char* resolved = realpath(next.c_str(), nullptr)) {
+            dir = resolved;
+            free(resolved);
+            continue;
+        }
+        struct stat st;
+        if (lstat(next.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+            char target[PATH_MAX];
+            const ssize_t n = readlink(next.c_str(), target, sizeof(target));
+            if (++hops > 40 || n <= 0 || size_t(n) == sizeof(target)) {
+                cerr << "Error: cannot resolve symlink in path " << path << endl;
+                exit(1);
+            }
+            if (target[0] == '/') dir = "/";
+            pending = string(target, n) + "/" + pending;
+        } else if (part == "..") {
+            dir.resize(std::max(size_t(1), dir.rfind('/')));
+        } else {
+            dir = next;
+        }
+    }
+    path = dir;
+#else
+    std::replace(path.begin(), path.end(), '\\', '/');
+#endif
+    istringstream parts(path);
+    string part, normalized = !path.empty() && path[0] == '/' ? "/" : "";
+    while (getline(parts, part, '/')) {
+        if (part.empty() || part == ".") continue;
+        if (!normalized.empty() && normalized.back() != '/') normalized += '/';
+        normalized += part;
+    }
+    return normalized;
+}
+
+static bool same_target_path(const string& a, const string& b) {
+    return target_path(a) == target_path(b);
+}
+
+using OutputPaths = vector<pair<string, string>>;  // option name and destination
+
+static void reject_if_output_aliases_input(const OutputPaths& outputs,
+                                           const char* label, const char* input_path) {
+    if (!input_path || !*input_path) return;
+    for (const auto& out : outputs) {
+        if (same_existing_file(out.second, input_path) || same_target_path(out.second, input_path)) {
+            std::cerr << "Error: " << out.first << " output path " << out.second << " would overwrite active "
+                      << label << " input " << input_path << endl;
+            exit(1);
+        }
+    }
+}
 
 void exit_error(char* progr) {
     cout << "Usage " << progr << " [-nodes N]\n\t[-conns C]\n\t[-cwnd cwnd_size]\n\t[-q queue_size]\n\t[-oversubscribed_cc] Use receiver-driven AIMD to reduce total window when trims are not last hop\n\t[-queue_type composite|random|lossless|lossless_input|]\n\t[-tm traffic_matrix_file]\n\t[-topo fat_tree_topo_file]\n\t[-rail servers spines [gpus_per_server]]\n\t[-rail3_topo rail3_topo_file]\n\t[-ocs_topo rail_ocs_topo_file]\n\t[-ocs3_topo rail_ocs3_topo_file]\n\t[-ocs3_dump_reach output_file]\n\t[-mixnet_topo mixnet_topo_file]\n\t[-strat route_strategy (single,rand,perm,pull,ecmp,\n\tecmp_host path_count,ecmp_ar,ecmp_rr,\n\tecmp_host_ar ar_thresh)]\n\t[-log log_level]\n\t[-seed random_seed]\n\t[-end end_time_in_usec]\n\t[-mtu MTU]\n\t[-hop_latency x] per hop wire latency in us,default 1\n\t[-switch_latency x] switching latency in us, default 0\n\t[-host_queue_type  swift|prio|fair_prio]" << endl;
@@ -95,6 +190,7 @@ int main(int argc, char **argv) {
     int packet_size = 9000;
     uint32_t path_entropy_size = 10000000;
     uint32_t no_of_conns = 0, cwnd = 15, no_of_nodes = DEFAULT_NODES;
+    bool nodes_specified = false;
     uint32_t tiers = 3; // we support 2 and 3 tier fattrees
     double logtime = 0.25; // ms;
     stringstream filename(ios_base::out);
@@ -136,6 +232,7 @@ int main(int argc, char **argv) {
     bool use_rail = false;
     uint32_t rail_servers = 0;
     uint32_t rail_gpus_per_server = 8;
+    uint32_t known_gpus_per_server = 0;
     uint32_t rail_spines = 0;
     uint32_t rail_servers_per_tor = 0; // optional: cap hosts per ToR per rail (enables rail split)
 
@@ -158,7 +255,19 @@ int main(int argc, char **argv) {
             rts = true;
             cout << "rts enabled "<< endl;
         } else if (!strcmp(argv[i],"-nodes")) {
-            no_of_nodes = atoi(argv[i+1]);
+            const char* value = i + 1 < argc ? argv[i + 1] : "";
+            const char* digit = value;
+            uint64_t parsed = 0;
+            while (*digit >= '0' && *digit <= '9') {
+                parsed = 10 * parsed + (*digit++ - '0');
+                if (parsed > UINT32_MAX) break;
+            }
+            if (*digit || parsed == 0 || parsed > UINT32_MAX) {
+                cerr << "Invalid -nodes '" << value << "': expected a decimal count in 1.." << UINT32_MAX << endl;
+                return 1;
+            }
+            nodes_specified = true;
+            no_of_nodes = static_cast<uint32_t>(parsed);
             cout << "no_of_nodes "<<no_of_nodes << endl;
             i++;
         } else if (!strcmp(argv[i],"-tiers")) {
@@ -485,11 +594,107 @@ int main(int argc, char **argv) {
         break;
     }
 
-    // prepare the loggers
+    const string out_path = filename.str();
+    const string idmap_path = idmap_path_for_output(out_path);
+    OutputPaths outputs{{"-o", out_path}, {"idmap", idmap_path}};
+#if PRINT_PATHS
+    outputs.emplace_back("paths", out_path + ".paths");
+#endif
+#ifdef FAT_TREE
+    enum class Fabric { Rail3, RailOCS3, MixNet, RailOCS, Rail, FatTreeFile, FatTree };
+    const Fabric active_topology = rail3_topo_file ? Fabric::Rail3 :
+                                   ocs3_topo_file ? Fabric::RailOCS3 :
+                                   mixnet_topo_file ? Fabric::MixNet :
+                                   ocs_topo_file ? Fabric::RailOCS :
+                                   use_rail ? Fabric::Rail :
+                                   topo_file ? Fabric::FatTreeFile : Fabric::FatTree;
+    if (active_topology == Fabric::RailOCS3 && ocs3_dump_reach_file && *ocs3_dump_reach_file)
+        outputs.emplace_back("-ocs3_dump_reach", ocs3_dump_reach_file);
+#endif
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            const auto& a = outputs[i];
+            const auto& b = outputs[j];
+            if (same_existing_file(a.second, b.second) || same_target_path(a.second, b.second)) {
+                cerr << "Error: outputs " << a.first << " " << a.second << " and "
+                     << b.first << " " << b.second << " share a destination" << endl;
+                exit(1);
+            }
+        }
+    }
+#ifndef _WIN32
+    struct stat st, sin_stat;
+    if (stat(idmap_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        cerr << "Error: idmap destination is a directory: " << idmap_path << endl;
+        exit(1);
+    }
+    if (!tm_file && fstat(STDIN_FILENO, &sin_stat) == 0) {
+        for (const auto& out : outputs) {
+            if (stat(out.second.c_str(), &st) == 0 && sin_stat.st_dev == st.st_dev && sin_stat.st_ino == st.st_ino) {
+                cerr << "Error: " << out.first << " output " << out.second << " would overwrite stdin" << endl;
+                exit(1);
+            }
+        }
+    }
+    for (int fd : {STDOUT_FILENO, STDERR_FILENO}) {
+        struct stat fd_stat;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags == -1 || (flags & O_ACCMODE) == O_RDONLY ||
+            fstat(fd, &fd_stat) != 0 || !S_ISREG(fd_stat.st_mode)) continue;
+        for (const auto& out : outputs) {
+            if (stat(out.second.c_str(), &st) == 0 && fd_stat.st_dev == st.st_dev && fd_stat.st_ino == st.st_ino) {
+                cerr << "Error: " << out.first << " output " << out.second << " shares a destination with "
+                     << (fd == STDOUT_FILENO ? "stdout" : "stderr") << endl;
+                exit(1);
+            }
+        }
+    }
+#endif
+    reject_if_output_aliases_input(outputs, "-tm", tm_file);
 
-    cout << "Logging to " << filename.str() << endl;
-    //Logfile 
-    Logfile logfile(filename.str(), eventlist);
+#ifdef FAT_TREE
+    // Read the selected config before Logfile opens -o: it can name other inputs.
+    Rail3Config rail3_cfg;
+    RailOcs3Config ocs3_cfg;
+    MixNetConfig mixcfg;
+    RailOcsConfig ocs_cfg;
+    if (active_topology == Fabric::Rail3) {
+        reject_if_output_aliases_input(outputs, "-rail3_topo", rail3_topo_file);
+        if (!load_rail3_config(rail3_topo_file, rail3_cfg)) {
+            cout << "Failed to load Rail3 topo file: " << rail3_topo_file << endl;
+            exit(1);
+        }
+    } else if (active_topology == Fabric::RailOCS3) {
+        reject_if_output_aliases_input(outputs, "-ocs3_topo", ocs3_topo_file);
+        if (!load_rail_ocs3_config(ocs3_topo_file, ocs3_cfg)) {
+            cout << "Failed to load RailOCS3 topo file: " << ocs3_topo_file << endl;
+            exit(1);
+        }
+        reject_if_output_aliases_input(outputs, "RailOCS3 AggOcsScheduleFile", ocs3_cfg.agg_ocs_schedule_file.c_str());
+        reject_if_output_aliases_input(outputs, "RailOCS3 CoreOcsScheduleFile", ocs3_cfg.core_ocs_schedule_file.c_str());
+    } else if (active_topology == Fabric::MixNet) {
+        reject_if_output_aliases_input(outputs, "-mixnet_topo", mixnet_topo_file);
+        if (!load_mixnet_config(mixnet_topo_file, mixcfg)) {
+            cout << "Failed to load MixNet topo file: " << mixnet_topo_file << endl;
+            exit(1);
+        }
+        reject_if_output_aliases_input(outputs, "MixNet EpGroupMapFile", mixcfg.ep_group_map_file.c_str());
+        reject_if_output_aliases_input(outputs, "MixNet EpsTopoFile", mixcfg.eps_topo_file.c_str());
+        reject_if_output_aliases_input(outputs, "MixNet OcsScheduleFile", mixcfg.ocs_schedule_file.c_str());
+    } else if (active_topology == Fabric::RailOCS) {
+        reject_if_output_aliases_input(outputs, "-ocs_topo", ocs_topo_file);
+        if (!load_rail_ocs_config(ocs_topo_file, ocs_cfg)) {
+            cout << "Failed to load RailOCS topo file: " << ocs_topo_file << endl;
+            exit(1);
+        }
+        reject_if_output_aliases_input(outputs, "RailOCS ScheduleFile", ocs_cfg.schedule_file.c_str());
+    } else if (active_topology == Fabric::FatTreeFile) {
+        reject_if_output_aliases_input(outputs, "-topo", topo_file);
+    }
+#endif
+
+    cout << "Logging to " << out_path << endl;
+    Logfile logfile(out_path, eventlist);
 
     cout << "Linkspeed set to " << linkspeed/1000000000 << "Gbps" << endl;
     logfile.setStartTime(timeFromSec(0));
@@ -536,17 +741,11 @@ int main(int argc, char **argv) {
     }
 #ifdef FAT_TREE
     Topology* top = nullptr;
-    if (rail3_topo_file) {
-        Rail3Config cfg;
-        if (!load_rail3_config(rail3_topo_file, cfg)) {
-            cout << "Failed to load Rail3 topo file: " << rail3_topo_file << endl;
-            exit(1);
-        }
+    if (active_topology == Fabric::Rail3) {
+        const Rail3Config& cfg = rail3_cfg;
+        known_gpus_per_server = cfg.gpus_per_server;
         uint32_t rail_nodes = cfg.pods * cfg.podsize;
-        if (no_of_nodes == (uint32_t)DEFAULT_NODES) {
-            no_of_nodes = rail_nodes;
-        }
-        if (no_of_nodes != rail_nodes) {
+        if (nodes_specified && no_of_nodes != rail_nodes) {
             cout << "Error: -nodes (" << no_of_nodes << ") must equal Pods*Podsize ("
                  << rail_nodes << ") for Rail3 topology." << endl;
             exit(1);
@@ -598,17 +797,11 @@ int main(int argc, char **argv) {
                 &eventlist
             );
         }
-    } else if (ocs3_topo_file) {
-        RailOcs3Config cfg;
-        if (!load_rail_ocs3_config(ocs3_topo_file, cfg)) {
-            cout << "Failed to load RailOCS3 topo file: " << ocs3_topo_file << endl;
-            exit(1);
-        }
+    } else if (active_topology == Fabric::RailOCS3) {
+        const RailOcs3Config& cfg = ocs3_cfg;
+        known_gpus_per_server = cfg.gpus_per_server;
         uint32_t rail_nodes = cfg.nodes();
-        if (no_of_nodes == (uint32_t)DEFAULT_NODES) {
-            no_of_nodes = rail_nodes;
-        }
-        if (no_of_nodes != rail_nodes) {
+        if (nodes_specified && no_of_nodes != rail_nodes) {
             cout << "Error: -nodes (" << no_of_nodes << ") must equal Pods*Podsize ("
                  << rail_nodes << ") for RailOCS3 topology." << endl;
             exit(1);
@@ -671,7 +864,7 @@ int main(int argc, char **argv) {
             &eventlist
         );
 
-        if (ocs3_dump_reach_file) {
+        if (ocs3_dump_reach_file && *ocs3_dump_reach_file) {
             auto* topo3 = dynamic_cast<RailOcs3Topology*>(top);
             if (topo3) {
                 topo3->dump_reachability(std::string(ocs3_dump_reach_file), 200, 2048);
@@ -679,16 +872,12 @@ int main(int argc, char **argv) {
                 cout << "WARNING: -ocs3_dump_reach specified but topology is not RailOcs3Topology.\n";
             }
         }
-    } else if (mixnet_topo_file) {
-        MixNetConfig mixcfg;
-        if (!load_mixnet_config(mixnet_topo_file, mixcfg)) {
-            cout << "Failed to load MixNet topo file: " << mixnet_topo_file << endl;
-            exit(1);
-        }
-        if (no_of_nodes == (uint32_t)DEFAULT_NODES) {
+    } else if (active_topology == Fabric::MixNet) {
+        if (!nodes_specified) {
             cout << "Error: MixNet requires explicit -nodes (default is " << DEFAULT_NODES << ")." << endl;
             exit(1);
         }
+        known_gpus_per_server = mixcfg.gpus_per_server;
 
         // Load EP-group map: supports either:
         // - "node group local_port" per line (recommended; local_port should be ep_idx)
@@ -813,17 +1002,11 @@ int main(int argc, char **argv) {
             &logfile,
             &eventlist
         );
-    } else if (ocs_topo_file) {
-        RailOcsConfig cfg;
-        if (!load_rail_ocs_config(ocs_topo_file, cfg)) {
-            cout << "Failed to load RailOCS topo file: " << ocs_topo_file << endl;
-            exit(1);
-        }
+    } else if (active_topology == Fabric::RailOCS) {
+        const RailOcsConfig& cfg = ocs_cfg;
+        known_gpus_per_server = cfg.gpus_per_server;
         uint32_t rail_nodes = cfg.nodes();
-        if (no_of_nodes == (uint32_t)DEFAULT_NODES) {
-            no_of_nodes = rail_nodes;
-        }
-        if (no_of_nodes != rail_nodes) {
+        if (nodes_specified && no_of_nodes != rail_nodes) {
             cout << "Error: -nodes (" << no_of_nodes << ") must equal Servers*GpusPerServer ("
                  << rail_nodes << ") for RailOCS topology." << endl;
             exit(1);
@@ -835,7 +1018,6 @@ int main(int argc, char **argv) {
         simtime_picosec ocs_hop_latency = timeFromNs(cfg.ocs_link_latency_ns ? cfg.ocs_link_latency_ns : cfg.link_latency_ns);
         simtime_picosec ocs_switch_latency = timeFromNs(cfg.ocs_switch_latency_ns ? cfg.ocs_switch_latency_ns : cfg.switch_latency_ns);
 
-        use_rail = true;
         rail_servers = cfg.servers;
         rail_spines = cfg.planes; // reuse as number of parallel planes/paths
         rail_gpus_per_server = cfg.gpus_per_server;
@@ -890,17 +1072,14 @@ int main(int argc, char **argv) {
             &logfile,
             &eventlist
         );
-    } else if (use_rail) {
+    } else if (active_topology == Fabric::Rail) {
         if (rail_servers == 0 || rail_spines == 0 || rail_gpus_per_server == 0) {
             cout << "Invalid -rail args. Expect -rail <servers> <spines> [gpus_per_server]" << endl;
             exit_error(argv[0]);
         }
         uint32_t rail_nodes = rail_servers * rail_gpus_per_server;
-        if (no_of_nodes == (uint32_t)DEFAULT_NODES) {
-            // User didn't override -nodes; auto-set for convenience.
-            no_of_nodes = rail_nodes;
-        }
-        if (no_of_nodes != rail_nodes) {
+        known_gpus_per_server = rail_gpus_per_server;
+        if (nodes_specified && no_of_nodes != rail_nodes) {
             cout << "Error: -nodes (" << no_of_nodes << ") must equal servers*gpus_per_server ("
                  << rail_nodes << ") for rail topology." << endl;
             exit(1);
@@ -919,7 +1098,7 @@ int main(int argc, char **argv) {
             &logfile,
             &eventlist
         );
-    } else if (topo_file) {
+    } else if (active_topology == Fabric::FatTreeFile) {
         top = FatTreeTopology::load(topo_file, qlf, eventlist, queuesize, qt, snd_type);
     } else {
         FatTreeTopology::set_tiers(tiers);
@@ -952,6 +1131,18 @@ int main(int argc, char **argv) {
     VL2Topology* top = new VL2Topology(lf, &eventlist,ff);
 #endif
 
+    if (!top) {
+        cerr << "Error: failed to construct topology" << endl;
+        return 1;
+    }
+    const uint32_t topology_nodes = top->no_of_nodes();
+    if (nodes_specified && no_of_nodes != topology_nodes) {
+        cerr << "Error: -nodes (" << no_of_nodes << ") does not match topology ("
+             << topology_nodes << " nodes)" << endl;
+        return 1;
+    }
+    no_of_nodes = topology_nodes;
+
     if (log_switches) {
         top->add_switch_loggers(logfile, timeFromUs(20.0));
     }
@@ -979,14 +1170,14 @@ int main(int argc, char **argv) {
     if (tm_file){
         cout << "Loading connection matrix from  " << tm_file << endl;
 
-        if (!conns->load(tm_file)){
+        if (!conns->load(tm_file, true)){
             cout << "Failed to load connection matrix " << tm_file << endl;
             exit(-1);
         }
     }
     else {
         cout << "Loading connection matrix from  standard input" << endl;        
-        conns->load(cin);
+        conns->load(cin, true);
     }
 
     if (conns->N != no_of_nodes){
@@ -1021,7 +1212,16 @@ int main(int argc, char **argv) {
 
     for (size_t c = 0; c < all_conns->size(); c++){
         connection* crt = all_conns->at(c);
+        if (crt->src < 0 || crt->dst < 0 || (uint32_t)crt->src >= no_of_nodes || (uint32_t)crt->dst >= no_of_nodes) {
+            cerr << "Error: flow " << crt->src << "->" << crt->dst << " outside topology with " << no_of_nodes << " nodes" << endl;
+            exit(1);
+        }
         if (crt->intra_server) {
+            if (known_gpus_per_server && (uint32_t)crt->src / known_gpus_per_server != (uint32_t)crt->dst / known_gpus_per_server) {
+                cerr << "Error: intra-server flow " << crt->src << "->" << crt->dst << " crosses servers ("
+                     << known_gpus_per_server << " GPUs per server)" << endl;
+                exit(1);
+            }
             continue;
         }
         int src = crt->src;
@@ -1068,14 +1268,23 @@ int main(int argc, char **argv) {
     }
 
     map <flowid_t, TriggerTarget*> flowmap;
+    IntraServerCoordinator intra_coordinator(eventlist);
+    map<int, unique_ptr<IntraServerSenderEgress>> egresses;
 
     for (size_t c = 0; c < all_conns->size(); c++){
         connection* crt = all_conns->at(c);
         int src = crt->src;
         int dest = crt->dst;
         if (crt->intra_server) {
+            IntraServerSenderEgress* egress = nullptr;
+            if (crt->has_intra_server_gps) {
+                auto& sender = egresses[src];
+                if (!sender) sender.reset(new IntraServerSenderEgress(intra_coordinator));
+                egress = sender.get();
+            }
             IntraServerTransfer* transfer = new IntraServerTransfer(
-                eventlist, "intra_" + ntoa(src) + "_" + ntoa(dest), crt->flowid, crt->size, crt->intra_server_ps);
+                eventlist, "intra_" + ntoa(src) + "_" + ntoa(dest), crt->flowid, crt->size,
+                egress ? crt->intra_server_lat_ps : crt->intra_server_ps, egress, crt->intra_server_tx_ps, c);
             if (crt->flowid) {
                 assert(flowmap.find(crt->flowid) == flowmap.end());
                 flowmap[crt->flowid] = transfer;
@@ -1084,6 +1293,13 @@ int main(int argc, char **argv) {
                 conns->getTrigger(crt->trigger, eventlist)->add_target(*transfer);
             } else {
                 transfer->start_at(crt->start);
+            }
+            if (crt->send_start_trigger) {
+                if (!crt->has_intra_server_gps) {
+                    cerr << "Error: send_start_trigger is unsupported on fixed-duration intra_server_ps flows" << endl;
+                    exit(1);
+                }
+                transfer->add_start_trigger(*conns->getTrigger(crt->send_start_trigger, eventlist));
             }
             if (crt->send_done_trigger) {
                 transfer->add_done_trigger(*conns->getTrigger(crt->send_done_trigger, eventlist));
@@ -1236,7 +1452,10 @@ int main(int argc, char **argv) {
         delete path_refcounts[ix];
     }
 
-    Logged::dump_idmap();
+    if (!Logged::dump_idmap(idmap_path)) {
+        cerr << "Error: failed to write idmap file " << idmap_path << endl;
+        exit(1);
+    }
     // Record the setup
     int pktsize = Packet::data_packet_size();
     logfile.write("# pktsize=" + ntoa(pktsize) + " bytes");

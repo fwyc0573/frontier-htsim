@@ -27,7 +27,7 @@ class LoggedManager {
 public:
     LoggedManager();
     void add_logged(Logged* logged);
-    void dump_idmap();
+    bool dump_idmap(const string& filename = "idmap.txt");
 private:
     vector<Logged*> _idmap;
 };
@@ -43,7 +43,7 @@ class Logged {
     // usually things get their own IDs, but flows, for example, get associated with the sender ID
     void set_id(id_t id) {assert(id < LASTIDNUM); _log_id = id;}
     string _name;
-    static void dump_idmap() {_logged_manager.dump_idmap();}
+    static bool dump_idmap(const string& filename = "idmap.txt") {return _logged_manager.dump_idmap(filename);}
  private:
     id_t _log_id;
     static id_t LASTIDNUM;

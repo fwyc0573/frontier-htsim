@@ -103,15 +103,18 @@ def test_each_step_waits_for_its_data_and_for_the_senders_previous_step(tmp_path
     assert all("send_start_trigger" not in f for f in flows if is_local(f, gpus))
     for flow in flows:
         assert flow["size"] == CHUNK
-        assert flow.get("intra_server_ps") == (hop_ps(1) if is_local(flow, gpus) else None)
+        assert (flow.get("intra_server_lat_ps"), flow.get("intra_server_tx_ps")) == (
+            (1_000_000, 10_000_000) if is_local(flow, gpus) else (None, None))
 
 
 @pytest.mark.parametrize(("nchannels", "shared"), [(8, 7), (16, 14)])
 def test_channels_share_the_sender_nvlink_egress(tmp_path, nchannels, shared):
     flows, _ = matrix(tmp_path, gpus=8, nchannels=nchannels)
     local = [f for f in flows if is_local(f, 8)]
-    assert len(local) == nchannels * 14 * 15 and {f["intra_server_ps"] for f in local} == {hop_ps(shared)}
-    assert all("intra_server_ps" not in f for f in flows if not is_local(f, 8))
+    assert len(local) == nchannels * 14 * 15
+    assert set(Counter(f["src"] for f in local if f.get("start") == 0).values()) == {shared}
+    assert {(f["intra_server_lat_ps"], f["intra_server_tx_ps"]) for f in local} == {(1_000_000, 10_000_000)}
+    assert all("intra_server_tx_ps" not in f for f in flows if not is_local(f, 8))
 
 
 def bytes_sent_per_step(flows, n):
@@ -135,25 +138,27 @@ def test_local_hop_time_uses_the_stripe_bytes_of_the_sharing_channels(tmp_path):
     # 8264 bytes on 16 channels give 8 stripes of 517 and 8 of 516. Each sender leaves its
     # server on two channels, one of each size, so its NVLink egress carries 8264 - 1033 bytes.
     flows, _ = matrix(tmp_path, gpus=8, nchannels=16, tensor_bytes=8264)
-    hop = round((NVLINK_LATENCY_US + 7231 / (NVLINK_BW_GBPS * 1e3)) * 1e6)
-    assert {f["intra_server_ps"] for f in flows if is_local(f, 8)} == {hop}
+    local = [f for f in flows if is_local(f, 8)]
+    assert {(f["size"], f["intra_server_tx_ps"]) for f in local} == {(516, 5160), (517, 5170)}
+    assert {f["intra_server_lat_ps"] for f in local} == {1_000_000}
+    assert sum(f["size"] for f in local if f["src"] == 0 and f.get("start") == 0) == 7231
 
 
 def test_without_an_nvlink_model_local_hops_take_no_time(tmp_path):
     flows, _ = matrix(tmp_path, nvlink_hop=None)
-    assert [f["intra_server_ps"] for f in flows if is_local(f, 2)] == [0] * 6
+    assert [(f["intra_server_lat_ps"], f["intra_server_tx_ps"]) for f in flows if is_local(f, 2)] == [(0, 0)] * 6
 
 
 def test_network_local_hops_stay_chained_flows(tmp_path):
     flows, triggers = matrix(tmp_path, nvlink_hop=None, exclude_intra_server=False)
-    assert all("intra_server_ps" not in f and f["size"] == CHUNK for f in flows)
+    assert all(not any(k.startswith("intra_server_") for k in f) and f["size"] == CHUNK for f in flows)
     assert len(triggers) == 8 and set(triggers.values()) == {"barrier count 2"}
 
 
 def test_one_server_group_keeps_step_barriers(tmp_path):
     flows, triggers = matrix(tmp_path, servers=1, gpus=4)
     assert {t.split()[0] for t in triggers.values()} == {"barrier"}
-    assert all("intra_server_ps" not in f for f in flows)
+    assert all(not any(k.startswith("intra_server_") for k in f) for f in flows)
 
 
 def scenario(out_dir, *, servers, gpus):
@@ -202,29 +207,32 @@ def test_the_scenario_accepts_a_zero_hop_latency(tmp_path):
     (NVLINK_LATENCY_US, 0.0), (NVLINK_LATENCY_US, math.nan), (NVLINK_LATENCY_US, math.inf),
     (NVLINK_LATENCY_US, None),
 ])
-def test_the_runner_rejects_an_invalid_local_hop_before_writing_a_matrix(tmp_path, latency_us, bw_GBps):
+def test_the_runner_rejects_an_invalid_local_hop_before_writing_a_matrix(tmp_path, latency_us, bw_GBps, monkeypatch, capsys):
+    monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", lambda *a, **kw: pytest.fail("must not launch"))
     spec = scenario(tmp_path, servers=2, gpus=2).to_runner_spec()
     spec["intra_server"] = {"nvlink_latency_us": latency_us, "nvlink_bw_GBps": bw_GBps}
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(spec))
     assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 2
+    assert "nvlink" in capsys.readouterr().err.lower()
     assert not list(tmp_path.rglob("*.cm"))
 
 
-def test_the_runner_rejects_a_local_hop_beyond_the_picosecond_count_before_writing_a_matrix(tmp_path):
+def test_the_runner_rejects_a_local_hop_beyond_the_picosecond_count_before_writing_a_matrix(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(htsim_runner, "_run_with_heartbeat", lambda *a, **kw: pytest.fail("must not launch"))
     spec = scenario(tmp_path, servers=2, gpus=2).to_runner_spec()
     spec["intra_server"] = {"nvlink_latency_us": 1e20, "nvlink_bw_GBps": NVLINK_BW_GBPS}
     path = tmp_path / "scenario.json"
     path.write_text(json.dumps(spec))
-    with pytest.raises(ValueError, match="^a local hop of 1e\\+20 us exceeds the 64-bit picosecond count"):
-        htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")])
+    assert htsim_runner.main(["--spec", str(path), "--out-dir", str(tmp_path / "out")]) == 2
+    assert "Error: a local hop of 1e+20 us exceeds the 64-bit picosecond count" in capsys.readouterr().err
     assert not list(tmp_path.rglob("*.cm"))
 
 
 def test_a_local_hop_inside_the_picosecond_count_is_written_as_it_is(tmp_path):
     flows, _ = matrix(tmp_path, nvlink_hop=(1.8e13, NVLINK_BW_GBPS))
-    hops = {f["intra_server_ps"] for f in flows if "intra_server_ps" in f}
-    assert hops == {round((1.8e13 + CHUNK / (NVLINK_BW_GBPS * 1e3)) * 1e6)}
+    hops = {(f["intra_server_lat_ps"], f["intra_server_tx_ps"]) for f in flows if is_local(f, 2)}
+    assert hops == {(round(1.8e13 * 1e6), 10_000_000)}
 
 
 @pytest.mark.skipif(not SIMULATOR.exists(), reason="htsim_ndp has not been built")
@@ -258,15 +266,52 @@ def test_local_copies_of_one_sender_and_channel_never_overlap(tmp_path):
     predict_collective_time(replace(spec, collective=replace(spec.collective, nchannels=16, tensor_bytes=4 * CHUNK)),
                             repo_root=REPO)
     n = 16
-    duration = {}
-    for tokens in (line.split() for line in (tmp_path / "tm.cm").read_text().splitlines()):
-        if tokens and "->" in tokens[0] and "intra_server_ps" in tokens:
-            fields = dict(zip(tokens[1::2], map(int, tokens[2::2])))
-            duration[fields["id"]] = fields["intra_server_ps"] / 1e6
-    end = {int(m.group(2)): float(m.group(3))
-           for m in map(FINISHED.match, (tmp_path / "run.out").read_text().splitlines()) if m}
-    assert len(end) == 16 * n * (n - 1) and len(duration) == 16 * 14 * (n - 1)
-    for flow, hop in duration.items():
-        if (flow - 1) % (n * (n - 1)) >= n:
-            # The same channel and position one step earlier. htsim prints six digits.
-            assert end[flow] - hop >= end[flow - n] - 2e-5 * end[flow]
+    flows, _ = read_matrix(tmp_path / "tm.cm")
+    out = (tmp_path / "run.out").read_text().splitlines()
+    end = {int(m[2]): float(m[3]) for m in map(FINISHED.match, out) if m}
+    received = {int(m[1]): float(m[2]) for m in map(RECEIVED.match, out) if m}
+    incoming = {f["recv_done_trigger"]: received[f["id"]] for f in flows if "recv_done_trigger" in f}
+    local = [f for f in flows if is_local(f, 8)]
+    assert len(end) == 16 * n * (n - 1) and len(local) == 16 * 14 * (n - 1)
+    for f in local:
+        i = f["id"]
+        start = max(end[i - n], incoming[f["trigger"]]) if "trigger" in f else 0.0
+        tx, lat = f["intra_server_tx_ps"] / 1e6, f["intra_server_lat_ps"] / 1e6
+        # No local service before both dependencies; at most 14 sharing channels.
+        tolerance = 2e-5 * end[i]  # htsim prints six significant digits
+        assert start + lat + tx - tolerance <= end[i] <= start + lat + 14 * tx + tolerance
+
+
+@pytest.mark.parametrize('hop', [(2**64 / 1e6, 1.), (0., CHUNK / (2**64 / 1e3)),
+                                 (1e13, CHUNK / 1e16), (0., 0.), (-1., 1.), (0., -1.),
+                                 (math.nan, 1.), (0., math.nan), (math.inf, 1.), (0., math.inf)])
+def test_emitter_rejects_invalid_components_or_sum_without_writing(tmp_path, hop):
+    with pytest.raises(ValueError):
+        matrix(tmp_path, nvlink_hop=hop)
+    assert not (tmp_path / 'tm.cm').exists()
+
+
+@pytest.mark.parametrize('fields', [dict(intra_server_lat_ps=0), dict(intra_server_tx_ps=0),
+    dict(intra_server_ps=0, intra_server_lat_ps=0, intra_server_tx_ps=0),
+    dict(intra_server_lat_ps=2**64-1, intra_server_tx_ps=1)])
+def test_flow_rejects_incomplete_ambiguous_or_overflowing_local_timing(fields):
+    with pytest.raises(ValueError):
+        htsim_runner.FlowDef(0, 1, 5, start=0, **fields)
+
+
+def test_fabric_total_excludes_both_local_formats_even_at_zero_time(tmp_path):
+    flow = htsim_runner.FlowDef
+    path = tmp_path / 'tm.cm'
+    htsim_runner._write_tm(path, nodes=4, triggers=[], flows=[flow(0, 1, 99, start=0, intra_server_ps=0),
+        flow(0, 1, 23, start=0, intra_server_lat_ps=0, intra_server_tx_ps=0), flow(0, 2, 17, start=0)])
+    assert htsim_runner._sum_tm_bytes(path) == 17
+
+
+@pytest.mark.skipif(not SIMULATOR.exists(), reason='requires htsim_ndp')
+def test_8264_bytes_on_sixteen_unframed_channels_finish_by_service(tmp_path):
+    from test_ndp_receive_trigger import run
+    flows, _ = matrix(tmp_path, gpus=8, nchannels=16, tensor_bytes=8264)
+    end, _ = run(tmp_path, (tmp_path / 'tm.cm').read_text().splitlines())
+    first = [f for f in flows if f['src'] == 0 and is_local(f, 8) and f.get('start') == 0]
+    # 7 of each size: all 14 share for 5160 ps of service; 7 still need 10 ps each.
+    assert {(f['size'], round(end[f['id']] * 1e6)) for f in first} == {(516, 1_072_240), (517, 1_072_310)}

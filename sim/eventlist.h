@@ -39,6 +39,7 @@ public:
     static void reschedulePendingSource(EventSource &src, simtime_picosec when);
     static void triggerIsPending(TriggerTarget &target);
     static inline simtime_picosec now() {return EventList::_lasteventtime;}
+    static bool hasPendingAt(simtime_picosec when) { return !_pendingsources.empty() && _pendingsources.begin()->first == when; }
     static Handle nullHandle() {return _pendingsources.end();}
 
 

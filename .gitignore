@@ -47,6 +47,8 @@ tests/fixtures/*
 !tests/test_eqds_flow_size.py
 !tests/test_packetized_flow_size.py
 !tests/test_ring_chain_input.py
+!tests/test_intra_server_egress.py
+!tests/test_ring_framing.py
 !tests/test_completed_pricing.py
 !tests/test_rail_latency_flags.py
 !tests/test_group_placement.py

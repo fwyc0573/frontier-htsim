@@ -29,32 +29,34 @@ def run_htsim_runner(
 
     with tempfile.TemporaryDirectory(prefix="collective_sim_core_spec_") as tmp:
         spec_path = Path(tmp) / "scenario.json"
-        spec_path.write_text(json.dumps(spec_to_run, ensure_ascii=False, indent=2))
-        cmd = [sys.executable, str(runner_path), "--spec", str(spec_path)]
+        spec_path.write_text(json.dumps(spec_to_run, ensure_ascii=True, indent=2), encoding="utf-8")
+        cmd = [sys.executable, str(runner_path.resolve()), f"--spec={spec_path}"]
         if out_dir:
-            cmd += ["--out-dir", out_dir]
+            cmd.append(f"--out-dir={out_dir}")
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True)
+        stderr = proc.stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(
                 "htsim_runner failed\n"
                 f"cmd: {' '.join(cmd)}\n"
                 f"returncode: {proc.returncode}\n"
-                f"stderr:\n{proc.stderr[-4000:]}"
+                f"stderr:\n{stderr[-4000:]}"
             )
 
         payload = _extract_json_from_stdout(proc.stdout)
-        payload["_stdout"] = proc.stdout
-        payload["_stderr"] = proc.stderr
+        payload["_stdout"] = proc.stdout.decode("utf-8", errors="replace")
+        payload["_stderr"] = stderr
         return payload
 
 
-def _extract_json_from_stdout(stdout: str) -> Dict[str, Any]:
-    for line in reversed(stdout.splitlines()):
+def _extract_json_from_stdout(stdout: bytes) -> Dict[str, Any]:
+    for line in reversed(stdout.split(b"\n")):
         line = line.strip()
-        if not line:
-            continue
-        if line.startswith("{") and line.endswith("}"):
-            return json.loads(line)
+        if line.startswith(b"{") and line.endswith(b"}"):
+            try:
+                return json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue  # Non-result output need not be UTF-8 or valid JSON.
     raise RuntimeError("no JSON payload found in htsim_runner stdout")
 
