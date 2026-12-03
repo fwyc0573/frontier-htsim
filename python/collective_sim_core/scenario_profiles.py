@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+from math import prod
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .layout import first_domain_group
 from .schema import (
+    INT32_MAX,
     ClusterConfig,
     CollectiveConfig,
     IntraServerConfig,
@@ -15,9 +17,11 @@ from .schema import (
     Scenario,
     TopologyConfig,
     _number_kind,
+    _ranked_profile_layout_fits,
     copy_ring_tuning_record,
     is_ag_rs_ring,
     normalize_placement_order,
+    participant_group,
 )
 
 ScenarioProfileBuilder = Callable[..., Scenario]
@@ -532,15 +536,30 @@ def resolve_ring_tuning_record(
         or not is_ag_rs_ring(collective.kind, collective.allgather_model, collective.reducescatter_model)
     ):
         return None
+    stock_gpus = _BUILTIN_PROFILE_GPUS_PER_SERVER.get(profile_name)
+    if _number_kind(gpus_per_server) != "i" or int(gpus_per_server) != stock_gpus:
+        return None
+    gpus_per_server = int(gpus_per_server)
+    sizes = asdict(parallelism)
+    if any(_number_kind(size) != "i" or int(size) <= 0 for size in sizes.values()):
+        return None
+    nodes = prod(int(size) for size in sizes.values())
+    if nodes > INT32_MAX or nodes % gpus_per_server != 0 or gpus_per_server % int(sizes["tp"]) != 0:
+        return None
+    if (collective.rank_tensor_bytes is not None
+            and not _ranked_profile_layout_fits(parallelism, gpus_per_server, collective=collective)):
+        return None
     if collective.participant_ranks:
-        ranks = collective.participant_ranks
+        try:
+            ranks = participant_group(collective.participant_ranks, nodes=nodes, tensor_bytes=None)
+        except ValueError:
+            return None
     else:
-        valid_dims = {"TP", "CP", "DP", "EP"}
-        dim_sizes = {k.upper(): v for k, v in asdict(parallelism).items()}
+        dim_sizes = {k.upper(): int(v) for k, v in sizes.items()}
         if (
             not collective.domain_dims
             or not collective.placement_order
-            or not all(d in valid_dims for d in collective.domain_dims)
+            or not all(d in dim_sizes for d in collective.domain_dims)
         ):
             return None
         ranks = first_domain_group(
@@ -548,7 +567,7 @@ def resolve_ring_tuning_record(
             domain_dims=collective.domain_dims,
             dim_sizes=dim_sizes,
         ) or (0,)
-    if not ranks or not all(type(r) is int and r >= 0 for r in ranks) or gpus_per_server <= 0:
+    if not ranks or not all(type(r) is int and 0 <= r < nodes for r in ranks):
         return None
     return ring_allgather_record(
         profile_name,
@@ -558,16 +577,20 @@ def resolve_ring_tuning_record(
     )
 
 
-_BUILTIN_SCENARIO_PROFILES = MappingProxyType({
-    "h100_rail":    scenario_profile_h100_rail,
-    "h100_fattree": scenario_profile_h100_fattree,
-    "h800_rail":    scenario_profile_h800_rail,
-    "h800_fattree": scenario_profile_h800_fattree,
-    "h200_rail":    scenario_profile_h200_rail,
-    "a100_rail":    scenario_profile_a100_rail,
-    "a100_fattree": scenario_profile_a100_fattree,
-    "a800_rail":    scenario_profile_a800_rail,
-    "a800_fattree": scenario_profile_a800_fattree,
+_BUILTIN_PROFILE_BUILDERS = (
+    ("h100_rail", scenario_profile_h100_rail, cluster_h100_8gpu),
+    ("h100_fattree", scenario_profile_h100_fattree, cluster_h100_8gpu),
+    ("h800_rail", scenario_profile_h800_rail, cluster_h800_8gpu),
+    ("h800_fattree", scenario_profile_h800_fattree, cluster_h800_8gpu),
+    ("h200_rail", scenario_profile_h200_rail, cluster_h200_8gpu),
+    ("a100_rail", scenario_profile_a100_rail, cluster_a100_8gpu),
+    ("a100_fattree", scenario_profile_a100_fattree, cluster_a100_8gpu),
+    ("a800_rail", scenario_profile_a800_rail, cluster_a800_8gpu),
+    ("a800_fattree", scenario_profile_a800_fattree, cluster_a800_8gpu),
+)
+_BUILTIN_SCENARIO_PROFILES = MappingProxyType({name: builder for name, builder, _ in _BUILTIN_PROFILE_BUILDERS})
+_BUILTIN_PROFILE_GPUS_PER_SERVER = MappingProxyType({
+    name: cluster(1).gpus_per_server for name, _, cluster in _BUILTIN_PROFILE_BUILDERS
 })
 
 _SCENARIO_PROFILE_REGISTRY: Dict[str, ScenarioProfileBuilder] = dict(_BUILTIN_SCENARIO_PROFILES)

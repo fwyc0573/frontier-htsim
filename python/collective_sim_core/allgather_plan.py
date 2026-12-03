@@ -49,6 +49,36 @@ class RingTask:
     stripes: tuple[int, ...]
 
 
+class NoEligibleRingProtocol(ValueError):
+    """No enabled protocol has a representable cost for this transfer."""
+
+
+def select_ring_format(traffic, waves, record):
+    """Lowest finite NCCL single-precision cost, with ties in enum order."""
+    try:
+        waves_f, traffic_f = _to_f32(waves), _to_f32(traffic)
+        if not isfinite(waves_f) or not isfinite(traffic_f):
+            raise OverflowError("ring traffic exceeds single-precision range")
+    except OverflowError as exc:
+        raise ValueError("ring traffic exceeds the range of protocol timing") from exc
+    best_cost, selected = FLT_MAX, None
+    for p in PROTOCOLS:
+        latency, bandwidth = record[p]
+        bw = _to_f32(bandwidth)
+        if bw > 0:
+            cost = _to_f32(_to_f32(_to_f32(latency) * waves_f)
+                           + _to_f32(traffic_f / _to_f32(1000.0 * bw)))
+            if isfinite(cost) and 0 <= cost < best_cost:
+                selected, best_cost = p, cost
+    if selected is None:
+        raise NoEligibleRingProtocol("no eligible ring protocol has finite single-precision cost below FLT_MAX")
+    return selected
+
+
+def ring_channel_threshold(n, wire_format):
+    return RING_THREADS * {"LL": 8 * n, "LL128": 8, "Simple": 64}[wire_format]
+
+
 def _plan_runs(sizes, n, nchannels, record):
     order = sorted(range(len(sizes)), key=lambda i: _traffic_bin(n * sizes[i]))
     waves = _ceil_div(len(order), nchannels)
@@ -59,36 +89,8 @@ def _plan_runs(sizes, n, nchannels, record):
             end += 1
         run = order[begin:end]
         traffic = n * sum(sizes[i] for i in run)
-        protocol = "LL"
-        if record is not None:
-            # NCCL compares costs computed in single precision, in protocol enum order.
-            try:
-                waves_f = _to_f32(waves)
-                traffic_f = _to_f32(traffic)
-                if not isfinite(waves_f) or not isfinite(traffic_f):
-                    raise OverflowError("ring traffic exceeds single-precision range")
-            except OverflowError as exc:
-                raise ValueError("ring traffic exceeds the range of protocol timing") from exc
-
-            best_cost = FLT_MAX
-            best_protocol = None
-            for p in PROTOCOLS:
-                latency, bandwidth = record[p]
-                bw = _to_f32(bandwidth)
-                if not bw > 0.0:
-                    continue
-                lat = _to_f32(latency)
-                denom = _to_f32(_to_f32(1000) * bw)
-                if denom == 0.0:
-                    continue
-                cost = _to_f32(_to_f32(lat * waves_f) + _to_f32(traffic_f / denom))
-                if isfinite(cost) and 0.0 <= cost < best_cost:
-                    best_protocol, best_cost = p, cost
-            if best_protocol is None:
-                raise ValueError("no eligible ring protocol has finite single-precision cost below FLT_MAX")
-            protocol = best_protocol
-        threshold = {"LL": 8 * n, "LL128": 8, "Simple": 64}[protocol]
-        limit = max(1, min(nchannels, traffic // (RING_THREADS * threshold)))
+        protocol = "LL" if record is None else select_ring_format(traffic, waves, record)
+        limit = max(1, min(nchannels, traffic // ring_channel_threshold(n, protocol)))
         for i in run:
             yield i, protocol, limit
         begin = end

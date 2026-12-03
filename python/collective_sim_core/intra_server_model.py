@@ -10,7 +10,8 @@ from .layout import (
     pairwise_transfers,
 )
 from .allgather_plan import channel_work, plan_allgather
-from .schema import Scenario, is_byte_matrix, is_byte_vector
+from .ranked_ring_plan import plan_uniform_grouped_allgather, ranked_ring_mode
+from .schema import Scenario, is_byte_matrix, is_byte_vector, validate_scalar_transfer
 
 
 def _dim_sizes(scenario: Scenario) -> Dict[str, int]:
@@ -112,6 +113,9 @@ def _local_all_to_allv(scenario: Scenario) -> tuple[int, int]:
 
 def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]:
     cfg = scenario.intra_server
+    c = scenario.collective
+    if c.plan is None:
+        validate_scalar_transfer(c.tensor_bytes, c.kind)
 
     if cfg.model in ("legacy_fabric", "ignore"):
         return 0.0, {
@@ -132,11 +136,27 @@ def estimate_intra_server_ms(scenario: Scenario) -> Tuple[float, Dict[str, Any]]
             "note": "htsim times the intra-server hops inside the cross-server nccl_ring chain",
         }
 
-    if is_byte_matrix(scenario.collective.tensor_bytes):
+    rows = c.rank_tensor_bytes
+    payload = c.tensor_bytes
+    mode = ranked_ring_mode(c.kind, rows) if rows is not None else None
+    if mode == "all_zero":
+        steps, bytes_per_rank = 0, 0.0
+    elif mode == "ranked":
+        # Only a fully local group reaches here. Broadcast omits the incoming
+        # edge and Reduce the outgoing edge at each root; both maxima omit min.
+        totals = [sum(row) for row in rows]
+        steps = _estimate_steps(scenario)
+        bytes_per_rank = ((g - 1) * float(totals[0]) if len(set(rows)) == 1 else
+                          float(sum(totals) - min(totals)))
+    elif is_byte_matrix(payload):
         steps, bytes_per_rank = _local_all_to_allv(scenario)
     else:
-        steps = _estimate_steps(scenario)
-        bytes_per_rank = _estimate_intra_bytes_per_rank(scenario)
+        if mode == "uniform_scalar":
+            payload = rows[0][0]
+        elif mode == "uniform_grouped":
+            payload = rows[0]
+        steps = _estimate_steps(scenario, payload)
+        bytes_per_rank = _estimate_intra_bytes_per_rank(scenario, payload)
     # Each validated term enters the arithmetic and the report as the float it stands for, and
     # the effective bandwidth is the one-way bandwidth times the efficiency, as the runner spec
     # writes it.
@@ -263,14 +283,15 @@ def _ring_chain_times_intra_server_hops(scenario: Scenario) -> bool:
     return model == "nccl_ring" and _compute_n_group(scenario) > _compute_g_in_group(scenario)
 
 
-def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:
+def _estimate_intra_bytes_per_rank(scenario: Scenario, payload=None) -> float:
     # g: GPUs per server in the domain group (1 = fully cross-server, no NVLink needed)
     # n: total ranks in the domain group
     # S: servers spanned by the domain group = n / g
     g = float(_compute_g_in_group(scenario))
     n = float(_compute_n_group(scenario))
     S = max(n / g, 1.0)
-    payload = scenario.collective.tensor_bytes
+    if payload is None:
+        payload = scenario.collective.tensor_bytes
     x = float(sum(payload) if is_byte_vector(payload) else payload)
     collective = scenario.collective.kind
 
@@ -324,7 +345,7 @@ def _estimate_intra_bytes_per_rank(scenario: Scenario) -> float:
     raise ValueError(f"Unsupported collective: {collective}")
 
 
-def _estimate_steps(scenario: Scenario) -> int:
+def _estimate_steps(scenario: Scenario, payload=None) -> int:
     """Number of sequential NVLink steps for latency estimation."""
     g = max(_compute_g_in_group(scenario), 1)
     n = max(_compute_n_group(scenario), 1)
@@ -345,8 +366,14 @@ def _estimate_steps(scenario: Scenario) -> int:
             return g - 1
         if S <= 1.0:
             c = scenario.collective
-            if is_byte_vector(c.tensor_bytes) and len(c.tensor_bytes) > 1:
-                tasks = plan_allgather(c.tensor_bytes, n, c.nchannels, scenario.ring_tuning_record)
+            if payload is None:
+                payload = c.tensor_bytes
+            if is_byte_vector(payload) and len(payload) > 1:
+                if c.rank_tensor_bytes is not None:
+                    tasks = plan_uniform_grouped_allgather(payload, n, c.nchannels, scenario.ring_tuning_record,
+                                                          cross_server=False)
+                else:
+                    tasks = plan_allgather(payload, n, c.nchannels, scenario.ring_tuning_record)
                 return (n - 1) * max(map(len, channel_work(tasks, c.nchannels)))
             return n - 1
         return int(math.ceil((n - 1.0) * (g - 1.0) / g))
