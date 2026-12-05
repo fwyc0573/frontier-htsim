@@ -56,7 +56,13 @@ def predict_collective_time(
     reject_mixed_group_placement(sc)
     # The NVLink estimate needs no run, so a rejected one stops before any input is written.
     intra_ms, intra_assumptions = estimate_intra_server_ms(sc)
-    payload = run_htsim_runner(repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
+    ranked = sc.collective.rank_tensor_bytes
+    if ranked is not None and not any(map(any, ranked)):
+        payload = {"rank_tensor_bytes": [list(row) for row in ranked], "expected_flows": 0, "finished_flows": 0,
+                   "makespan_us": 0.0, "makespan_s": 0.0, "tm_total_bytes": 0, "sender_drain_us": None,
+                   "metrics": {}}
+    else:
+        payload = run_htsim_runner(repo_root=root, spec=sc.to_runner_spec(), out_dir=sc.runner.out_dir)
 
     # A workload without flows is an explicit no-op; any other prices only once every flow finished.
     raw_network_ms = 0.0 if payload.get("expected_flows") == 0 else completed_network_ms(payload)

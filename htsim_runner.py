@@ -26,7 +26,6 @@ import random
 from collections import deque
 from dataclasses import dataclass, replace
 from functools import cache
-from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -62,10 +61,18 @@ from collective_sim_core.fabric_config import (
     _stod_finite,
     _stoul_as_uint32,
 )
+from collective_sim_core.ranked_ring_plan import (
+    effective_uniform_grouped_record, groups_are_cross_server, local_hop_ps as _local_hop_ps,
+    ranked_ring_plan, ring_slice_bytes, validate_local_hop_duration,
+)
 from collective_sim_core.layout import pairwise_transfers
 from collective_sim_core.schema import (
     _number_kind, copy_ring_tuning_record, effective_fattree3_tor_up, group_diagnostics, is_ag_rs_ring, is_byte_matrix,
-    PLACEMENT_DIMS, is_byte_vector, normalize_placement_order, normalize_tensor_bytes, participant_group, stock_hardware_snapshot, unique_dims, validate_tensor_bytes,
+    INT32_MAX, PLACEMENT_DIMS, is_byte_vector, normalize_placement_order, normalize_tensor_bytes, participant_group,
+    _require_positive_int, _UNSET_TENSOR_BYTES, resolve_ndp_network, stock_hardware_snapshot, unique_dims, validate_ndp_mtu,
+    NetworkConfig, TopologyConfig, ranked_group_rows, requires_ring_preflight, validate_rank_tensor_bytes, validate_ring_run,
+    validate_rail_selection, validate_ring_options, validate_ring_tuning_record, validate_run_intervals,
+    validate_tensor_bytes, validate_operand, normalize_rank_tensor_bytes, grouped_allgather_bytes,
 )
 
 DIM_TP = "TP"
@@ -74,10 +81,11 @@ DIM_DP = "DP"
 DIM_EP = "EP"
 KNOWN_DIMS = PLACEMENT_DIMS
 
-_MAX_NDP_MTU = 65_471  # UINT16_MAX minus NdpPacket::ACKSIZE (64 bytes)
-_INT32_MAX = (1 << 31) - 1
-_UINT32_MAX = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
+
+
+class _LegacyDimTuple(tuple):
+    """Frozen snapshot of a non-Sequence dimension input; kept for legacy scalar reuse, rejected on ranked paths."""
 
 
 @dataclass(frozen=True)
@@ -193,10 +201,34 @@ class CollectiveSpec:
     t2g_mode: str = "grouped"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
-        object.__setattr__(self, "placement_order", tuple(self.placement_order))
+        for name in ("domain_dims", "placement_order"):
+            value = getattr(self, name)
+            if isinstance(value, _LegacyDimTuple):
+                continue
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                object.__setattr__(self, name, tuple(value))
+            else:
+                try:
+                    object.__setattr__(self, name, _LegacyDimTuple(value))
+                except TypeError:
+                    pass
         if _number_kind(self.nchannels) == "i":
             object.__setattr__(self, "nchannels", int(self.nchannels))
+
+
+def _check_ranked_spec_dims(spec: CollectiveSpec) -> None:
+    if isinstance(spec.domain_dims, _LegacyDimTuple) or not (
+        isinstance(spec.domain_dims, Sequence) and not isinstance(spec.domain_dims, (str, bytes, bytearray))
+    ):
+        raise ValueError(f"collective.domain_dims must be non-empty with dimensions from {PLACEMENT_DIMS}")
+    if not spec.domain_dims or any(d not in PLACEMENT_DIMS for d in spec.domain_dims):
+        raise ValueError(f"collective.domain_dims must be non-empty with dimensions from {PLACEMENT_DIMS}")
+    if len(set(spec.domain_dims)) != len(spec.domain_dims):
+        raise ValueError("collective.domain_dims must not contain duplicates")
+    if isinstance(spec.placement_order, _LegacyDimTuple) or not (
+        isinstance(spec.placement_order, Sequence) and not isinstance(spec.placement_order, (str, bytes, bytearray))
+    ):
+        raise ValueError(f"collective.placement_order must be non-empty with dimensions from {PLACEMENT_DIMS}")
 
 
 def _parse_dim_list(s: str) -> Tuple[str, ...]:
@@ -209,9 +241,43 @@ def _parse_dim_list(s: str) -> Tuple[str, ...]:
     return tuple(parts)
 
 
+def _parse_runner_dims(value: Any, *, field: str, ranked: bool) -> Tuple[str, ...]:
+    """Parse a CLI dim string or JSON dim array without flattening ranked arrays."""
+    label = f"collective.{field}"
+    if isinstance(value, str):
+        try:
+            dims = _parse_dim_list(value)
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+    elif isinstance(value, (list, tuple)):
+        if ranked:
+            if not value or any(type(item) is not str or item not in PLACEMENT_DIMS for item in value):
+                raise ValueError(f"{label} must be non-empty with dimensions from {PLACEMENT_DIMS}")
+            dims = tuple(value)
+        else:
+            try:
+                dims = _parse_dim_list(",".join(str(x) for x in value))
+            except ValueError as exc:
+                raise ValueError(f"{label}: {exc}") from exc
+    else:
+        raise ValueError(f"{label} must be non-empty with dimensions from {PLACEMENT_DIMS}, got {value!r}")
+    if ranked and len(set(dims)) != len(dims):
+        raise ValueError(f"{label} must not contain duplicates")
+    return dims
+
+
 def _split_rank_text(text: str) -> list[str]:
     """Rank IDs of the command-line option. A spec carries them as an array, never as text."""
     return text.replace(",", " ").split()
+
+
+def _parse_rank_tensor_bytes(text: str) -> tuple[tuple[int, ...], ...]:
+    try:
+        return normalize_rank_tensor_bytes(json.loads(text))
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"expected a JSON array: {exc.msg}") from exc
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _parse_p2p_direction(v: Any) -> str:
@@ -303,6 +369,15 @@ def _validate_layout_dimensions(
         raise ValueError("require gpus_per_server % tp == 0 (so TP can be packed within server)")
 
 
+def _ranked_layout_counts(nodes, servers, gpus_per_server, tp, cp, dp, ep):
+    counts = (("nodes", nodes), ("servers", servers), ("gpus_per_server", gpus_per_server),
+              ("tp", tp), ("cp", cp), ("dp", dp), ("ep", ep))
+    nodes, servers, gpus_per_server, tp, cp, dp, ep = (_require_positive_int(v, label=k) for k, v in counts)
+    _validate_layout_dimensions(nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
+                                tp=tp, cp=cp, dp=dp, ep=ep)
+    return nodes, servers, gpus_per_server, tp, cp, dp, ep
+
+
 def _build_layout(
     *,
     nodes: int,
@@ -346,7 +421,7 @@ def _groups_for_domain(
     coord_to_node: Dict[Tuple[int, int, int, int], int],
 ) -> list[list[int]]:
     sizes = {DIM_TP: tp, DIM_CP: cp, DIM_DP: dp, DIM_EP: ep}
-    dom = tuple(domain_dims)
+    dom = unique_dims(domain_dims)
     compl = tuple(d for d in KNOWN_DIMS if d not in dom)
 
     fixed_list = _iter_coords(compl, sizes)
@@ -417,8 +492,7 @@ class FlowDef:
         if lat is not None or tx is not None:
             if self.intra_server_ps is not None or type(lat) is not int or type(tx) is not int:
                 raise ValueError("a local GPS hop requires both integer lat_ps and tx_ps, without intra_server_ps")
-            if min(lat, tx) < 0 or lat + tx >= 2**64:
-                raise ValueError("local propagation plus serialization exceeds the unsigned 64-bit picosecond count")
+            validate_local_hop_duration(lat, tx)
 
 
 def _write_tm(cm_path: Path, *, nodes: int, flows: list[FlowDef], triggers: list[TriggerDef]) -> None:
@@ -635,20 +709,12 @@ def _emit_ring_steps(
             ))
 
 
-def _local_hop_ps(size, nvlink_hop):
-    if nvlink_hop is None:
-        return 0, 0
-    try:
-        lat_us, bw = map(float, nvlink_hop)
-        if not math.isfinite(bw) or bw <= 0:
-            raise ValueError("NVLink bandwidth must be positive and finite")
-        tx_us = float(size) / (bw * 1e3)
-    except OverflowError as exc:
-        raise ValueError("local NVLink hop is outside the finite timing range") from exc
-    for us in (lat_us, tx_us):
-        if not 0 <= us * 1e6 < 2**64:
-            raise ValueError(f"a local hop of {us} us exceeds the 64-bit picosecond count htsim_ndp reads")
-    return round(lat_us * 1e6), round(tx_us * 1e6)
+def _framed_ring_bytes(stripe, protocol):
+    size = wire_bytes(stripe, protocol)
+    if size > _UINT64_MAX:
+        raise ValueError(f"stripe of {stripe} bytes with protocol {protocol} has {size} framed wire bytes; "
+                         f"native maximum is {_UINT64_MAX}")
+    return size
 
 
 def _emit_ring_chain(
@@ -677,14 +743,7 @@ def _emit_ring_chain(
     def is_local(ring: list[int], i: int) -> bool:
         return node_to_server[ring[i]] == node_to_server[ring[(i + 1) % n]]
 
-    def framed_size(stripe: int, protocol: Optional[str]) -> int:
-        size = wire_bytes(stripe, protocol)
-        if size > _UINT64_MAX:
-            raise ValueError(f"stripe of {stripe} bytes with protocol {protocol} has {size} framed wire bytes; "
-                             f"native maximum is {_UINT64_MAX}")
-        return size
-
-    channel_sizes = [[framed_size(stripe, protocol) for stripe, protocol in items] for items in work]
+    channel_sizes = [[_framed_ring_bytes(stripe, protocol) for stripe, protocol in items] for items in work]
     for ring, sizes in zip(rings, channel_sizes):
         if not sizes:
             continue
@@ -712,6 +771,51 @@ def _emit_ring_chain(
                     recv_done_trigger=release[(i + 1) % n].get(step + 1),
                     intra_server_lat_ps=lat, intra_server_tx_ps=tx,
                 ))
+
+
+def _emit_root_stripe(path, size, nvlink_hop, node_to_server, flows, triggers, *, time_local_hops):
+    """Pipeline one framed root/channel stripe along its n-1 directed hops."""
+    hops = len(path) - 1
+    step = ring_slice_bytes(size)
+    slices = (size + step - 1) // step
+    # In slice-major order each flow except the first has one trigger. A middle
+    # flow waits for both its predecessor's bytes and the previous slice's ACK.
+    base = len(triggers)
+    for s in range(slices):
+        chunk = min(step, size - s * step)
+        for h, (src, dst) in enumerate(zip(path, path[1:])):
+            gate = base + s * hops + h
+            deps = int(h > 0) + int(s > 0)
+            if deps:
+                triggers.append(TriggerDef(gate, "barrier", 2) if deps == 2 else TriggerDef(gate, "oneshot"))
+            lat, tx = (_local_hop_ps(chunk, nvlink_hop)
+                       if time_local_hops and node_to_server[src] == node_to_server[dst] else (None, None))
+            flows.append(FlowDef(src, dst, chunk, start=None if deps else 0, trigger=gate if deps else None,
+                                 send_done_trigger=gate + hops if s + 1 < slices else None,
+                                 recv_done_trigger=gate + 1 if h + 1 < hops else None,
+                                 intra_server_lat_ps=lat, intra_server_tx_ps=tx))
+
+
+def _emit_ranked_ring_hops(plan, group, by_server, server_ids, node_to_server, spec, flows, triggers, packet_limit):
+    transfers = [t for stage in plan.stages for t in stage.transfers]
+    channels = min(spec.nchannels, max(t.first_channel + len(t.stripes) for t in transfers))
+    rings = _build_channel_rings(by_server, server_ids, channels)
+    sync_only = len(server_ids) == 1 and spec.exclude_intra_server
+    for channel, ring in enumerate(rings):
+        positions = {rank: i for i, rank in enumerate(ring)}
+        for transfer in transfers:
+            index = (channel - transfer.first_channel) % spec.nchannels
+            if index >= len(transfer.stripes):
+                continue
+            root = positions[group[transfer.rank]]
+            first = root if spec.collective_type == "allgather" else (root + 1) % len(ring)
+            path = ring[first:] + ring[:first]
+            size = (_INTRA_SERVER_BYTES if sync_only else
+                    _framed_ring_bytes(transfer.stripes[index], transfer.protocol))
+            if size > packet_limit:
+                raise ValueError(f"ranked ring stripe size {size} exceeds the packet-rounded limit {packet_limit}")
+            _emit_root_stripe(path, size, spec.nvlink_hop, node_to_server, flows, triggers,
+                              time_local_hops=not sync_only and spec.exclude_intra_server)
 
 
 def _emit_server_ring_steps(
@@ -785,21 +889,48 @@ def _collective_flows(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] = _UNSET_TENSOR_BYTES,
+    rank_tensor_bytes: Optional[Sequence[int] | Sequence[Sequence[int]]] = None,
     seed: int,
+    packet_limit: int = _UINT64_MAX,
 ) -> Tuple[list[FlowDef], list[TriggerDef]]:
-    groups, node_to_server, coord_to_node = _resolve_collective_groups(
-        spec, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
-        tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes,
-    )
+    if tensor_bytes is _UNSET_TENSOR_BYTES:
+        tensor_bytes = None
+    explicit_ranks: tuple[int, ...] = ()
+    if rank_tensor_bytes is not None:
+        validate_operand(tensor_bytes, rank_tensor_bytes, spec.plan, kind=spec.collective_type)
+        nodes, servers, gpus_per_server, tp, cp, dp, ep = _ranked_layout_counts(
+            nodes, servers, gpus_per_server, tp, cp, dp, ep)
+        dim_sizes = {"TP": tp, "CP": cp, "DP": dp, "EP": ep}
+        _check_ranked_spec_dims(spec)
+        rank_tensor_bytes, explicit_ranks, _ = ranked_group_rows(
+            spec, spec.collective_type, rank_tensor_bytes, nodes=nodes, dim_sizes=dim_sizes)
+        if nodes > INT32_MAX:
+            raise ValueError(f"traffic matrix requires nodes in 1..{INT32_MAX}, got {nodes}")
+        if spec.nvlink_hop is not None:
+            _local_hop_ps(0, spec.nvlink_hop)
+        if spec.ring_tuning_record is not None:
+            validate_ring_tuning_record(spec.ring_tuning_record)
+    if explicit_ranks:
+        groups = [list(explicit_ranks)]
+        node_to_server = {rank: rank // gpus_per_server for rank in explicit_ranks}
+        coord_to_node = {}
+    else:
+        groups, node_to_server, coord_to_node = _resolve_collective_groups(
+            spec, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
+            tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes,
+        )
+    if rank_tensor_bytes is None:
+        validate_operand(tensor_bytes, rank_tensor_bytes, spec.plan, kind=spec.collective_type)
+        if tensor_bytes is not None and spec.plan is None:
+            tensor_bytes = validate_tensor_bytes(tensor_bytes, spec.collective_type, spec.allgather_model,
+                                                 spec.alltoall_model, spec.nchannels, len(groups[0]),
+                                                 reducescatter_model=spec.reducescatter_model)
 
     flows: list[FlowDef] = []
     triggers: list[TriggerDef] = []
-    tensor_bytes = validate_tensor_bytes(tensor_bytes, spec.collective_type, spec.allgather_model,
-                                         spec.alltoall_model, spec.nchannels, len(groups[0]),
-                                         reducescatter_model=spec.reducescatter_model)
     if spec.plan is not None:
-        if spec.collective_type != "plan" or tensor_bytes != 0 or spec.participant_ranks:
+        if spec.collective_type != "plan" or spec.participant_ranks:
             raise ValueError("Plan cannot use scalar payload/participant override")
         if (nodes, servers, gpus_per_server, tp, cp, dp, ep) != (16, 2, 8, 8, 1, 2, 1):
             raise ValueError("Step plan requires two-node TP8/DP2")
@@ -1051,8 +1182,23 @@ def _collective_flows(
                                      exclude_intra_server=spec.exclude_intra_server, flows=flows)
     elif spec.collective_type in ("allgather", "reducescatter"):
         model = spec.allgather_model if spec.collective_type == "allgather" else spec.reducescatter_model
-        # Domain groups have identical rank counts and operands; only their placement changes.
-        planned_stripes = None
+        @cache
+        def ranked_work(n, cross_server):
+            return ranked_ring_plan(spec.collective_type, rank_tensor_bytes, n, spec.nchannels,
+                                    spec.ring_tuning_record, cross_server)
+
+        # All groups share shard geometry; a bound record applies to scalar shards only across servers.
+        @cache
+        def channel_work(payload, n, cross_server):
+            nch = spec.nchannels
+            if is_byte_vector(payload) and len(payload) > 1:
+                return channel_stripes(plan_allgather(payload, n, nch, spec.ring_tuning_record), nch)
+            size = payload[0] if is_byte_vector(payload) else payload
+            if cross_server and spec.ring_tuning_record is not None and size > 0:
+                return channel_stripes(plan_allgather([size], n, nch, spec.ring_tuning_record), nch)
+            q, r = divmod(size, nch)
+            return [[(q + (c < r), None)] for c in range(min(nch, size))]
+
         for g in groups:
             n = len(g)
             if n <= 1:
@@ -1086,20 +1232,20 @@ def _collective_flows(
             # --- nccl_ring: multi-channel ring, exact byte stripes over the nonempty channels ---
             if model == "nccl_ring":
                 nch = spec.nchannels
-                grouped = is_byte_vector(tensor_bytes) and len(tensor_bytes) > 1
-                scalar = tensor_bytes[0] if is_byte_vector(tensor_bytes) else tensor_bytes
-                if isinstance(scalar, Integral) and not isinstance(scalar, bool):
-                    scalar = int(scalar)
-                if grouped or (len(server_ids) > 1 and spec.ring_tuning_record is not None
-                               and type(scalar) is int and scalar > 0):
-                    if planned_stripes is None:
-                        logical = tensor_bytes if grouped else [scalar]
-                        planned_stripes = channel_stripes(plan_allgather(logical, n, nch, spec.ring_tuning_record), nch)
-                    work = planned_stripes
+                cross_server = len(server_ids) > 1
+                if rank_tensor_bytes is not None:
+                    plan = ranked_work(n, cross_server)
+                    if plan.is_noop:
+                        continue
+                    if plan.mode == "ranked":
+                        _emit_ranked_ring_hops(plan, g, by_server, server_ids, node_to_server,
+                                               spec, flows, triggers, packet_limit)
+                        continue
+                    work = (channel_stripes(plan.grouped_tasks, nch) if plan.mode == "uniform_grouped"
+                            else channel_work(rank_tensor_bytes[0][0], n, cross_server))
                 else:
-                    work = [[(b, None)] for b in (scalar // nch + (c < scalar % nch)
-                                           for c in range(nch)) if b]
-                rings = _build_channel_rings(by_server, server_ids, nch)[:len(work)]
+                    work = channel_work(tensor_bytes, n, cross_server)
+                rings = _build_channel_rings(by_server, server_ids, len(work))
                 if len(server_ids) > 1:
                     _emit_ring_chain(rings, work, node_to_server=node_to_server,
                                      exclude_intra_server=spec.exclude_intra_server,
@@ -1317,6 +1463,8 @@ def _on_receiver_rail(flows: list[FlowDef], *, gpus_per_server: int) -> list[Flo
     A node is one GPU with its NIC, numbered server by server, so a node's rail is its index
     inside its server. A flow inside one server keeps its source.
     """
+    gpus_per_server = int(gpus_per_server)
+
     def on_receiver_rail(flow: FlowDef) -> FlowDef:
         src_server = flow.src // gpus_per_server
         if src_server == flow.dst // gpus_per_server:
@@ -1337,18 +1485,25 @@ def generate_tm_from_spec(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] = _UNSET_TENSOR_BYTES,
+    rank_tensor_bytes: Optional[Sequence[int] | Sequence[Sequence[int]]] = None,
     seed: int,
     rail_selection: str = "sender_gpu",
 ) -> Tuple[Path, int]:
     """Write the traffic matrix of `spec`; `rail_selection` is the scenario's `network.rail_selection`."""
+    if rank_tensor_bytes is not None:
+        raw_tensor = None if tensor_bytes is _UNSET_TENSOR_BYTES else tensor_bytes
+        validate_operand(raw_tensor, rank_tensor_bytes, spec.plan, kind=spec.collective_type)
+    validate_rail_selection(rail_selection)
     flows, triggers = _collective_flows(
         spec=spec, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
-        tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes, seed=seed)
+        tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes, rank_tensor_bytes=rank_tensor_bytes, seed=seed)
     return _write_matrix(out_dir, nodes, gpus_per_server, rail_selection, flows, triggers)
 
 
 def _write_matrix(out_dir, nodes, gpus_per_server, rail_selection, flows, triggers):
+    validate_rail_selection(rail_selection)
+    nodes, gpus_per_server = int(nodes), int(gpus_per_server)
     if rail_selection == "receiver_gpu":
         flows = _on_receiver_rail(flows, gpus_per_server=gpus_per_server)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1700,6 +1855,28 @@ def _load_spec_file(path: str) -> Dict[str, Any]:
     return data
 
 
+def _bind_fattree_radices(args, spec, *, strict_ring):
+    topology = spec.get("topology")
+    for attr, field, default in (("podsize", "podsize", 0), ("tor_down", "tor_down", 16),
+                                 ("tor_up", "tor_up", 0), ("fattree_oversub", "oversub", 1)):
+        value = getattr(args, attr)
+        if strict_ring and args.topology in ("fattree", "fattree3"):
+            if value is None:
+                # Keep a saved null for validate_fattree_dims, after the output paths
+                # are known. Only an explicit CLI value overrides a malformed radix.
+                saved = [source[key] for source in (topology, spec) if isinstance(source, dict)
+                         for key in dict.fromkeys((field, attr)) if key in source]
+                value = None if None in saved else next(iter(saved), default)
+        else:
+            saved = _spec_get(spec, f"topology.{field}", spec.get(attr))
+            if value is None or (not strict_ring and value == 0):
+                if saved is not None and (strict_ring or _number_kind(saved) != "i" or int(saved) != 0):
+                    value = saved
+            if value is None:
+                value = default
+        setattr(args, attr, value)
+
+
 def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> None:
     def set_if_none(attr: str, value: Any) -> None:
         if getattr(args, attr) is None:
@@ -1722,14 +1899,6 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
             setattr(args, attr, value)
 
     set_if_none_or_empty("collective_type", _spec_get(spec, "collective.type", _spec_get(spec, "collective_type", "")))
-    dom = _spec_get(spec, "collective.domain_dims", _spec_get(spec, "domain_dims", ""))
-    if isinstance(dom, list):
-        dom = ",".join(str(x) for x in dom)
-    set_if_none_or_empty("domain_dims", dom)
-    po = _spec_get(spec, "collective.placement_order", _spec_get(spec, "placement_order", ""))
-    if isinstance(po, list):
-        po = ",".join(str(x) for x in po)
-    set_if_none_or_empty("placement_order", po)
     set_if_none("exclude_intra_server", _spec_get(spec, "collective.exclude_intra_server", None))
     # allreduce triggers (optional)
     set_if_none("use_triggers", _spec_get(spec, "collective.use_triggers", _spec_get(spec, "use_triggers", None)))
@@ -1747,8 +1916,29 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none_or_empty("allgather_model", _spec_get(spec, "collective.allgather_model", _spec_get(spec, "allgather_model", "")))
     # reducescatter model (optional)
     set_if_none_or_empty("reducescatter_model", _spec_get(spec, "collective.reducescatter_model", _spec_get(spec, "reducescatter_model", "")))
-    # nchannels (optional; scalar/singleton keeps legacy zero-as-unset merge, multi-task resolves strictly in main)
-    set_if_none_or_int_zero("nchannels", _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None)))
+    set_if_none_or_empty("tensor_bytes", _spec_get(spec, "collective.tensor_bytes", _spec_get(spec, "tensor_bytes", None)))
+    set_if_none("rank_tensor_bytes", _spec_get(spec, "collective.rank_tensor_bytes", spec.get("rank_tensor_bytes")))
+    coll_section = spec.get("collective")
+    for name in ("domain_dims", "placement_order"):
+        if args.rank_tensor_bytes is not None:
+            if isinstance(coll_section, dict) and name in coll_section:
+                raw = coll_section[name]
+                val = "" if raw is None else raw
+            elif name in spec:
+                raw = spec[name]
+                val = "" if raw is None else raw
+            else:
+                val = None if name == "domain_dims" else ""
+            set_if_none(name, val)
+        else:
+            val = _spec_get(spec, f"collective.{name}", _spec_get(spec, name, ""))
+            set_if_none_or_empty(name, val)
+    strict_ring = requires_ring_preflight(args.collective_type, args.tensor_bytes, args.rank_tensor_bytes,
+                                          args.allgather_model, args.reducescatter_model)
+    # Only omission requests a default on a ranked ring. In particular, never
+    # replace an explicit CLI zero with a saved positive job dimension.
+    set_dimension = set_if_none if strict_ring else set_if_none_or_int_zero
+    set_dimension("nchannels", _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None)))
     set_if_none("nvlink_latency_us", _spec_get(spec, "intra_server.nvlink_latency_us", None))
     set_if_none("nvlink_bw_GBps", _spec_get(spec, "intra_server.nvlink_bw_GBps", None))
     # p2p (optional)
@@ -1771,28 +1961,23 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("t2g_unique_until_exhaust", _spec_get(spec, "collective.t2g.unique_until_exhaust", _spec_get(spec, "t2g_unique_until_exhaust", None)))
     set_if_none_or_empty("t2g_mode", _spec_get(spec, "collective.t2g.mode", _spec_get(spec, "t2g_mode", "")))
 
-    set_if_none_or_int_zero("servers", _spec_get(spec, "job.servers", _spec_get(spec, "servers", None)))
-    set_if_none_or_int_zero("gpus_per_server", _spec_get(spec, "job.gpus_per_server", _spec_get(spec, "gpus_per_server", None)))
-    set_if_none_or_int_zero("tp", _spec_get(spec, "parallel.tp", _spec_get(spec, "tp", None)))
-    set_if_none_or_int_zero("cp", _spec_get(spec, "parallel.cp", _spec_get(spec, "cp", None)))
-    set_if_none_or_int_zero("dp", _spec_get(spec, "parallel.dp", _spec_get(spec, "dp", None)))
-    set_if_none_or_int_zero("ep", _spec_get(spec, "parallel.ep", _spec_get(spec, "ep", None)))
-    # An empty transfer is a real collective: it still pays the synchronization
-    # latency, so zero is a payload rather than a missing field. set_if_none_or_zero
-    # would read a spec zero as absent and would let a positive spec value
-    # overwrite an explicit command-line zero, so this field uses the helper that
-    # treats only None and "" as unset.
-    set_if_none_or_empty("tensor_bytes", _spec_get(spec, "collective.tensor_bytes", _spec_get(spec, "tensor_bytes", None)))
+    for section, dims in (("job", ("servers", "gpus_per_server")), ("parallel", ("tp", "cp", "dp", "ep"))):
+        for dim in dims:
+            set_dimension(dim, _spec_get(spec, f"{section}.{dim}", spec.get(dim)))
     set_if_none_or_zero("seed", _spec_get(spec, "seed", _spec_get(spec, "runner.seed", None)))
 
     # A scalar `topology` is the legacy spelling of `topology.type`; a section without a type names none.
     legacy_topology = _spec_get(spec, "topology", "")
     set_if_none_or_empty("topology", _spec_get(spec, "topology.type", legacy_topology if isinstance(legacy_topology, str) else ""))
     fattree = args.topology in ("fattree", "fattree3")
-    set_if_none_or_int_zero("nodes", _spec_get(spec, "job.nodes", _spec_get(spec, "nodes", None)),
-                            empty_is_unset=not fattree)
-    set_if_none_or_zero("spines", _spec_get(spec, "topology.spines", _spec_get(spec, "spines", None)))
-    set_if_none_or_zero("servers_per_tor", _spec_get(spec, "topology.servers_per_tor", _spec_get(spec, "servers_per_tor", None)))
+    nodes = _spec_get(spec, "job.nodes", spec.get("nodes"))
+    if strict_ring:
+        set_if_none("nodes", nodes)
+    else:
+        set_if_none_or_int_zero("nodes", nodes, empty_is_unset=not fattree)
+    set_count = set_if_none if strict_ring else set_if_none_or_zero
+    set_count("spines", _spec_get(spec, "topology.spines", _spec_get(spec, "spines", None)))
+    set_count("servers_per_tor", _spec_get(spec, "topology.servers_per_tor", _spec_get(spec, "servers_per_tor", None)))
     set_if_none_or_empty("ocs_topo_file", _spec_get(spec, "topology.ocs_topo_file", _spec_get(spec, "ocs_topo_file", "")))
     set_if_none_or_empty("rail3_topo_file", _spec_get(spec, "topology.rail3_topo_file", _spec_get(spec, "rail3_topo_file", "")))
     # RailOCS3
@@ -1808,10 +1993,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     # Zero means reuse the hop or switch delay, so an explicit CLI zero stands over the spec.
     set_if_none("mixnet_ocs_link_latency_ns", _spec_get(spec, "topology.mixnet.ocs_link_latency_ns", _spec_get(spec, "mixnet_ocs_link_latency_ns", None)))
     set_if_none("mixnet_ocs_switch_latency_ns", _spec_get(spec, "topology.mixnet.ocs_switch_latency_ns", _spec_get(spec, "mixnet_ocs_switch_latency_ns", None)))
-    for attr, field in (("podsize", "podsize"), ("tor_down", "tor_down"), ("tor_up", "tor_up"),
-                        ("fattree_oversub", "oversub")):
-        set_if_none_or_int_zero(attr, _spec_get(spec, f"topology.{field}", _spec_get(spec, attr, None)),
-                                empty_is_unset=False)
+    _bind_fattree_radices(args, spec, strict_ring=strict_ring)
     # A zero delay is a real value: the rail topology passes it to the binary.
     set_if_none("latency_ns", _spec_get(spec, "topology.latency_ns", _spec_get(spec, "latency_ns", None)))
     set_if_none("switch_latency_ns", _spec_get(spec, "topology.switch_latency_ns", _spec_get(spec, "switch_latency_ns", None)))
@@ -1822,16 +2004,19 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     for attr in ("linkspeed_mbps", "q", "cwnd"):
         if getattr(args, attr) is None:
             value = _spec_get(spec, f"network.{attr}", _spec_get(spec, attr, None))
-            if attr == "linkspeed_mbps" and fattree:
+            if strict_ring:
+                set_if_none(attr, value)
+            elif attr == "linkspeed_mbps" and fattree:
                 set_if_none_or_int_zero(attr, value, empty_is_unset=False)
             else:
                 set_if_none_or_zero(attr, value)
     if args.mtu is None:
         saved_mtu = _spec_get(spec, "network.mtu", _spec_get(spec, "mtu", None))
         # Frontier's integer zero must reach validation; legacy 0.0 and False still mean default.
-        if _number_kind(saved_mtu) == "i" or saved_mtu not in (None, 0, ""):
+        if strict_ring or _number_kind(saved_mtu) == "i" or saved_mtu not in (None, 0, ""):
             args.mtu = saved_mtu
-    set_if_none_or_empty("queue_type", _spec_get(spec, "network.queue_type", _spec_get(spec, "queue_type", "")))
+    (set_if_none if strict_ring else set_if_none_or_empty)(
+        "queue_type", _spec_get(spec, "network.queue_type", spec.get("queue_type")))
     set_if_none("rail_selection", _spec_get(spec, "network.rail_selection", None))
     set_if_none("end_us", _spec_get(spec, "sim.end_us", _spec_get(spec, "end_us", None)))
 
@@ -1841,7 +2026,7 @@ def _merge_spec_into_args(args: argparse.Namespace, spec: Dict[str, Any]) -> Non
     set_if_none("stop_on_finished", _spec_get(spec, "runner.stop_on_finished", None))
     set_if_none("build", _spec_get(spec, "runner.build", None))
     set_if_none_or_empty("out_dir", _spec_get(spec, "runner.out_dir", ""))
-    set_if_none_or_zero("paths", _spec_get(spec, "runner.paths", _spec_get(spec, "paths", None)))
+    set_count("paths", _spec_get(spec, "runner.paths", _spec_get(spec, "paths", None)))
 
 
 def _clean_env() -> Dict[str, str]:
@@ -2385,16 +2570,9 @@ def _check_topology_paths(out_dir, topology, fabric_file, eps_file, ocs_schedule
         _check_path(label, path, config_field=True)
 
 
-def _validate_ndp_mtu(mtu) -> int:
-    if _number_kind(mtu) != "i" or not 1 <= int(mtu) <= _MAX_NDP_MTU:
-        raise ValueError(f"Invalid -mtu '{mtu}': NDP payload "
-                         f"(network.mtu must be a positive integer in 1..{_MAX_NDP_MTU} bytes)")
-    return int(mtu)
-
-
 def _prepare_ndp_matrix(mss: int, **layout):
-    flows, triggers = _collective_flows(**layout)
     last_packet_end = _UINT64_MAX - _UINT64_MAX % mss
+    flows, triggers = _collective_flows(packet_limit=last_packet_end, **layout)
     for i, flow in enumerate(flows, 1):
         if flow.intra_server_ps is None and flow.intra_server_lat_ps is None and flow.size > last_packet_end:
             raise ValueError(f"flow {i} size {flow.size} exceeds the packet-rounded limit {last_packet_end} for MSS {mss}")
@@ -2413,7 +2591,8 @@ def run_htsim(
     cp: int,
     dp: int,
     ep: int,
-    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]],
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] = _UNSET_TENSOR_BYTES,
+    rank_tensor_bytes: Optional[Sequence[int] | Sequence[Sequence[int]]] = None,
     linkspeed_mbps: int,
     mtu: int,
     q_pkts: int,
@@ -2452,8 +2631,32 @@ def run_htsim(
     _prepare_launch: Optional[Callable[[], Optional[str]]] = None,
     _protected_inputs: Sequence[tuple[str, Any]] = (),
 ) -> RunResult:
-    mss = _validate_ndp_mtu(mtu)
-    tensor_bytes = normalize_tensor_bytes(tensor_bytes)
+    if tensor_bytes is _UNSET_TENSOR_BYTES:
+        tensor_bytes = None
+    validate_operand(tensor_bytes, rank_tensor_bytes, collective_spec.plan, kind=collective_spec.collective_type)
+    if tensor_bytes is not None:
+        tensor_bytes = normalize_tensor_bytes(tensor_bytes)
+    check_ring = requires_ring_preflight(collective_spec.collective_type, tensor_bytes, rank_tensor_bytes,
+                                        collective_spec.allgather_model, collective_spec.reducescatter_model)
+    if check_ring:
+        nodes, servers, gpus_per_server, tp, cp, dp, ep = _ranked_layout_counts(
+            nodes, servers, gpus_per_server, tp, cp, dp, ep)
+        net = NetworkConfig(linkspeed_mbps, mtu, q_pkts, cwnd_pkts, rail_selection, queue_type)
+        topo = TopologyConfig(kind=topology, spines=spines, servers_per_tor=servers_per_tor, paths=paths,
+                              podsize=podsize, tor_down=tor_down, tor_up=tor_up, fattree_oversub=oversub,
+                              latency_ns=latency_ns, switch_latency_ns=switch_latency_ns)
+        dim_sizes = {"TP": tp, "CP": cp, "DP": dp, "EP": ep}
+        _check_ranked_spec_dims(collective_spec)
+        rank_tensor_bytes, _, _ = ranked_group_rows(collective_spec, collective_spec.collective_type,
+                                                    rank_tensor_bytes, nodes=nodes, dim_sizes=dim_sizes)
+        linkspeed_mbps, mss, q_pkts, cwnd_pkts = validate_ring_run(
+            topo, net, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
+            collective=collective_spec, op=collective_spec.collective_type, rows=rank_tensor_bytes,
+            dim_sizes=dim_sizes, hop_latency_us=hop_latency_us,
+            switch_latency_us=switch_latency_us, end_us=end_us, heartbeat_s=heartbeat_s,
+            nvlink_hop=collective_spec.nvlink_hop, record=collective_spec.ring_tuning_record)
+    else:
+        mss = validate_ndp_mtu(mtu)
     fabric_file = {"rail3": rail3_topo_file, "rail_ocs": ocs_topo_file, "rail_ocs3": ocs3_topo_file}.get(topology)
     podsize = _require_nonneg_int(podsize, label="topology.podsize")
     tor_down = _require_nonneg_int(tor_down, label="topology.tor_down")
@@ -2471,7 +2674,13 @@ def run_htsim(
     if progress:
         _eprint("[htsim_runner] generating traffic matrix...")
     matrix = _prepare_ndp_matrix(mss, spec=collective_spec, nodes=nodes, servers=servers,
-        gpus_per_server=gpus_per_server, tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes, seed=seed)
+        gpus_per_server=gpus_per_server, tp=tp, cp=cp, dp=dp, ep=ep, tensor_bytes=tensor_bytes,
+        rank_tensor_bytes=rank_tensor_bytes, seed=seed)
+    if check_ring and not matrix[0]:
+        _write_matrix(out_dir, nodes, gpus_per_server, rail_selection, *matrix)
+        return RunResult(finished_flows=0, expected_flows=0, makespan_us=0.0, makespan_s=0.0,
+                         sender_drain_us=None, tm_total_bytes=0, metrics={}, out_dir=str(out_dir),
+                         out_log="", err_log="", queue_type=str(queue_type))
     if _prepare_launch is not None:
         # CLI builds and generated RailOCS inputs must wait until the matrix is admissible.
         generated_topology = _prepare_launch()
@@ -2678,8 +2887,11 @@ def run_htsim(
     metrics: Dict[str, float] = {}
     if makespan_s > 0:
         # Per-rank “effective” (legacy): tensor_bytes per rank / makespan
-        if not is_byte_matrix(tensor_bytes):
-            per_rank = sum(tensor_bytes) if is_byte_vector(tensor_bytes) else tensor_bytes
+        if rank_tensor_bytes is not None:
+            # Mean per-rank shard throughput, reducing to the scalar metric for equal shards.
+            metrics["effective_GBps"] = (sum(map(sum, rank_tensor_bytes)) / len(rank_tensor_bytes) / makespan_s) / 1e9
+        elif not is_byte_matrix(tensor_bytes):
+            per_rank = (sum(tensor_bytes) if is_byte_vector(tensor_bytes) else tensor_bytes) or 0
             metrics["effective_GBps"] = (per_rank / makespan_s) / 1e9
 
         # Correct onwire throughput computed from tm.cm:
@@ -2708,7 +2920,7 @@ def run_htsim(
 _COMMON_BINDING_CLI_FLAGS = (
     "collective_type", "domain_dims", "placement_order",
     "exclude_intra_server", "participant_ranks", "nodes", "servers", "gpus_per_server",
-    "tp", "cp", "dp", "ep", "tensor_bytes",
+    "tp", "cp", "dp", "ep", "tensor_bytes", "rank_tensor_bytes",
 )
 
 _COLLECTIVE_BINDING_CLI_FLAGS = {
@@ -3083,7 +3295,7 @@ def _runner_hardware_diffs(
     ):
         if eff_val != base_val:
             diffs.add(field_name)
-    if str(args.queue_type) != "composite":
+    if str(args.queue_type) != stock_net.get("queue_type", "composite"):
         diffs.add("network.queue_type")
 
     stock_has_nvlink = stock_intra["model"] == "nvlink_analytic"
@@ -3126,12 +3338,6 @@ def _runner_hardware_diffs(
     return tuple(sorted(diffs))
 
 
-def _require_positive_int(value: Any, *, label: str) -> int:
-    if _number_kind(value) != "i" or int(value) <= 0:
-        raise ValueError(f"{label} must be a positive integer, got {value!r}")
-    return int(value)
-
-
 def _require_nonneg_int(value: Any, *, label: str) -> int:
     if _number_kind(value) != "i" or int(value) < 0:
         raise ValueError(f"{label} must be a non-negative integer, got {value!r}")
@@ -3148,7 +3354,9 @@ def _normalize_runner_binding(args: argparse.Namespace, spec: Dict[str, Any], *,
     """Resolve the job and collective identically for execution and custom-profile replay."""
     args.nodes = _require_positive_int(args.nodes, label="job.nodes")
     args.gpus_per_server = _require_positive_int(args.gpus_per_server, label="job.gpus_per_server")
-    if args.servers is None or (_number_kind(args.servers) == "i" and int(args.servers) == 0):
+    strict_ring = requires_ring_preflight(args.collective_type, args.tensor_bytes, args.rank_tensor_bytes,
+                                          args.allgather_model, args.reducescatter_model)
+    if args.servers is None or (not strict_ring and _number_kind(args.servers) == "i" and int(args.servers) == 0):
         if args.nodes % args.gpus_per_server:
             raise ValueError("cannot infer --servers: nodes must be multiple of gpus_per_server")
         args.servers = args.nodes // args.gpus_per_server
@@ -3163,8 +3371,20 @@ def _normalize_runner_binding(args: argparse.Namespace, spec: Dict[str, Any], *,
         nodes=args.nodes, servers=args.servers, gpus_per_server=args.gpus_per_server,
         tp=args.tp, cp=args.cp, dp=args.dp, ep=args.ep, require_tp_within_server=True,
     )
-    args.domain_dims = unique_dims(_parse_dim_list(args.domain_dims or ""))
-    args.placement_order = _parse_dim_list("TP,CP,DP,EP" if args.placement_order is None else args.placement_order)
+    plan = getattr(args, "plan", None)
+    validate_operand(args.tensor_bytes, args.rank_tensor_bytes, plan, kind=args.collective_type)
+    ranked = args.rank_tensor_bytes is not None
+    raw_domain_dims = _parse_runner_dims(
+        "" if args.domain_dims is None else args.domain_dims,
+        field="domain_dims",
+        ranked=ranked,
+    )
+    args.domain_dims = raw_domain_dims if ranked else unique_dims(raw_domain_dims)
+    args.placement_order = _parse_runner_dims(
+        "TP,CP,DP,EP" if args.placement_order is None else args.placement_order,
+        field="placement_order",
+        ranked=ranked,
+    )
     normalize_placement_order(args.placement_order)  # reject ambiguous raw overrides before profile binding
     args.exclude_intra_server = bool(args.exclude_intra_server)
     args.use_triggers = args.collective_type == "allreduce" if args.use_triggers is None else bool(args.use_triggers)
@@ -3179,12 +3399,15 @@ def _normalize_runner_binding(args: argparse.Namespace, spec: Dict[str, Any], *,
     args.p2p_dst_index = int(args.p2p_dst_index) if args.p2p_dst_index is not None else 1
     args.p2p_direction = _parse_p2p_direction(args.p2p_direction if args.p2p_direction is not None else "0->1")
 
-    args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
+    if args.tensor_bytes is not None:
+        args.tensor_bytes = normalize_tensor_bytes(args.tensor_bytes)
     spec_nchannels = _spec_get(spec, "collective.nchannels", _spec_get(spec, "nchannels", None))
     if args.collective_type == "plan":
         # Validate the saved count even when a CLI override would mask it.
         saved_channels = _runner_nchannels(spec_nchannels)
         args.nchannels = _runner_nchannels(cli_nchannels, default=saved_channels)
+    elif strict_ring:
+        args.nchannels = 1 if args.nchannels is None else _require_positive_int(args.nchannels, label="collective.nchannels")
     elif is_byte_vector(args.tensor_bytes) and len(args.tensor_bytes) > 1:
         # Unlike a scalar's zero-as-unset merge, an explicit grouped zero must fail validate_group_limits.
         args.nchannels = cli_nchannels if cli_nchannels is not None else (1 if spec_nchannels is None else spec_nchannels)
@@ -3196,8 +3419,14 @@ def _normalize_runner_binding(args: argparse.Namespace, spec: Dict[str, Any], *,
         () if args.participant_ranks is None else args.participant_ranks, nodes=args.nodes, tensor_bytes=args.tensor_bytes)
     dims = {"TP": args.tp, "CP": args.cp, "DP": args.dp, "EP": args.ep}
     participants = len(args.participant_ranks) or math.prod(dims[d] for d in args.domain_dims)
-    validate_tensor_bytes(args.tensor_bytes, args.collective_type, args.allgather_model, args.alltoall_model,
-                          args.nchannels, participants, reducescatter_model=args.reducescatter_model)
+    if args.rank_tensor_bytes is not None:
+        args.rank_tensor_bytes = validate_rank_tensor_bytes(args.rank_tensor_bytes, args.collective_type,
+            args.allgather_model, args.reducescatter_model, args.nchannels, participants,
+            tensor_bytes=args.tensor_bytes, plan=plan)
+        return
+    if args.tensor_bytes is not None and plan is None:
+        validate_tensor_bytes(args.tensor_bytes, args.collective_type, args.allgather_model, args.alltoall_model,
+                              args.nchannels, participants, reducescatter_model=args.reducescatter_model)
 
 
 def _validate_profile_server_width(profile_name: Optional[str], stock_gpus: Any, actual_gpus: Any) -> None:
@@ -3223,7 +3452,8 @@ def _resolve_runner_group_profile(
 ) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...]]:
     """Validate profile server width and bind the record; only grouped AG reports hardware diagnostics."""
     is_ring_schedule = is_ag_rs_ring(args.collective_type, args.allgather_model, args.reducescatter_model)
-    grouped = is_ring_schedule and is_byte_vector(args.tensor_bytes) and len(args.tensor_bytes) > 1
+    grouped = is_ring_schedule and grouped_allgather_bytes(
+        args.collective_type, args.tensor_bytes, args.rank_tensor_bytes) is not None
     spec_coll = spec.get("collective") if isinstance(spec.get("collective"), dict) else {}
     spec_record = copy_ring_tuning_record(_spec_get(spec, "collective.ring_tuning_record", None))
     spec_overrides = tuple(_spec_get(spec, "collective.overridden_hardware_fields", ()) or ())
@@ -3239,6 +3469,7 @@ def _resolve_runner_group_profile(
             collective = CollectiveConfig(
                 kind=str(args.collective_type),
                 tensor_bytes=args.tensor_bytes,
+                rank_tensor_bytes=args.rank_tensor_bytes,
                 domain_dims=args.domain_dims,
                 placement_order=args.placement_order,
                 nchannels=args.nchannels,
@@ -3467,6 +3698,9 @@ def _runner_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cp", type=int, default=None)
     ap.add_argument("--dp", type=int, default=None)
     ap.add_argument("--ep", type=int, default=None)
+    ap.add_argument("--rank-tensor-bytes", type=_parse_rank_tensor_bytes,
+                    default=None, metavar="JSON_ARRAY",
+                    help="nccl_ring input/output bytes per participant, as a vector or rectangular rank-by-tensor array.")
     ap.add_argument("--tensor-bytes", type=int, default=None)
     ap.add_argument("--seed", type=int, default=None)
 
@@ -3535,17 +3769,11 @@ def main(argv: list[str]) -> int:
             _merge_spec_into_args(args, spec)
         except (ValueError, OSError) as exc:
             return _report_input_error(_stream_collision(inputs, outputs) or exc)
+    else:
+        _bind_fattree_radices(args, {}, strict_ring=args.rank_tensor_bytes is not None)
 
     # Resolve the path inventory before any configuration diagnostic can write
     # to a stream that aliases one of these files.
-    if args.podsize is None:
-        args.podsize = 0
-    if args.tor_down is None:
-        args.tor_down = 16
-    if args.tor_up is None:
-        args.tor_up = 0
-    if args.fattree_oversub is None:
-        args.fattree_oversub = 1
     default_linkspeed_mbps = 400000
     linkspeed = default_linkspeed_mbps if args.linkspeed_mbps is None else args.linkspeed_mbps
     extra_outputs = []
@@ -3602,23 +3830,15 @@ def main(argv: list[str]) -> int:
         return _report_input_error(_stream_collision(inputs, [*outputs, *extra_outputs]) or exc)
 
     # defaults
-    def network_int(field: str, default: int, maximum: int) -> int:
-        value = getattr(args, field)
-        value = _require_positive_int(default if value is None else value, label=f"network.{field}")
-        if value > maximum:
-            raise ValueError(f"network.{field} must be at most {maximum} for NDP, got {value}")
-        return value
-
     if args.seed is None:
         args.seed = 1
     cwnd_was_derived = args.cwnd is None
+    strict_ring = requires_ring_preflight(args.collective_type, args.tensor_bytes, args.rank_tensor_bytes,
+        allgather_model=args.allgather_model, reducescatter_model=args.reducescatter_model, plan=getattr(args, "plan", None))
     try:
-        args.linkspeed_mbps = network_int("linkspeed_mbps", default_linkspeed_mbps, _UINT64_MAX // 1_000_000)
-        args.mtu = _validate_ndp_mtu(9216 if args.mtu is None else args.mtu)
-        args.q = network_int("q", 64, _INT32_MAX)
-        args.cwnd = network_int("cwnd", max(8, args.linkspeed_mbps // 6250), _INT32_MAX)
-        if args.cwnd * args.mtu > _UINT32_MAX:
-            raise ValueError(f"network.cwnd * network.mtu must be at most {_UINT32_MAX} bytes for NDP")
+        args.linkspeed_mbps, args.mtu, args.q, args.cwnd = resolve_ndp_network(
+            linkspeed, 9216 if args.mtu is None else args.mtu, 64 if args.q is None else args.q, args.cwnd,
+            check_pacer_drain=(strict_ring and args.topology in ("rail", "fattree", "fattree3")))
     except ValueError as exc:
         print(f"Error: {exc}.", file=sys.stderr)
         return 2
@@ -3627,7 +3847,7 @@ def main(argv: list[str]) -> int:
 
     if args.rail_selection is None:
         args.rail_selection = "sender_gpu"
-    if args.queue_type is None or args.queue_type == "":
+    if args.queue_type is None or (not strict_ring and args.queue_type == ""):
         # main_ndp default is COMPOSITE; be explicit for reproducibility + alignment.
         args.queue_type = "composite"
     if args.heartbeat_s is None:
@@ -3643,11 +3863,21 @@ def main(argv: list[str]) -> int:
             inferred_spt = _spec_get(spec, "topology.rail_ocs.servers_per_tor", _spec_get(spec, "topology.servers_per_tor", 0))
             if inferred_spt:
                 args.servers_per_tor = int(inferred_spt)
+    if strict_ring and args.topology in ('fattree', 'fattree3'):
+        if args.tor_down <= 0 or args.fattree_oversub <= 0:
+            return _report_input_error('fat-tree requires positive tor_down and oversub')
+        if args.spines is None:
+            args.spines = 0
+        if args.servers_per_tor is None:
+            args.servers_per_tor = 0
     # paths default (after spec merge + after topology-related defaults)
     paths_was_derived = args.paths is None
     if args.paths is None:
         if args.topology == "rail":
             # If user explicitly provided spines/servers_per_tor, infer paths from spines.
+            if strict_ring and (type(args.spines) is not int or type(args.servers_per_tor) is not int
+                                or min(args.spines, args.servers_per_tor) < 1):
+                return _report_input_error('rail requires positive integer spines and servers_per_tor')
             if args.spines in (None, 0) or args.servers_per_tor in (None, 0):
                 raise ValueError(
                     "topology=rail requires explicit spines and servers_per_tor; then paths defaults to spines. "
@@ -3670,7 +3900,10 @@ def main(argv: list[str]) -> int:
             tor_up = int(args.tor_down) // int(args.fattree_oversub)
             args.paths = int(tor_up)
         elif args.topology == "fattree3":
-            raise ValueError("topology=fattree3 requires explicit --paths (or runner.paths in spec); no default inference to avoid silent misconfig.")
+            message = "topology=fattree3 requires explicit --paths (or runner.paths in spec); no default inference to avoid silent misconfig."
+            if strict_ring:
+                return _report_input_error(message)
+            raise ValueError(message)
         else:
             # conservative fallback
             # For -strat ecmp (SCATTER_ECMP), HTSim will clamp to the actual number
@@ -3727,23 +3960,49 @@ def main(argv: list[str]) -> int:
     )
     missing = []
     for k, zero_is_valid in required_fields:
+        if k == "tensor_bytes" and (args.rank_tensor_bytes is not None or getattr(args, "plan", None) is not None):
+            continue
         value = getattr(args, k)
-        if value is None or value == "" or (not zero_is_valid and value == 0):
+        if k == "domain_dims" and args.rank_tensor_bytes is not None and value is not None:
+            continue
+        if value is None or value == "" or (not strict_ring and not zero_is_valid and value == 0):
             missing.append(k)
     if missing:
+        coll = spec.get("collective")
+        if ("tensor_bytes" in missing and isinstance(coll, dict)
+                and all(k in coll and coll[k] is None for k in ("tensor_bytes", "rank_tensor_bytes", "plan"))):
+            return _report_input_error('missing operand')
         print(f"Error: missing required fields: {missing}. Provide via CLI or --spec.", file=sys.stderr)
         return 2
 
     try:
+        if args.spec and "rank_tensor_bytes" in cli_flags:
+            raise ValueError("--spec and --rank-tensor-bytes are mutually exclusive")
         _normalize_runner_binding(args, spec, cli_nchannels=cli_nchannels)
     except ValueError as exc:
-        print(f"Error: {exc}.", file=sys.stderr)
-        return 2
+        return _report_input_error(exc)
     # Before any input is generated, so a rejected run leaves the output directory as it was.
-    from collective_sim_core.schema import validate_link_delays, validate_ns_delays, validate_rail_selection
-    validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
-                         hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
-    validate_rail_selection(args.rail_selection)
+    from collective_sim_core.schema import validate_link_delays, validate_ns_delays
+    if strict_ring:
+        try:
+            topo = TopologyConfig(kind=args.topology, spines=args.spines, servers_per_tor=args.servers_per_tor,
+                                  paths=args.paths, podsize=args.podsize, tor_down=args.tor_down, tor_up=args.tor_up,
+                                  fattree_oversub=args.fattree_oversub, latency_ns=args.latency_ns,
+                                  switch_latency_ns=args.switch_latency_ns)
+            net = NetworkConfig(args.linkspeed_mbps, args.mtu, args.q, args.cwnd, args.rail_selection, args.queue_type)
+            hop = (args.nvlink_latency_us, args.nvlink_bw_GBps)
+            # The ranked plan itself must use the *resolved* profile record, not the
+            # saved one before CLI binding. run_htsim checks it before any output/build.
+            validate_ring_options(topo, net, nodes=args.nodes, servers=args.servers,
+                                  gpus_per_server=args.gpus_per_server, end_us=args.end_us,
+                                  heartbeat_s=args.heartbeat_s, nvlink_hop=None if hop == (None, None) else hop,
+                                  hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
+        except ValueError as exc:
+            return _report_input_error(exc)
+    else:
+        validate_link_delays(args.topology, latency_ns=args.latency_ns, switch_latency_ns=args.switch_latency_ns,
+                             hop_latency_us=args.hop_latency_us, switch_latency_us=args.switch_latency_us)
+        validate_rail_selection(args.rail_selection)
     if args.rail_selection == "receiver_gpu" and args.topology == "mixnet":
         # MixNet sends a flow between two groups through a gateway node it picks itself.
         raise ValueError("network.rail_selection=receiver_gpu is not defined for topology=mixnet")
@@ -3754,12 +4013,6 @@ def main(argv: list[str]) -> int:
         mixnet_delays_ns = {"mixnet.ocs_link_latency_ns": args.mixnet_ocs_link_latency_ns,
                             "mixnet.ocs_switch_latency_ns": args.mixnet_ocs_switch_latency_ns}
         validate_ns_delays({name: delay for name, delay in mixnet_delays_ns.items() if delay is not None})
-    # Only an all-to-all defines an empty payload: every pair still exchanges one
-    # byte. The other kinds size their cross-server flows from the payload, and
-    # htsim never finishes a zero-size flow.
-    if args.tensor_bytes == 0 and args.collective_type not in ("alltoall", "plan"):
-        print(f"Error: tensor_bytes=0 is defined only for alltoall, not {args.collective_type}.", file=sys.stderr)
-        return 2
 
     # Topology-specific required args (avoid silent defaults)
     if args.topology == "rail":
@@ -3813,13 +4066,10 @@ def main(argv: list[str]) -> int:
         print("Error: set a finite nvlink_latency_us >= 0 and a finite nvlink_bw_GBps > 0 together, or neither.",
               file=sys.stderr)
         return 2
-    # htsim_ndp reads -end with atoi into an int, and an end time of 0 runs without a horizon.
-    if not (type(args.end_us) is int and 1 <= args.end_us <= 2**31 - 1):
-        print(f"Error: end_us must be an integer in 1..{2**31 - 1} us, the horizons htsim_ndp reads as given; "
-              f"got {args.end_us!r}.", file=sys.stderr)
-        return 2
-    if not (type(args.heartbeat_s) is int and args.heartbeat_s >= 0):
-        print(f"Error: heartbeat_s must be an integer >= 0 s; got {args.heartbeat_s!r}.", file=sys.stderr)
+    try:
+        validate_run_intervals(args.end_us, args.heartbeat_s)
+    except ValueError as exc:
+        print(f"Error: {exc}.", file=sys.stderr)
         return 2
 
     rail_ocs_gen: Optional[Dict[str, Any]] = None
@@ -3970,6 +4220,8 @@ def main(argv: list[str]) -> int:
             _eprint(_red(f"[htsim_runner] WARNING: ignoring spec(topology.ocs_topo_file)={args.ocs_topo_file!r} because topology.rail_ocs.generate=true"))
         args.ocs_topo_file = str((out_dir / "rail_ocs.topo").resolve())
 
+    payload_field = ({"rank_tensor_bytes": args.rank_tensor_bytes} if args.rank_tensor_bytes is not None else
+                     {"tensor_bytes": args.tensor_bytes})
     if args.print_args:
         # For printing only: fill in derived topology params to avoid confusing "0"/None defaults.
         topo_tor_up = getattr(args, "tor_up", None)
@@ -3984,6 +4236,7 @@ def main(argv: list[str]) -> int:
             "job": {"nodes": args.nodes, "servers": args.servers, "gpus_per_server": args.gpus_per_server},
             "parallel": {"tp": args.tp, "cp": args.cp, "dp": args.dp, "ep": args.ep},
             "collective": {
+                **payload_field,
                 "type": collective_spec.collective_type,
                 "domain_dims": list(collective_spec.domain_dims),
                 "placement_order": list(collective_spec.placement_order),
@@ -4053,7 +4306,7 @@ def main(argv: list[str]) -> int:
             cp=args.cp,
             dp=args.dp,
             ep=args.ep,
-            tensor_bytes=args.tensor_bytes,
+            **payload_field,
             linkspeed_mbps=args.linkspeed_mbps,
             mtu=args.mtu,
             q_pkts=args.q,
@@ -4082,7 +4335,7 @@ def main(argv: list[str]) -> int:
             switch_latency_ns=args.switch_latency_ns,
             hop_latency_us=args.hop_latency_us,
             switch_latency_us=args.switch_latency_us,
-            paths=int(args.paths),
+            paths=args.paths,
             queue_type=str(args.queue_type),
             rail_selection=args.rail_selection,
             progress=args.progress,
@@ -4093,6 +4346,14 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:
         return _report_input_error(exc)
 
+    grouped = grouped_allgather_bytes(args.collective_type, args.tensor_bytes, args.rank_tensor_bytes)
+    record = collective_spec.ring_tuning_record
+    if args.rank_tensor_bytes is not None and grouped is not None and record is not None:
+        cross_server = groups_are_cross_server(args.gpus_per_server, servers=args.servers,
+            participant_ranks=args.participant_ranks, placement_order=args.placement_order,
+            domain_dims=args.domain_dims, dim_sizes={d: getattr(args, d.lower()) for d in PLACEMENT_DIMS})
+        record = effective_uniform_grouped_record(grouped, len(args.rank_tensor_bytes), args.nchannels, record,
+                                                  cross_server=cross_server)
     payload: Dict[str, Any] = {
         "collective_type": collective_spec.collective_type,
         "domain_dims": list(collective_spec.domain_dims),
@@ -4120,9 +4381,8 @@ def main(argv: list[str]) -> int:
         "cp": args.cp,
         "dp": args.dp,
         "ep": args.ep,
-        "tensor_bytes": args.tensor_bytes,
-        **group_diagnostics(args.tensor_bytes, collective_spec.ring_tuning_record,
-                            overridden_hardware_fields),
+        **payload_field,
+        **group_diagnostics(grouped, record, overridden_hardware_fields),
         "linkspeed_mbps": args.linkspeed_mbps,
         "mtu_bytes": args.mtu,
         "q_pkts": args.q,

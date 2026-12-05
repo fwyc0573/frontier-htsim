@@ -20,6 +20,7 @@ RAIL_SELECTIONS = ("sender_gpu", "receiver_gpu")
 # The traffic record and NDP timed local event use all 64 bits. Network senders
 # additionally require a representable packet-rounded extent (or a signed EQDS backlog).
 MAX_FLOW_BYTES = (1 << 64) - 1
+INT32_MAX = (1 << 31) - 1
 
 
 def unique_dims(dims: Sequence[str]) -> tuple[str, ...]:
@@ -285,6 +286,17 @@ def copy_ring_tuning_record(
     return {str(key): seq(_plain_number(item) for item in pair) for key, pair in record.items()}
 
 
+def grouped_allgather_bytes(kind, payload, rows):
+    """Return the ordinary multi-tensor operand, including its uniform ranked spelling."""
+    if kind == "allgather":
+        if rows is not None:
+            if len(rows[0]) > 1 and all(rows[0]) and all(row == rows[0] for row in rows):
+                return rows[0]
+        elif is_byte_vector(payload) and len(payload) > 1:
+            return payload
+    return None
+
+
 def group_diagnostics(payload, record, overrides):
     if is_byte_vector(payload) and len(payload) > 1:
         return {"protocol_source": "ll_only" if record is None else "tuning_record",
@@ -311,6 +323,84 @@ def _number_kind(value) -> Optional[str]:
     if not (numpy_scalar or (type(value) is numpy.ndarray and value.ndim == 0)):
         return None
     return {"i": "i", "u": "i", "f": "f"}.get(value.dtype.kind)
+
+
+def validate_ndp_mtu(mtu) -> int:
+    maximum = 65_471  # UINT16_MAX minus NdpPacket::ACKSIZE
+    if _number_kind(mtu) != "i" or not 1 <= int(mtu) <= maximum:
+        raise ValueError(f"Invalid -mtu '{mtu}': NDP payload "
+                         f"(network.mtu must be a positive integer in 1..{maximum} bytes)")
+    return int(mtu)
+
+
+def resolve_ndp_network(linkspeed_mbps, mtu, q, cwnd, *, check_pacer_drain: bool = False):
+    """Use the same native option ranges for an empty and a transmitting ring."""
+    def count(name, value, maximum):
+        if _number_kind(value) != "i" or int(value) <= 0:
+            raise ValueError(f"network.{name} must be a positive integer, got {value!r}")
+        if int(value) > maximum:
+            raise ValueError(f"network.{name} must be at most {maximum} for NDP, got {value}")
+        return int(value)
+
+    speed = count("linkspeed_mbps", linkspeed_mbps, MAX_FLOW_BYTES // 1_000_000)
+    mtu = validate_ndp_mtu(mtu)
+    # sim/ndp.cpp:1874,1950 indexes an uninitialized pull CDF whenever drain time truncates to 0 ps.
+    if check_pacer_drain and int(((mtu + 64) * 8_000_000_000_000) / (speed * 1_000_000)) < 1:
+        raise ValueError(
+            f"network.linkspeed_mbps={speed} leaves zero NDP packet drain time at network.mtu={mtu}"
+        )
+    q = count("q", q, 2**31 - 1)
+    cwnd = count("cwnd", max(8, speed // 6250) if cwnd is None else cwnd, 2**31 - 1)
+    if cwnd * mtu > 2**32 - 1:
+        raise ValueError(f"network.cwnd * network.mtu must be at most {2**32 - 1} bytes for NDP")
+    return speed, mtu, q, cwnd
+
+
+def validate_ring_topology(kind, *, nodes, servers, gpus_per_server, linkspeed_mbps, spines,
+                           servers_per_tor, podsize, tor_down, tor_up, oversub):
+    """Check the dimensions consumed by native rail and generated fat-tree ring runs."""
+    counts = {"nodes": nodes}
+    if kind == "rail":
+        counts.update(servers=servers, gpus_per_server=gpus_per_server, spines=spines,
+                      servers_per_tor=servers_per_tor)
+    for name, value in counts.items():
+        if _number_kind(value) != "i" or not 1 <= int(value) <= INT32_MAX:
+            raise ValueError(f"{kind} requires {name} in 1..{INT32_MAX}, got {value!r}")
+    if kind == "rail":
+        return
+    if linkspeed_mbps % 1000 or linkspeed_mbps // 1000 > INT32_MAX:
+        raise ValueError("linkspeed_mbps must be a multiple of 1000 with Gbps in the signed 32-bit range")
+    if tor_down <= 0 or oversub <= 0 or tor_down < oversub:
+        raise ValueError("fat-tree requires tor_down >= oversub >= 1")
+    # The native reader multiplies uint64_t rates before taking the ratio.
+    speed_bps = (linkspeed_mbps // 1000) * 1_000_000_000
+    for factor, count in (("nodes", nodes), ("oversub", oversub)):
+        if int(count) * speed_bps > MAX_FLOW_BYTES:
+            raise ValueError(f"fat-tree {factor} * speed_bps exceeds the unsigned 64-bit range")
+    if nodes % tor_down or tor_down % oversub or nodes % oversub:
+        raise ValueError("incompatible fat-tree nodes, tor_down and oversub: exact division required")
+    up = tor_down // oversub  # The two-tier generator always derives this, ignoring tor_up.
+    if tor_down + up > 96:
+        raise ValueError("fat-tree ToR needs more than 96 ports")
+    if kind == "fattree":
+        agg_ports = nodes // tor_down
+    else:
+        if podsize <= 0 or nodes % podsize or podsize % tor_down or tor_up not in (0, up):
+            raise ValueError("incompatible fattree3 nodes, podsize, tor_down, tor_up and oversub")
+        if nodes // podsize > 64:
+            raise ValueError("fattree3 core needs more than 64 ports")
+        agg_ports = 2 * (podsize // tor_down)  # same radix up and down
+    if agg_ports > 64:
+        raise ValueError("fat-tree aggregation switch needs more than 64 ports")
+
+
+def validate_run_intervals(end_us, heartbeat_s):
+    # htsim_ndp reads -end with atoi; zero runs without a horizon.
+    if not (type(end_us) is int and 1 <= end_us < 2**31):
+        raise ValueError(f"end_us must be an integer in 1..{2**31 - 1} us, the horizons htsim_ndp reads as given; "
+                         f"got {end_us!r}")
+    if not (type(heartbeat_s) is int and heartbeat_s >= 0):
+        raise ValueError(f"heartbeat_s must be an integer >= 0 s; got {heartbeat_s!r}")
 
 
 def normalize_tensor_bytes(payload):
@@ -345,10 +435,75 @@ def is_ag_rs_ring(kind, allgather_model, reducescatter_model):
             (kind == "reducescatter" and reducescatter_model == "nccl_ring"))
 
 
+def _require_positive_int(value: Any, *, label: str) -> int:
+    if _number_kind(value) != "i" or int(value) <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def requires_ring_preflight(kind, tensor, ranked, allgather_model, reducescatter_model, *, plan=None):
+    # Both empty and transmitting ranked operands take the same preflight. A
+    # scalar zero on AG/RS is not an empty ring: it is an invalid transfer.
+    return ranked is not None
+
+
+_UNSET_TENSOR_BYTES = object()
+
+
+def normalize_rank_tensor_bytes(payload) -> tuple[tuple[int, ...], ...]:
+    if not _sequence(payload) or not payload:
+        raise ValueError("rank_tensor_bytes must be a nonempty rank-by-tensor sequence")
+    rows = payload if _sequence(payload[0]) else [(b,) for b in payload]
+    width = len(rows[0])
+    result = []
+    for row in rows:
+        if not _sequence(row) or not width or len(row) != width:
+            raise ValueError("rank_tensor_bytes requires rectangular, nonempty tensor rows")
+        if any(_number_kind(b) != "i" or not 0 <= int(b) <= MAX_FLOW_BYTES for b in row):
+            raise ValueError("rank_tensor_bytes requires exact non-negative integers within the unsigned 64-bit flow size")
+        result.append(tuple(map(int, row)))
+    return tuple(result)
+
+
+def validate_rank_tensor_bytes(payload, kind, allgather_model, reducescatter_model, nchannels,
+                               participants=None, *, tensor_bytes=None, plan=None):
+    if tensor_bytes is not None or plan is not None:
+        raise ValueError("rank_tensor_bytes is mutually exclusive with tensor_bytes and plan")
+    if not is_ag_rs_ring(kind, allgather_model, reducescatter_model):
+        raise ValueError("rank_tensor_bytes requires nccl_ring allgather or reducescatter")
+    if _number_kind(nchannels) != "i" or int(nchannels) < 1:
+        raise ValueError(f"collective.nchannels must be a positive integer, got {nchannels!r}")
+    if participants is not None and _sequence(payload) and payload and len(payload) != participants:
+        raise ValueError(f"rank_tensor_bytes has {len(payload)} entries for {participants} participants")
+    sizes = normalize_rank_tensor_bytes(payload)
+    if grouped_allgather_bytes(kind, None, sizes) is not None:
+        from .allgather_plan import validate_group_limits
+        validate_group_limits(len(sizes[0]), nchannels)
+    return sizes
+
+
+def validate_operand(tensor, ranked, plan, *, kind=None):
+    # Older plan specs carry a scalar zero as a sentinel, not a second operand.
+    if kind == "plan" and plan is not None and ranked is None and _number_kind(tensor) and tensor == 0:
+        return
+    count = sum(value is not None for value in (tensor, ranked, plan))
+    if count == 0:
+        raise ValueError("missing operand: tensor_bytes must be provided when rank_tensor_bytes and plan are absent")
+    if count > 1:
+        raise ValueError("scalar/grouped tensor_bytes, rank_tensor_bytes and plan are mutually exclusive")
+
+
+def validate_scalar_transfer(payload, kind):
+    if payload == 0 and kind != "alltoall":
+        raise ValueError(f"tensor_bytes=0 is defined only for alltoall, not {kind}")
+
+
 def validate_tensor_bytes(payload, kind, allgather_model, alltoall_model, nchannels, participants=None,
-                          *, reducescatter_model=None):
+                          *, reducescatter_model=None, for_execution=True):
     """Return canonical bytes after checking the payload against the selected schedule."""
     payload = normalize_tensor_bytes(payload)
+    if for_execution:
+        validate_scalar_transfer(payload, kind)
     if is_byte_matrix(payload):
         validate_all_to_allv(payload, participants)
         validate_all_to_allv_schedule(kind, alltoall_model)
@@ -403,6 +558,12 @@ class ClusterConfig:
     servers: int
     gpus_per_server: int
 
+    def __post_init__(self) -> None:
+        for name in ("servers", "gpus_per_server"):
+            value = getattr(self, name)
+            if type(value) is not int and _number_kind(value) == "i":
+                object.__setattr__(self, name, int(value))
+
 
 @dataclass(frozen=True)
 class ParallelismConfig:
@@ -410,6 +571,49 @@ class ParallelismConfig:
     cp: int = 1
     dp: int = 1
     ep: int = 1
+
+    def __post_init__(self) -> None:
+        for name in ("tp", "cp", "dp", "ep"):
+            value = getattr(self, name)
+            if type(value) is not int and _number_kind(value) == "i":
+                object.__setattr__(self, name, int(value))
+
+
+def _valid_dims(dims):
+    return _sequence(dims) and bool(dims) and all(d in PLACEMENT_DIMS for d in dims)
+
+
+def _domain_size(domain_dims, dim_sizes):
+    return prod(_require_positive_int(dim_sizes[d], label=d.lower()) for d in unique_dims(domain_dims))
+
+
+def _ranked_profile_layout_fits(parallelism, gpus_per_server, *, servers=..., collective=None):
+    """Check layout and row cardinality without materializing any domain group."""
+    dim_sizes = {d: getattr(parallelism, d.lower()) for d in PLACEMENT_DIMS}
+    if any(_number_kind(v) != "i" or int(v) <= 0 for v in (*dim_sizes.values(), gpus_per_server)):
+        return False
+    nodes = prod(map(int, dim_sizes.values()))
+    width = int(gpus_per_server)
+    if nodes > INT32_MAX or nodes % width != 0 or width % int(parallelism.tp) != 0:
+        return False
+    if servers is not ... and (_number_kind(servers) != "i" or nodes != int(servers) * width):
+        return False
+    if collective is None or collective.rank_tensor_bytes is None:
+        return True
+    rows = collective.rank_tensor_bytes
+    dims, order = collective.domain_dims, collective.placement_order
+    if (not _sequence(rows) or not rows
+            or not _valid_dims(dims) or len(unique_dims(dims)) != len(dims)
+            or not _valid_dims(order) or len(unique_dims(order)) != len(order)):
+        return False
+    ranks = collective.participant_ranks
+    if ranks is not None:
+        try:
+            parsed = participant_group(ranks, nodes=nodes, tensor_bytes=None)
+        except ValueError:
+            return False
+        return bool(parsed) and len(rows) == len(parsed)
+    return len(rows) == _domain_size(dims, dim_sizes)
 
 
 @dataclass(frozen=True)
@@ -449,7 +653,7 @@ class CollectiveConfig:
     #                  Matrices require nccl_pairwise and carry no self traffic.
     #
     #   p2p / t2g:     direct transfer size (bytes).
-    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] = 1 << 20
+    tensor_bytes: int | float | Sequence[int] | Sequence[Sequence[int]] | None = _UNSET_TENSOR_BYTES
     # Must be explicitly provided by users because it defines communication scope.
     domain_dims: Optional[Tuple[str, ...]] = None
     # Must be explicitly provided by users because it defines rank/layout mapping.
@@ -477,32 +681,71 @@ class CollectiveConfig:
     participant_ranks: Optional[Tuple[int, ...]] = None
     plan: Optional[Dict[str, Any]] = None
     local_parameters: Optional[Dict[str, Any]] = None
+    # In participant order: input shards for AllGather, reduced output shards for ReduceScatter.
+    rank_tensor_bytes: Optional[tuple[tuple[int, ...], ...]] = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "tensor_bytes", normalize_tensor_bytes(self.tensor_bytes))
+        tensor = self.tensor_bytes
+        if tensor is _UNSET_TENSOR_BYTES:
+            tensor = 1 << 20 if self.rank_tensor_bytes is None and self.plan is None else None
+        validate_operand(tensor, self.rank_tensor_bytes, self.plan, kind=self.kind)
+        if self.rank_tensor_bytes is not None:
+            sizes = validate_rank_tensor_bytes(self.rank_tensor_bytes, self.kind, self.allgather_model,
+                                              self.reducescatter_model, self.nchannels, tensor_bytes=tensor, plan=self.plan)
+            object.__setattr__(self, "rank_tensor_bytes", sizes)
+        elif tensor is not None:
+            tensor = normalize_tensor_bytes(tensor)
+        object.__setattr__(self, "tensor_bytes", tensor)
         if _number_kind(self.nchannels) == "i":
             object.__setattr__(self, "nchannels", int(self.nchannels))
         if self.participant_ranks is not None:
             object.__setattr__(self, "participant_ranks", parse_participant_ranks(self.participant_ranks))
-        if self.domain_dims is not None:
-            object.__setattr__(self, "domain_dims", unique_dims(self.domain_dims))
-        if self.placement_order is not None:
-            object.__setattr__(self, "placement_order", unique_dims(self.placement_order))
+        for name in ("domain_dims", "placement_order"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if self.rank_tensor_bytes is not None:
+                if not _valid_dims(value):
+                    raise ValueError(f"collective.{name} must be non-empty with dimensions from {PLACEMENT_DIMS}")
+                dims = tuple(value)
+                if len(set(dims)) != len(dims):
+                    raise ValueError(f"collective.{name} must not contain duplicates")
+            else:
+                dims = unique_dims(value)
+            object.__setattr__(self, name, dims)
 
     def validate_payload(self, parallelism):
         if self.participant_ranks == ():
             raise ValueError("collective.participant_ranks must not be empty when provided")
         participants = None
-        if is_byte_matrix(self.tensor_bytes):
+        if self.rank_tensor_bytes is not None or is_byte_matrix(self.tensor_bytes):
             if self.participant_ranks is not None:
                 participants = len(self.participant_ranks)
             else:
+                if not self.domain_dims:
+                    raise ValueError("collective.domain_dims must be explicitly provided and non-empty")
                 sizes = {key.upper(): size for key, size in asdict(parallelism).items()}
                 if any(d not in sizes for d in self.domain_dims):
                     raise ValueError(f"invalid domain dimension in {self.domain_dims}")
-                participants = prod(sizes[d] for d in self.domain_dims)
+                if self.rank_tensor_bytes is not None:
+                    if len(set(self.domain_dims)) != len(self.domain_dims):
+                        raise ValueError("collective.domain_dims must not contain duplicates")
+                    participants = _domain_size(self.domain_dims, sizes)
+                else:
+                    participants = prod(int(sizes[d]) if _number_kind(sizes[d]) == "i" else sizes[d]
+                                        for d in self.domain_dims)
+        if self.rank_tensor_bytes is not None:
+            validate_rank_tensor_bytes(self.rank_tensor_bytes, self.kind, self.allgather_model,
+                                       self.reducescatter_model, self.nchannels, participants,
+                                       tensor_bytes=self.tensor_bytes, plan=self.plan)
+            return
+        if self.plan is not None:
+            return
+        # As in legacy runner specs, an explicit scalar zero can be serialized;
+        # pricing and runner binding reject it where no empty transfer is defined.
         validate_tensor_bytes(self.tensor_bytes, self.kind, self.allgather_model, self.alltoall_model,
-                              self.nchannels, participants, reducescatter_model=self.reducescatter_model)
+                              self.nchannels, participants, reducescatter_model=self.reducescatter_model,
+                              for_execution=False)
 
 
 @dataclass(frozen=True)
@@ -516,6 +759,7 @@ class NetworkConfig:
     # NIC a server sends a cross-server flow through: with "sender_gpu" the sending GPU's own,
     # with "receiver_gpu" the one with the receiving GPU's index, so both ends are on one rail.
     rail_selection: str = "sender_gpu"
+    queue_type: str = "composite"
 
     def __post_init__(self) -> None:
         # The window below is derived from the speed, so the speed is checked first.
@@ -584,7 +828,10 @@ class Scenario:
         object.__setattr__(self, "_profile_is_builtin", None)
         object.__setattr__(self, "_profile_stock", None)
         if self.scenario_profile is not None:
-            if self.cluster.servers > 0:
+            ranked = self.collective.rank_tensor_bytes is not None
+            if (_ranked_profile_layout_fits(self.parallelism, self.cluster.gpus_per_server,
+                                            servers=self.cluster.servers, collective=self.collective)
+                    if ranked else self.cluster.servers > 0):
                 from .scenario_profiles import (
                     _get_raw_scenario_profile_builder,
                     is_builtin_scenario_profile,
@@ -592,13 +839,6 @@ class Scenario:
                 )
 
                 is_builtin = is_builtin_scenario_profile(self.scenario_profile)
-                record = resolve_ring_tuning_record(
-                    self.scenario_profile,
-                    gpus_per_server=self.cluster.gpus_per_server,
-                    collective=self.collective,
-                    parallelism=self.parallelism,
-                )
-                copied_record = copy_ring_tuning_record(record)
                 lookup_key = _stock_lookup_key(
                     self.scenario_profile,
                     self.cluster.servers,
@@ -607,9 +847,10 @@ class Scenario:
                 )
                 active = _active_stock_profiles()
                 if lookup_key in active:
-                    object.__setattr__(self, "ring_tuning_record", copied_record)
+                    # Only stock hardware is needed for the outer scenario's width check and diff.
+                    object.__setattr__(self, "ring_tuning_record", None)
                     object.__setattr__(self, "overridden_hardware_fields", ())
-                    object.__setattr__(self, "_derived_record_ref", copied_record)
+                    object.__setattr__(self, "_derived_record_ref", None)
                     object.__setattr__(self, "_derived_overrides_ref", ())
                     object.__setattr__(self, "_profile_is_builtin", is_builtin)
                     object.__setattr__(self, "_profile_stock", stock_hardware_snapshot(self))
@@ -628,6 +869,10 @@ class Scenario:
                         f"scenario profile {self.scenario_profile!r} describes servers with "
                         f"{stock.cluster.gpus_per_server} GPUs; the cluster has {self.cluster.gpus_per_server}"
                     )
+                copied_record = copy_ring_tuning_record(resolve_ring_tuning_record(
+                    self.scenario_profile, gpus_per_server=self.cluster.gpus_per_server,
+                    collective=self.collective, parallelism=self.parallelism,
+                ))
                 overrides = diff_hardware_fields(
                     topology=self.topology,
                     network=self.network,
@@ -690,19 +935,54 @@ class Scenario:
             object.__setattr__(self, key, val)
 
     def allgather_group_diagnostics(self):
-        return group_diagnostics(self.collective.tensor_bytes, self.ring_tuning_record, self.overridden_hardware_fields)
+        c = self.collective
+        grouped = grouped_allgather_bytes(c.kind, c.tensor_bytes, c.rank_tensor_bytes)
+        record = self.ring_tuning_record
+        if (c.rank_tensor_bytes is not None and grouped is not None and record is not None
+                and is_ag_rs_ring(c.kind, c.allgather_model, c.reducescatter_model)
+                and _number_kind(c.nchannels) == "i" and int(c.nchannels) >= 1
+                and _ranked_profile_layout_fits(self.parallelism, self.cluster.gpus_per_server,
+                                               servers=self.cluster.servers, collective=c)):
+            from .allgather_plan import validate_group_limits
+            from .ranked_ring_plan import effective_uniform_grouped_record, groups_are_cross_server
+
+            # Diagnostics can be queried before validate(). Don't plan an invalid communicator.
+            try:
+                validate_group_limits(len(grouped), int(c.nchannels))
+                dim_sizes = {d: int(getattr(self.parallelism, d.lower())) for d in PLACEMENT_DIMS}
+                validate_placement_order(c.placement_order, dim_sizes)
+                servers, gpus = int(self.cluster.servers), int(self.cluster.gpus_per_server)
+                ranks = participant_group(c.participant_ranks or (), tensor_bytes=None,
+                                          nodes=servers * gpus)
+                cross_server = groups_are_cross_server(gpus, servers=servers, participant_ranks=ranks,
+                    placement_order=c.placement_order, domain_dims=c.domain_dims, dim_sizes=dim_sizes)
+                record = effective_uniform_grouped_record(grouped, len(c.rank_tensor_bytes), int(c.nchannels),
+                                                          record, cross_server=cross_server)
+            except ValueError:
+                pass
+        return group_diagnostics(grouped, record, self.overridden_hardware_fields)
 
     def validate(self) -> None:
-        nodes = self.parallelism.tp * self.parallelism.cp * self.parallelism.dp * self.parallelism.ep
-        expected_nodes = self.cluster.servers * self.cluster.gpus_per_server
+        c = self.collective
+        check_ring = requires_ring_preflight(c.kind, c.tensor_bytes, c.rank_tensor_bytes,
+                                             c.allgather_model, c.reducescatter_model)
+        if check_ring:
+            for section in (self.parallelism, self.cluster):
+                for dim in fields(section):
+                    _require_positive_int(getattr(section, dim.name), label=dim.name)
+            nodes = prod(int(getattr(self.parallelism, dim)) for dim in ("tp", "cp", "dp", "ep"))
+            expected_nodes = int(self.cluster.servers) * int(self.cluster.gpus_per_server)
+        else:
+            nodes = self.parallelism.tp * self.parallelism.cp * self.parallelism.dp * self.parallelism.ep
+            expected_nodes = self.cluster.servers * self.cluster.gpus_per_server
         if nodes != expected_nodes:
             raise ValueError(
                 f"nodes mismatch: tp*cp*dp*ep={nodes} but servers*gpus_per_server={expected_nodes}"
             )
         if self.collective.plan is not None:
             validate_collective_plan(self.collective.plan)
-            if (self.collective.kind != "plan" or self.collective.tensor_bytes != 0
-                    or self.collective.participant_ranks is not None):
+            validate_operand(c.tensor_bytes, c.rank_tensor_bytes, c.plan, kind=c.kind)
+            if c.kind != "plan" or c.participant_ranks is not None:
                 raise ValueError("Plan must not contain scalar payload or participant override")
             if (self.cluster != ClusterConfig(2, 8) or self.parallelism != ParallelismConfig(tp=8, dp=2)
                     or tuple(self.collective.placement_order or ()) != ("TP", "DP")):
@@ -825,9 +1105,24 @@ class Scenario:
                     "intra_server.nvlink_alltoall_launch_overhead_us must be >= 0"
                 )
 
+        if check_ring:
+            hop = None if self.intra_server.model != "nvlink_analytic" else (
+                self.intra_server.nvlink_latency_us,
+                self.intra_server.nvlink_one_way_bw_GBps * self.intra_server.nvlink_efficiency)
+            validate_ring_run(self.topology, self.network, nodes=nodes, end_us=self.runner.end_us,
+                              heartbeat_s=self.runner.heartbeat_s,
+                              servers=self.cluster.servers, gpus_per_server=self.cluster.gpus_per_server,
+                              collective=c, op=c.kind, rows=c.rank_tensor_bytes, dim_sizes=_dim_sizes,
+                              nvlink_hop=hop, record=self.ring_tuning_record)
+
     def to_runner_spec(self) -> Dict[str, Any]:
         self.validate()
-        nodes = self.cluster.servers * self.cluster.gpus_per_server
+
+        def count(value):
+            return int(value) if _number_kind(value) == "i" else value
+
+        servers = count(self.cluster.servers)
+        gpus = count(self.cluster.gpus_per_server)
         diagnostics = self.allgather_group_diagnostics()
         active_ring_record = (
             self.ring_tuning_record is not None
@@ -854,6 +1149,14 @@ class Scenario:
         elif diagnostics or active_ring_record:
             # Explicit null distinguishes an intentionally anonymous spec from a legacy profile-less export.
             profile_meta["scenario_profile"] = None
+        tensor = self.collective.tensor_bytes
+        if self.collective.rank_tensor_bytes is not None:
+            payload = {"rank_tensor_bytes": [list(row) for row in self.collective.rank_tensor_bytes]}
+        elif self.collective.plan is not None and tensor is None:
+            payload = {}
+        else:
+            payload = {"tensor_bytes": ([list(row) for row in tensor] if is_byte_matrix(tensor) else
+                                        list(tensor) if is_byte_vector(tensor) else tensor)}
         # htsim_runner.py reads `seed` from top-level spec["seed"] (primary path).
         return {
             **profile_meta,
@@ -872,25 +1175,17 @@ class Scenario:
             },
             # htsim_runner reads nodes/servers/gpus_per_server from job.* (primary path).
             "job": {
-                "nodes": nodes,
-                "servers": self.cluster.servers,
-                "gpus_per_server": self.cluster.gpus_per_server,
+                "nodes": count(servers * gpus),
+                "servers": servers,
+                "gpus_per_server": gpus,
             },
             # htsim_runner reads tp/cp/dp/ep from parallel.* (primary path).
-            "parallel": {
-                "tp": self.parallelism.tp,
-                "cp": self.parallelism.cp,
-                "dp": self.parallelism.dp,
-                "ep": self.parallelism.ep,
-            },
+            "parallel": {name: count(size) for name, size in asdict(self.parallelism).items()},
             # htsim_runner reads collective params from collective.* (primary path).
             "collective": {
                 **({"plan": self.collective.plan} if self.collective.plan is not None else {}),
                 "type": self.collective.kind,
-                "tensor_bytes": ([list(row) for row in self.collective.tensor_bytes]
-                                 if is_byte_matrix(self.collective.tensor_bytes) else
-                                 list(self.collective.tensor_bytes) if is_byte_vector(self.collective.tensor_bytes)
-                                 else self.collective.tensor_bytes),
+                **payload,
                 **({"ring_tuning_record": copy_ring_tuning_record(self.ring_tuning_record, json_ready=True)}
                    if diagnostics or active_ring_record else {}),
                 **diagnostics,
@@ -942,16 +1237,20 @@ class Scenario:
         cluster = ClusterConfig(**data["cluster"])
         parallelism = ParallelismConfig(**data.get("parallelism", {}))
         collective = CollectiveConfig(**collective_raw)
-        collective.validate_payload(parallelism)
+        profile_name = data.get("scenario_profile")
+        derive_profile = profile_name is not None and (collective.rank_tensor_bytes is None or
+            _ranked_profile_layout_fits(parallelism, cluster.gpus_per_server, servers=cluster.servers,
+                                        collective=collective))
+        if profile_name is None or derive_profile:
+            collective.validate_payload(parallelism)
         topology_raw = dict(data.get("topology", {}))
         network_raw = dict(data.get("network", {}))
         intra_server_raw = dict(data.get("intra_server", {}))
-        profile_name = data.get("scenario_profile")
         ring_tuning_record = data.get("ring_tuning_record")
         if profile_name is not None and ring_tuning_record is not None:
             raise ValueError("ring_tuning_record cannot be combined with scenario_profile; "
                              "omit scenario_profile to use an explicit tuning record")
-        if profile_name is not None:
+        if derive_profile:
             # A named profile supplies the hardware sections; an explicit field overrides it.
             from .scenario_profiles import _get_raw_scenario_profile_builder
 
@@ -992,6 +1291,7 @@ class Scenario:
             intra_server=intra_server,
             scenario_profile=profile_name,
             ring_tuning_record=ring_tuning_record,
+            overridden_hardware_fields=tuple(data.get("overridden_hardware_fields", ())),
         )
 
 
@@ -1036,6 +1336,74 @@ def validate_rail_selection(rail_selection: Any) -> None:
     if rail_selection not in RAIL_SELECTIONS:
         raise ValueError(
             f"network.rail_selection must be one of {'|'.join(RAIL_SELECTIONS)}, got {rail_selection!r}")
+
+
+def validate_ring_options(topology, network, *, nodes, servers, gpus_per_server, end_us, heartbeat_s,
+                          nvlink_hop, hop_latency_us=None, switch_latency_us=None):
+    """Validate effective native options before resolving a CLI profile or planning a ring."""
+    kind = topology.kind
+    if kind not in ("rail", "fattree", "fattree3"):
+        raise ValueError(f"unsupported ring topology.kind={kind!r}")
+    if type(topology.paths) is not int or not 1 <= topology.paths <= 10000:
+        raise ValueError("topology.paths must be an integer in 1..10000")
+    for name in ("spines", "servers_per_tor", "podsize", "tor_down", "tor_up", "fattree_oversub"):
+        value = getattr(topology, name)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"topology.{name} must be a non-negative integer")
+    speed, mtu, q, cwnd = resolve_ndp_network(network.linkspeed_mbps, network.mtu, network.q, network.cwnd,
+                                              check_pacer_drain=True)
+    validate_ring_topology(kind, nodes=nodes, servers=servers, gpus_per_server=gpus_per_server,
+                           linkspeed_mbps=speed, spines=topology.spines,
+                           servers_per_tor=topology.servers_per_tor, podsize=topology.podsize,
+                           tor_down=topology.tor_down, tor_up=topology.tor_up, oversub=topology.fattree_oversub)
+    validate_link_delays(kind, latency_ns=topology.latency_ns, switch_latency_ns=topology.switch_latency_ns,
+                         hop_latency_us=hop_latency_us, switch_latency_us=switch_latency_us)
+    validate_rail_selection(network.rail_selection)
+    if network.queue_type not in ("composite", "composite_ecn", "lossless", "lossless_input"):
+        raise ValueError(f"unsupported network.queue_type={network.queue_type!r}")
+    validate_run_intervals(end_us, heartbeat_s)
+    if nvlink_hop is not None:
+        lat, bw = nvlink_hop
+        if not (type(bw) in (int, float) and 0 < bw <= sys.float_info.max):
+            raise ValueError("nvlink_bw_GBps must be positive and finite")
+        if not (type(lat) in (int, float) and 0 <= lat <= 2**64 / 1e6 and round(float(lat) * 1e6) < 2**64):
+            raise ValueError("nvlink_latency_us must fit the unsigned 64-bit picosecond count")
+    return speed, mtu, q, cwnd
+
+
+def ranked_group_rows(collective, op, rows, *, nodes, dim_sizes):
+    """Bind ranked rows to an explicit group or an implicit domain, without enumerating the domain."""
+    if not _valid_dims(collective.domain_dims):
+        raise ValueError(f"collective.domain_dims must be non-empty with dimensions from {PLACEMENT_DIMS}")
+    if len(set(collective.domain_dims)) != len(collective.domain_dims):
+        raise ValueError("collective.domain_dims must not contain duplicates")
+    if not _valid_dims(collective.placement_order):
+        raise ValueError(f"collective.placement_order must be non-empty with dimensions from {PLACEMENT_DIMS}")
+    order = normalize_placement_order(collective.placement_order)
+    ranks = participant_group(collective.participant_ranks if collective.participant_ranks is not None else (),
+                              nodes=nodes, tensor_bytes=None)
+    expected = len(ranks) if ranks else _domain_size(collective.domain_dims, dim_sizes)
+    rows = validate_rank_tensor_bytes(rows, op, collective.allgather_model, collective.reducescatter_model,
+                                      collective.nchannels, expected)
+    return rows, ranks, order
+
+
+def validate_ring_run(topology, network, *, nodes, gpus_per_server, collective, op, rows, dim_sizes,
+                      record, nvlink_hop, **options):
+    """Validate ranked work with the bound record and actual participant placement, without I/O."""
+    from .layout import domain_groups
+    from .ranked_ring_plan import validate_ranked_ring_stripes
+
+    resolved = validate_ring_options(topology, network, nodes=nodes, gpus_per_server=gpus_per_server,
+                                     nvlink_hop=nvlink_hop, **options)
+    if record is not None:
+        validate_ring_tuning_record(record)
+    rows, ranks, order = ranked_group_rows(collective, op, rows, nodes=nodes, dim_sizes=dim_sizes)
+    groups = [ranks] if ranks else domain_groups(placement_order=order, domain_dims=collective.domain_dims,
+                                                 dim_sizes=dim_sizes)
+    validate_ranked_ring_stripes(op, rows, groups, gpus_per_server, collective.nchannels, resolved[1], record,
+                                 collective.exclude_intra_server, nvlink_hop)
+    return resolved
 
 
 def validate_all_to_allv_schedule(kind: str, model: str) -> None:
