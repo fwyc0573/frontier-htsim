@@ -59,3 +59,5 @@ tests/fixtures/*
 !tests/test_rail_selection.py
 nccl/
 nccl_analysis/
+!tests/fit_h800_service.py
+!tests/test_h800_service.py

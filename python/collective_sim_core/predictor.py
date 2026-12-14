@@ -12,6 +12,7 @@ from .intra_server_model import (
     reject_mixed_group_placement,
 )
 from .runner import run_htsim_runner
+from .h800_service import estimate_service_ms
 from .schema import Scenario
 
 
@@ -111,6 +112,11 @@ def predict_collective_time(
         "assumptions": {**intra_assumptions, **sc.allgather_group_diagnostics(), "combine_rule_source": "collective_algorithm"},
         "raw_runner_payload": payload,
     }
+    service_ms = estimate_service_ms(sc) if network_ms else 0.0
+    if service_ms:
+        result["breakdown"]["service_ms"] = service_ms
+        result["assumptions"]["service"] = "h800_rail_fitted_residual"
+        result["predicted_time_ms"] = result["breakdown"]["combined_ms"] = combined_ms + service_ms
     if warnings:
         result["warnings"] = warnings
     return result
