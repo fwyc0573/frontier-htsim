@@ -301,10 +301,12 @@ def grouped_allgather_bytes(kind, payload, rows):
     return None
 
 
-def group_diagnostics(payload, record, overrides, dp2=None):
-    if dp2 is not None:
+def group_diagnostics(payload, record, overrides, profile=None):
+    if profile is not None:
+        if profile.ring is None:
+            return {"protocol_source": "unframed", "overridden_hardware_fields": []}
         return {"protocol_source": "tuning_record", "overridden_hardware_fields": [],
-                "effective_nchannels": dp2.channels, "allgather_algorithms": ["RING", "PAT"]}
+                "effective_nchannels": profile.channels, "allgather_algorithms": ["RING", "PAT"]}
     if is_byte_vector(payload) and len(payload) > 1:
         return {"protocol_source": "ll_only" if record is None else "tuning_record",
                 "overridden_hardware_fields": list(overrides)}
@@ -967,8 +969,8 @@ class Scenario:
                                                           record, cross_server=cross_server)
             except ValueError:
                 pass
-        from .scenario_profiles import dp2_allgather_profile
-        return group_diagnostics(grouped, record, self.overridden_hardware_fields, dp2_allgather_profile(self))
+        from .scenario_profiles import grouped_profile
+        return group_diagnostics(grouped, record, self.overridden_hardware_fields, grouped_profile(self))
 
     def validate(self) -> None:
         c = self.collective

@@ -505,38 +505,55 @@ def scenario_profile_a800_fattree(
     )
 
 
-class DP2AllGather(NamedTuple):
+class GroupProfile(NamedTuple):
     channels: int
-    ring: Mapping[str, Tuple[float, float]]
-    pat_simple: Tuple[float, float]
+    ring: Optional[Mapping[str, Tuple[float, float]]]
+    pat_simple: Optional[Tuple[float, float]]
 
 
 # NCCL 2.30.7, H800 rail, one rank per server. The scenario requests 16 channels,
 # but each TP8 x DP2 subcommunicator reported two collective channels.
-_H800_DP2 = DP2AllGather(
+_H800_DP2 = GroupProfile(
     2, MappingProxyType({"LL": (11.6, 24.0), "LL128": (22.5, 44.2), "Simple": (22.4, 48.0)}),
     (17.6, 36.0),
 )
 
 
-def dp2_allgather_profile(scenario: Scenario) -> Optional[DP2AllGather]:
-    """Limit PAT to the observed uniform, grouped, same-rail communicators."""
+def h800_rail_domain(scenario: Scenario) -> Optional[str]:
+    """Identify the measured TP8 rail and full-world communicators by layout."""
     c = scenario.collective
-    rows = c.rank_tensor_bytes
+    servers = scenario.cluster.servers
     if (scenario.scenario_profile != "h800_rail" or not getattr(scenario, "_profile_is_builtin", False)
-            or scenario.overridden_hardware_fields or scenario.cluster != cluster_h800_8gpu(2)
-            or scenario.parallelism != ParallelismConfig(tp=8, dp=2)
-            or c.allgather_model != "nccl_ring" or c.nchannels not in (16, _H800_DP2.channels)
-            or tuple(c.domain_dims) != ("DP",) or rows is None or len(rows) != 2
-            or not 2 <= len(rows[0]) <= 4 or grouped_allgather_bytes(c.kind, None, rows) is None):
+            or scenario.overridden_hardware_fields or servers not in (2, 4)
+            or scenario.cluster != cluster_h800_8gpu(servers)
+            or scenario.parallelism != ParallelismConfig(tp=8, dp=servers)
+            or c.nchannels != 16 and not (servers == 2 and c.nchannels == _H800_DP2.channels)):
         return None
-    if c.participant_ranks:
-        ranks = c.participant_ranks
-        if len(ranks) != 2 or ranks[1] - ranks[0] != scenario.cluster.gpus_per_server:
+    ranks = tuple(c.participant_ranks or ())
+    if tuple(c.domain_dims) == ("EP",) and servers == 4 and ranks == tuple(range(32)):
+        return "EP32"
+    if tuple(c.domain_dims) != ("DP",):
+        return None
+    if ranks:
+        if ranks != tuple(range(ranks[0], servers * 8, 8)) or len(ranks) != servers:
             return None
     elif tuple(d for d in c.placement_order if d in ("TP", "DP")) != ("TP", "DP"):
         return None
-    return _H800_DP2
+    return f"DP{servers}"
+
+
+def grouped_profile(scenario: Scenario) -> Optional[GroupProfile]:
+    """Only the two-rank communicator has a measured protocol selection record."""
+    c = scenario.collective
+    sizes = grouped_allgather_bytes(c.kind, c.tensor_bytes, c.rank_tensor_bytes)
+    if c.allgather_model != "nccl_ring" or sizes is None or not 2 <= len(sizes) <= 4:
+        return None
+    domain = h800_rail_domain(scenario)
+    if domain == "DP2" and c.rank_tensor_bytes is not None and len(c.rank_tensor_bytes) == 2:
+        return _H800_DP2
+    if domain in ("DP4", "EP32"):
+        return GroupProfile(c.nchannels, None, None)
+    return None
 
 
 # Rank-zero ring all-gather tuning observations from the H200 EP dispatch communicators.

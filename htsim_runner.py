@@ -66,7 +66,7 @@ from collective_sim_core.ranked_ring_plan import (
     ranked_ring_plan, ring_slice_bytes, validate_local_hop_duration,
 )
 from collective_sim_core.layout import pairwise_transfers
-from collective_sim_core.scenario_profiles import DP2AllGather, dp2_allgather_profile
+from collective_sim_core.scenario_profiles import GroupProfile, grouped_profile
 from collective_sim_core.schema import (
     _number_kind, copy_ring_tuning_record, effective_fattree3_tor_up, group_diagnostics, is_ag_rs_ring, is_byte_matrix,
     INT32_MAX, PLACEMENT_DIMS, is_byte_vector, normalize_placement_order, normalize_tensor_bytes, participant_group,
@@ -201,6 +201,7 @@ class CollectiveSpec:
     # - "pairwise_same_ep": 1->1 traffic: for e in [0,train_gpus), send (train_pod,e)->(gen_pod,e).
     t2g_mode: str = "grouped"
     pat_simple: Optional[Tuple[float, float]] = None
+    unframed_group: bool = False
 
     def __post_init__(self) -> None:
         for name in ("domain_dims", "placement_order"):
@@ -1273,6 +1274,10 @@ def _collective_flows(
                         work = channel_work(rank_tensor_bytes[0][0], n, cross_server)
                 else:
                     work = channel_work(tensor_bytes, n, cross_server)
+                if spec.unframed_group:
+                    # Retain the untuned channel partition but do not assume every
+                    # payload uses LL framing when no protocol was observed.
+                    work = [[(size, None) for size, _ in items] for items in work]
                 rings = _build_channel_rings(by_server, server_ids, len(work))
                 if len(server_ids) > 1:
                     _emit_ring_chain(rings, work, node_to_server=node_to_server,
@@ -3477,7 +3482,7 @@ def _resolve_runner_group_profile(
     cwnd_was_derived: bool,
     paths_was_derived: bool,
     rail_ocs_gen: Optional[Dict[str, Any]],
-) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...], Optional[DP2AllGather]]:
+) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...], Optional[GroupProfile]]:
     """Validate profile server width and bind the record; only grouped AG reports hardware diagnostics."""
     is_ring_schedule = is_ag_rs_ring(args.collective_type, args.allgather_model, args.reducescatter_model)
     grouped = is_ring_schedule and grouped_allgather_bytes(
@@ -3544,7 +3549,7 @@ def _resolve_runner_group_profile(
             cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
             exported_nvlink_bw_GBps=exported_nvlink_bw,
         )
-        return record, diffs, None if diffs else dp2_allgather_profile(stock)
+        return record, diffs, None if diffs else grouped_profile(stock)
 
     @cache
     def _effective_hw() -> Dict[str, Any]:
@@ -4132,7 +4137,7 @@ def main(argv: list[str]) -> int:
         }
 
     try:
-        ring_tuning_record, overridden_hardware_fields, dp2 = _resolve_runner_group_profile(
+        ring_tuning_record, overridden_hardware_fields, profile = _resolve_runner_group_profile(
             args,
             spec,
             parser=ap,
@@ -4149,8 +4154,9 @@ def main(argv: list[str]) -> int:
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
         plan=getattr(args, "plan", None),
-        ring_tuning_record=dict(dp2.ring) if dp2 else ring_tuning_record,
-        pat_simple=dp2.pat_simple if dp2 else None,
+        ring_tuning_record=dict(profile.ring) if profile and profile.ring else ring_tuning_record,
+        unframed_group=profile is not None and profile.ring is None,
+        pat_simple=profile.pat_simple if profile else None,
         domain_dims=args.domain_dims,
         placement_order=args.placement_order,
         exclude_intra_server=args.exclude_intra_server,
@@ -4160,7 +4166,7 @@ def main(argv: list[str]) -> int:
         alltoall_channels=args.alltoall_channels,
         alltoall_chunk_bytes=args.alltoall_chunk_bytes,
         alltoall_chunk_inflight_per_peer=args.alltoall_chunk_inflight_per_peer,
-        nchannels=dp2.channels if dp2 else args.nchannels,
+        nchannels=profile.channels if profile else args.nchannels,
         nvlink_hop=(None if args.nvlink_bw_GBps is None
                     else (float(args.nvlink_latency_us), float(args.nvlink_bw_GBps))),
         allgather_model=args.allgather_model,
@@ -4411,7 +4417,7 @@ def main(argv: list[str]) -> int:
         "dp": args.dp,
         "ep": args.ep,
         **payload_field,
-        **group_diagnostics(grouped, record, overridden_hardware_fields, dp2),
+        **group_diagnostics(grouped, record, overridden_hardware_fields, profile),
         "linkspeed_mbps": args.linkspeed_mbps,
         "mtu_bytes": args.mtu,
         "q_pkts": args.q,
