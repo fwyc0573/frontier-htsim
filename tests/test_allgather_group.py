@@ -320,7 +320,7 @@ def test_tuning_record_registry_is_isolated_from_spec_and_caller_mutation():
 
 @pytest.mark.skipif(not (REPO/'sim/datacenter/htsim_ndp').is_file(), reason='needs htsim_ndp')
 @pytest.mark.parametrize('n,servers', [(16, 2), (32, 4)])
-def test_named_profile_builders_match_from_dict_on_h200_and_keep_h800_ll_only(tmp_path, n, servers):
+def test_named_profile_builders_match_from_dict_and_distinguish_h800_ep32(tmp_path, n, servers):
     sizes = [163840, 480, 960]
     coll = CollectiveConfig(kind='allgather', tensor_bytes=sizes, domain_dims=('EP',),
                             placement_order=('EP',), allgather_model='nccl_ring', nchannels=16)
@@ -344,7 +344,8 @@ def test_named_profile_builders_match_from_dict_on_h200_and_keep_h800_ll_only(tm
 
     h800_sc = scenario_profile_h800_rail(servers=servers, collective=coll, parallelism=par)
     assert h800_sc.ring_tuning_record is None
-    assert h800_sc.allgather_group_diagnostics() == {'protocol_source': 'll_only', 'overridden_hardware_fields': []}
+    source = 'unframed' if n == 32 else 'll_only'
+    assert h800_sc.allgather_group_diagnostics() == {'protocol_source': source, 'overridden_hardware_fields': []}
 
     overridden = scenario_profile_h200_rail(
         servers=servers, collective=coll, parallelism=par,

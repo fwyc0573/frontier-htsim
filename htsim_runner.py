@@ -1218,7 +1218,8 @@ def _collective_flows(
         def channel_work(payload, n, cross_server):
             nch = spec.nchannels
             if is_byte_vector(payload) and len(payload) > 1:
-                return channel_stripes(plan_allgather(payload, n, nch, spec.ring_tuning_record), nch)
+                tasks = plan_allgather(payload, n, nch, spec.ring_tuning_record, pat_simple=spec.pat_simple)
+                return _dp2_channel_work(tasks, nch) if spec.pat_simple is not None else channel_stripes(tasks, nch)
             size = payload[0] if is_byte_vector(payload) else payload
             if cross_server and spec.ring_tuning_record is not None and size > 0:
                 return channel_stripes(plan_allgather([size], n, nch, spec.ring_tuning_record), nch)

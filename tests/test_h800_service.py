@@ -64,3 +64,29 @@ def test_ragged_broadcast_work_includes_other_roots():
     one = rail(4, rank_tensor_bytes=[large, small, small, small])
     two = rail(4, rank_tensor_bytes=[large, large, small, small])
     assert estimate_service_ms(two) > estimate_service_ms(one) > 0
+
+
+@pytest.mark.parametrize("n", [2, 4, 32])
+def test_uniform_spelling_does_not_change_pricing(n):
+    ranked = rail(n)
+    plain = rail(n, tensor_bytes=[524288, 2048, 2048], rank_tensor_bytes=None)
+    assert ranked.allgather_group_diagnostics() == plain.allgather_group_diagnostics()
+    assert estimate_service_ms(ranked) == estimate_service_ms(plain) > 0
+    ranked_rs = rail(n, kind="reducescatter", rank_tensor_bytes=[[8192]] * n)
+    plain_rs = rail(n, kind="reducescatter", tensor_bytes=8192, rank_tensor_bytes=None)
+    assert estimate_service_ms(ranked_rs) == estimate_service_ms(plain_rs) > 0
+
+
+def test_dp2_explicit_effective_channels():
+    assert estimate_service_ms(rail(2, nchannels=2)) == estimate_service_ms(rail(2)) > 0
+
+
+def test_ep32_world_layout():
+    explicit = rail(32)
+    world = Scenario.from_dict(dict(
+        scenario_profile="h800_rail", cluster=dict(servers=4, gpus_per_server=8),
+        parallelism=dict(ep=32), collective=dict(
+            kind="allgather", domain_dims=["EP"], placement_order=["EP"],
+            allgather_model="nccl_ring", rank_tensor_bytes=[[524288, 2048, 2048]] * 32,
+            nchannels=16, use_triggers=True, exclude_intra_server=True)))
+    assert estimate_service_ms(world) == estimate_service_ms(explicit) > 0

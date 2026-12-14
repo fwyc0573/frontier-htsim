@@ -56,7 +56,7 @@ _COSTS = {
 def estimate_service_ms(scenario):
     """Price only the measured rail layout, algorithm and overlap policy."""
     c = scenario.collective
-    if (c.kind not in ("allgather", "reducescatter") or c.nchannels != 16
+    if (c.kind not in ("allgather", "reducescatter")
             or c.intra_server_combine_rule is not None or not c.exclude_intra_server
             or not c.use_triggers or scenario.ring_tuning_record is not None):
         return 0.0
@@ -64,16 +64,17 @@ def estimate_service_ms(scenario):
     domain = h800_rail_domain(scenario)
     if model != "nccl_ring" or domain is None:
         return 0.0
+    profile = grouped_profile(scenario)
+    if c.nchannels != 16 and profile is None:
+        return 0.0
     rows = c.rank_tensor_bytes
     if rows is None:
-        if domain != "EP32":
-            return 0.0
         # The unranked runner takes the local shard for both operations.
-        shard = c.tensor_bytes if c.kind == "allgather" else (c.tensor_bytes,)
+        shard = c.tensor_bytes
         if not isinstance(shard, (tuple, list)):
-            return 0.0
-        rows = (shard,) * len(c.participant_ranks)
-    work = service_features(domain, c.kind, rows, grouped_profile(scenario))
+            shard = (shard,)
+        rows = (shard,) * (32 if domain == "EP32" else scenario.parallelism.dp)
+    work = service_features(domain, c.kind, rows, profile)
     if work is None:
         return 0.0
     key, features = work

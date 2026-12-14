@@ -35,8 +35,13 @@ def test_hardware_override_disables_pat():
     assert "effective_nchannels" not in Scenario.from_dict(source).allgather_group_diagnostics()
 
 
-def test_h800_grouped_child_plan(tmp_path, monkeypatch):
-    spec = Scenario.from_dict(scenario()).to_runner_spec()
+@pytest.mark.parametrize("ranked", [True, False])
+def test_h800_grouped_child_plan(tmp_path, monkeypatch, ranked):
+    source = scenario()
+    if not ranked:
+        coll = source["collective"]
+        coll["tensor_bytes"] = coll.pop("rank_tensor_bytes")[0]
+    spec = Scenario.from_dict(source).to_runner_spec()
     assert spec["collective"]["effective_nchannels"] == 2
     assert spec["collective"]["nchannels"] == 16
     path = tmp_path / "input.json"

@@ -114,6 +114,7 @@ def predict_collective_time(
     }
     service_ms = estimate_service_ms(sc) if network_ms else 0.0
     if service_ms:
+        result["breakdown"]["transport_combined_ms"] = combined_ms
         result["breakdown"]["service_ms"] = service_ms
         result["assumptions"]["service"] = "h800_rail_fitted_residual"
         result["predicted_time_ms"] = result["breakdown"]["combined_ms"] = combined_ms + service_ms

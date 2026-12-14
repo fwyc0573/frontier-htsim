@@ -526,13 +526,14 @@ def h800_rail_domain(scenario: Scenario) -> Optional[str]:
     if (scenario.scenario_profile != "h800_rail" or not getattr(scenario, "_profile_is_builtin", False)
             or scenario.overridden_hardware_fields or servers not in (2, 4)
             or scenario.cluster != cluster_h800_8gpu(servers)
-            or scenario.parallelism != ParallelismConfig(tp=8, dp=servers)
-            or c.nchannels != 16 and not (servers == 2 and c.nchannels == _H800_DP2.channels)):
+            or (c.nchannels != 16 and not (servers == 2 and c.nchannels == _H800_DP2.channels))):
         return None
     ranks = tuple(c.participant_ranks or ())
-    if tuple(c.domain_dims) == ("EP",) and servers == 4 and ranks == tuple(range(32)):
-        return "EP32"
-    if tuple(c.domain_dims) != ("DP",):
+    tp8 = scenario.parallelism == ParallelismConfig(tp=8, dp=servers)
+    if tuple(c.domain_dims) == ("EP",) and servers == 4:
+        if ranks == tuple(range(32)) or (not ranks and scenario.parallelism == ParallelismConfig(ep=32)):
+            return "EP32"
+    if not tp8 or tuple(c.domain_dims) != ("DP",):
         return None
     if ranks:
         if ranks != tuple(range(ranks[0], servers * 8, 8)) or len(ranks) != servers:
@@ -549,7 +550,7 @@ def grouped_profile(scenario: Scenario) -> Optional[GroupProfile]:
     if c.allgather_model != "nccl_ring" or sizes is None or not 2 <= len(sizes) <= 4:
         return None
     domain = h800_rail_domain(scenario)
-    if domain == "DP2" and c.rank_tensor_bytes is not None and len(c.rank_tensor_bytes) == 2:
+    if domain == "DP2":
         return _H800_DP2
     if domain in ("DP4", "EP32"):
         return GroupProfile(c.nchannels, None, None)
