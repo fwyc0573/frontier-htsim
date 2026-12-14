@@ -73,8 +73,10 @@ def test_uniform_spelling_does_not_change_pricing(n):
     assert ranked.allgather_group_diagnostics() == plain.allgather_group_diagnostics()
     assert estimate_service_ms(ranked) == estimate_service_ms(plain) > 0
     ranked_rs = rail(n, kind="reducescatter", rank_tensor_bytes=[[8192]] * n)
-    plain_rs = rail(n, kind="reducescatter", tensor_bytes=8192, rank_tensor_bytes=None)
-    assert estimate_service_ms(ranked_rs) == estimate_service_ms(plain_rs) > 0
+    for size in (8192, [8192]):
+        plain_rs = rail(n, kind="reducescatter", tensor_bytes=size, rank_tensor_bytes=None)
+        plain_rs.validate()
+        assert estimate_service_ms(ranked_rs) == estimate_service_ms(plain_rs) > 0
 
 
 def test_dp2_explicit_effective_channels():

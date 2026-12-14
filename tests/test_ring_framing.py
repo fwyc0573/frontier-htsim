@@ -47,9 +47,9 @@ def check_plan_and_emission(monkeypatch, sc, expected):
     plans, framed = [], []
     plan = runner.plan_allgather
 
-    def observe(sizes, *args):
+    def observe(sizes, *args, **kwargs):
         assert list(sizes) == logical
-        tasks = plan(sizes, *args)
+        tasks = plan(sizes, *args, **kwargs)
         plans.append(tasks)
         return tasks
 
