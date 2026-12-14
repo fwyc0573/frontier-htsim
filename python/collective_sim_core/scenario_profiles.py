@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from math import prod
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from .layout import first_domain_group
 from .schema import (
@@ -19,6 +19,7 @@ from .schema import (
     _number_kind,
     _ranked_profile_layout_fits,
     copy_ring_tuning_record,
+    grouped_allgather_bytes,
     is_ag_rs_ring,
     normalize_placement_order,
     participant_group,
@@ -502,6 +503,40 @@ def scenario_profile_a800_fattree(
         intra_server=intra_a800_nvlink(),
         stock_topology=stock_topology,
     )
+
+
+class DP2AllGather(NamedTuple):
+    channels: int
+    ring: Mapping[str, Tuple[float, float]]
+    pat_simple: Tuple[float, float]
+
+
+# NCCL 2.30.7, H800 rail, one rank per server. The scenario requests 16 channels,
+# but each TP8 x DP2 subcommunicator reported two collective channels.
+_H800_DP2 = DP2AllGather(
+    2, MappingProxyType({"LL": (11.6, 24.0), "LL128": (22.5, 44.2), "Simple": (22.4, 48.0)}),
+    (17.6, 36.0),
+)
+
+
+def dp2_allgather_profile(scenario: Scenario) -> Optional[DP2AllGather]:
+    """Limit PAT to the observed uniform, grouped, same-rail communicators."""
+    c = scenario.collective
+    rows = c.rank_tensor_bytes
+    if (scenario.scenario_profile != "h800_rail" or not getattr(scenario, "_profile_is_builtin", False)
+            or scenario.overridden_hardware_fields or scenario.cluster != cluster_h800_8gpu(2)
+            or scenario.parallelism != ParallelismConfig(tp=8, dp=2)
+            or c.allgather_model != "nccl_ring" or c.nchannels not in (16, _H800_DP2.channels)
+            or tuple(c.domain_dims) != ("DP",) or rows is None or len(rows) != 2
+            or not 2 <= len(rows[0]) <= 4 or grouped_allgather_bytes(c.kind, None, rows) is None):
+        return None
+    if c.participant_ranks:
+        ranks = c.participant_ranks
+        if len(ranks) != 2 or ranks[1] - ranks[0] != scenario.cluster.gpus_per_server:
+            return None
+    elif tuple(d for d in c.placement_order if d in ("TP", "DP")) != ("TP", "DP"):
+        return None
+    return _H800_DP2
 
 
 # Rank-zero ring all-gather tuning observations from the H200 EP dispatch communicators.

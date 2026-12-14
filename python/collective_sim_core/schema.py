@@ -238,25 +238,29 @@ def _to_f32(value) -> float:
         return float(numpy.float32(scalar))
 
 
+def validate_tuning_pair(pair, label):
+    if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)) or len(pair) != 2:
+        raise ValueError(f"{label} requires a (latency, bandwidth) pair")
+    for field, value in zip(("latency", "bandwidth"), pair):
+        error = f"{label} {field} must be a finite non-negative number"
+        if _number_kind(value) not in ("i", "f"):
+            raise ValueError(error)
+        if value < 0:
+            raise ValueError(error)
+        try:
+            number = float(value)
+        except OverflowError as exc:
+            raise ValueError(error) from exc
+        if not isfinite(number) or number < 0:
+            raise ValueError(error)
+
+
 def validate_ring_tuning_record(record) -> None:
     if not isinstance(record, Mapping) or set(record) != set(RING_PROTOCOLS):
         raise ValueError(f"ring_tuning_record requires exactly the protocols {RING_PROTOCOLS}")
     enabled = False
     for protocol, pair in record.items():
-        if not isinstance(pair, Sequence) or isinstance(pair, (str, bytes)) or len(pair) != 2:
-            raise ValueError(f"ring_tuning_record {protocol} requires a (latency, bandwidth) pair")
-        for field, value in zip(("latency", "bandwidth"), pair):
-            error = f"ring_tuning_record {protocol} {field} must be a finite non-negative number"
-            if _number_kind(value) not in ("i", "f"):
-                raise ValueError(error)
-            if value < 0:
-                raise ValueError(error)
-            try:
-                number = float(value)
-            except OverflowError as exc:
-                raise ValueError(error) from exc
-            if not isfinite(number) or number < 0:
-                raise ValueError(error)
+        validate_tuning_pair(pair, f"ring_tuning_record {protocol}")
         enabled |= _to_f32(pair[1]) > 0
     if not enabled:
         raise ValueError("ring_tuning_record requires positive bandwidth for at least one protocol")
@@ -297,7 +301,10 @@ def grouped_allgather_bytes(kind, payload, rows):
     return None
 
 
-def group_diagnostics(payload, record, overrides):
+def group_diagnostics(payload, record, overrides, dp2=None):
+    if dp2 is not None:
+        return {"protocol_source": "tuning_record", "overridden_hardware_fields": [],
+                "effective_nchannels": dp2.channels, "allgather_algorithms": ["RING", "PAT"]}
     if is_byte_vector(payload) and len(payload) > 1:
         return {"protocol_source": "ll_only" if record is None else "tuning_record",
                 "overridden_hardware_fields": list(overrides)}
@@ -960,7 +967,8 @@ class Scenario:
                                                           record, cross_server=cross_server)
             except ValueError:
                 pass
-        return group_diagnostics(grouped, record, self.overridden_hardware_fields)
+        from .scenario_profiles import dp2_allgather_profile
+        return group_diagnostics(grouped, record, self.overridden_hardware_fields, dp2_allgather_profile(self))
 
     def validate(self) -> None:
         c = self.collective

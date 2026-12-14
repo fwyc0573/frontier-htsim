@@ -66,6 +66,7 @@ from collective_sim_core.ranked_ring_plan import (
     ranked_ring_plan, ring_slice_bytes, validate_local_hop_duration,
 )
 from collective_sim_core.layout import pairwise_transfers
+from collective_sim_core.scenario_profiles import DP2AllGather, dp2_allgather_profile
 from collective_sim_core.schema import (
     _number_kind, copy_ring_tuning_record, effective_fattree3_tor_up, group_diagnostics, is_ag_rs_ring, is_byte_matrix,
     INT32_MAX, PLACEMENT_DIMS, is_byte_vector, normalize_placement_order, normalize_tensor_bytes, participant_group,
@@ -199,6 +200,7 @@ class CollectiveSpec:
     # - "grouped" (default): k->1 traffic using sender grouping + dst_policy (existing behavior).
     # - "pairwise_same_ep": 1->1 traffic: for e in [0,train_gpus), send (train_pod,e)->(gen_pod,e).
     t2g_mode: str = "grouped"
+    pat_simple: Optional[Tuple[float, float]] = None
 
     def __post_init__(self) -> None:
         for name in ("domain_dims", "placement_order"):
@@ -717,6 +719,29 @@ def _framed_ring_bytes(stripe, protocol):
     return size
 
 
+def _dp2_channel_work(tasks, nchannels):
+    """Expand PAT Simple stripes into ordered sends on each channel.
+
+    For two ranks PAT has postFreq = parallelFactor = 1. Each chunk uses
+    one exchange, so _emit_ring_chain already waits for the previous
+    local send and peer receive and starts the two directions together.
+    """
+    work = [[] for _ in range(nchannels)]
+    for task in tasks:
+        for channel, stripe in enumerate(task.stripes, task.first_channel):
+            if task.algorithm == "RING":
+                work[channel].append((stripe, task.protocol))
+                continue
+            # NCCL 2.30.7 enqueue.cc:735-752,2295-2298. Compute per channel
+            # using the Simple buffer step and the global two-rank byte count.
+            chunk = (4 << 20) // 8
+            while chunk * 32 > 2 * stripe and chunk > 65536:
+                chunk //= 2
+            for offset in range(0, stripe, chunk):
+                work[channel].append((min(chunk, stripe - offset), task.protocol))
+    return work
+
+
 def _emit_ring_chain(
     rings: list[list[int]],
     work: list[list[tuple[int, Optional[str]]]],
@@ -1185,7 +1210,7 @@ def _collective_flows(
         @cache
         def ranked_work(n, cross_server):
             return ranked_ring_plan(spec.collective_type, rank_tensor_bytes, n, spec.nchannels,
-                                    spec.ring_tuning_record, cross_server)
+                                    spec.ring_tuning_record, cross_server, pat_simple=spec.pat_simple)
 
         # All groups share shard geometry; a bound record applies to scalar shards only across servers.
         @cache
@@ -1241,8 +1266,11 @@ def _collective_flows(
                         _emit_ranked_ring_hops(plan, g, by_server, server_ids, node_to_server,
                                                spec, flows, triggers, packet_limit)
                         continue
-                    work = (channel_stripes(plan.grouped_tasks, nch) if plan.mode == "uniform_grouped"
-                            else channel_work(rank_tensor_bytes[0][0], n, cross_server))
+                    if plan.mode == "uniform_grouped":
+                        stripes = _dp2_channel_work if spec.pat_simple is not None else channel_stripes
+                        work = stripes(plan.grouped_tasks, nch)
+                    else:
+                        work = channel_work(rank_tensor_bytes[0][0], n, cross_server)
                 else:
                     work = channel_work(tensor_bytes, n, cross_server)
                 rings = _build_channel_rings(by_server, server_ids, len(work))
@@ -3449,7 +3477,7 @@ def _resolve_runner_group_profile(
     cwnd_was_derived: bool,
     paths_was_derived: bool,
     rail_ocs_gen: Optional[Dict[str, Any]],
-) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...]]:
+) -> Tuple[Optional[Dict[str, Any]], Tuple[str, ...], Optional[DP2AllGather]]:
     """Validate profile server width and bind the record; only grouped AG reports hardware diagnostics."""
     is_ring_schedule = is_ag_rs_ring(args.collective_type, args.allgather_model, args.reducescatter_model)
     grouped = is_ring_schedule and grouped_allgather_bytes(
@@ -3493,7 +3521,7 @@ def _resolve_runner_group_profile(
         )
         _validate_profile_server_width(profile_name, stock.cluster.gpus_per_server, args.gpus_per_server)
         if not is_ring_schedule:
-            return None, ()
+            return None, (), None
         record = resolve_ring_tuning_record(
             profile_name,
             gpus_per_server=int(args.gpus_per_server),
@@ -3501,7 +3529,7 @@ def _resolve_runner_group_profile(
             parallelism=parallelism,
         )
         if not grouped:
-            return record, ()
+            return record, (), None
         eff_hw = _resolve_effective_runner_hardware(
             args,
             cwnd_was_derived=cwnd_was_derived,
@@ -3516,7 +3544,7 @@ def _resolve_runner_group_profile(
             cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
             exported_nvlink_bw_GBps=exported_nvlink_bw,
         )
-        return record, diffs
+        return record, diffs, None if diffs else dp2_allgather_profile(stock)
 
     @cache
     def _effective_hw() -> Dict[str, Any]:
@@ -3546,7 +3574,7 @@ def _resolve_runner_group_profile(
             conflicts = sorted(((binding_fields | {"nchannels"}) & cli_flags).union(_active_hw_cli()))
             if conflicts:
                 raise ValueError(f"{reason}; cannot resolve CLI override(s) {conflicts}")
-        return (spec_record if is_ring_schedule else None), (spec_overrides if grouped else ())
+        return (spec_record if is_ring_schedule else None), (spec_overrides if grouped else ()), None
 
     stock_hw = spec.get("scenario_profile_stock")
     if not isinstance(stock_hw, dict):
@@ -3570,7 +3598,7 @@ def _resolve_runner_group_profile(
                     f"cannot resolve communicator CLI override(s) {changed} in runner subprocess"
                 )
     if not grouped:
-        return (spec_record if is_ring_schedule else None), ()
+        return (spec_record if is_ring_schedule else None), (), None
     return spec_record, _runner_hardware_diffs(
         args,
         _effective_hw(),
@@ -3578,7 +3606,7 @@ def _resolve_runner_group_profile(
         spec_overrides=spec_overrides,
         cli_nvlink_bw_GBps=cli_nvlink_bw_GBps,
         exported_nvlink_bw_GBps=exported_nvlink_bw,
-    )
+    ), None
 
 
 def _runner_parser() -> argparse.ArgumentParser:
@@ -4104,7 +4132,7 @@ def main(argv: list[str]) -> int:
         }
 
     try:
-        ring_tuning_record, overridden_hardware_fields = _resolve_runner_group_profile(
+        ring_tuning_record, overridden_hardware_fields, dp2 = _resolve_runner_group_profile(
             args,
             spec,
             parser=ap,
@@ -4121,7 +4149,8 @@ def main(argv: list[str]) -> int:
     collective_spec = CollectiveSpec(
         collective_type=str(args.collective_type),
         plan=getattr(args, "plan", None),
-        ring_tuning_record=ring_tuning_record,
+        ring_tuning_record=dict(dp2.ring) if dp2 else ring_tuning_record,
+        pat_simple=dp2.pat_simple if dp2 else None,
         domain_dims=args.domain_dims,
         placement_order=args.placement_order,
         exclude_intra_server=args.exclude_intra_server,
@@ -4131,7 +4160,7 @@ def main(argv: list[str]) -> int:
         alltoall_channels=args.alltoall_channels,
         alltoall_chunk_bytes=args.alltoall_chunk_bytes,
         alltoall_chunk_inflight_per_peer=args.alltoall_chunk_inflight_per_peer,
-        nchannels=args.nchannels,
+        nchannels=dp2.channels if dp2 else args.nchannels,
         nvlink_hop=(None if args.nvlink_bw_GBps is None
                     else (float(args.nvlink_latency_us), float(args.nvlink_bw_GBps))),
         allgather_model=args.allgather_model,
@@ -4382,7 +4411,7 @@ def main(argv: list[str]) -> int:
         "dp": args.dp,
         "ep": args.ep,
         **payload_field,
-        **group_diagnostics(grouped, record, overridden_hardware_fields),
+        **group_diagnostics(grouped, record, overridden_hardware_fields, dp2),
         "linkspeed_mbps": args.linkspeed_mbps,
         "mtu_bytes": args.mtu,
         "q_pkts": args.q,

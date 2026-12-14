@@ -1,15 +1,15 @@
-"""NCCL v2.30.7-1 host planner for one isolated ordinary ring all-gather group.
+"""NCCL v2.30.7-1 host planner for one isolated all-gather group.
 
 Models ncclInt8 tasks, 512 threads/channel, default thread thresholds, effective
 workArgsBytes=4096, no tuner plugin or registered buffers. Stripe sizes are host
-planner predictions; no device protocol timing is inferred from them.
+planner predictions. Optional DP2 PAT costs select the algorithm only.
 """
 import ctypes
 from dataclasses import dataclass
 from math import isfinite
 from typing import Optional
 
-from .schema import MAX_FLOW_BYTES, RING_PROTOCOLS as PROTOCOLS, _number_kind, _to_f32, validate_ring_tuning_record
+from .schema import MAX_FLOW_BYTES, RING_PROTOCOLS as PROTOCOLS, _number_kind, _to_f32, validate_ring_tuning_record, validate_tuning_pair
 
 
 MIN_TRAFFIC = 32 << 10
@@ -17,6 +17,7 @@ MAX_CHANNELS = 64
 RING_THREADS = 512
 CELL_ALIGNMENT = 16
 WORK_ARGS_BYTES = 4096
+PAT_LATENCY_BATCH = 1024 // 128  # NCCL_MAX_DEV_WORK_BATCH_BYTES / sizeof(ncclDevWorkColl)
 FLT_MAX = ctypes.c_float(3.4028234663852886e+38).value
 
 
@@ -47,14 +48,23 @@ class RingTask:
     protocol: str
     first_channel: int
     stripes: tuple[int, ...]
+    algorithm: str = "RING"
 
 
 class NoEligibleRingProtocol(ValueError):
     """No enabled protocol has a representable cost for this transfer."""
 
 
-def select_ring_format(traffic, waves, record):
-    """Lowest finite NCCL single-precision cost, with ties in enum order."""
+def _timing_cost_f32(latency, bandwidth, lat_count_f, traffic_f):
+    bw = _to_f32(bandwidth)
+    if bw <= 0:
+        return None
+    cost = _to_f32(_to_f32(_to_f32(latency) * lat_count_f)
+                   + _to_f32(traffic_f / _to_f32(1000.0 * bw)))
+    return cost if isfinite(cost) and 0 <= cost < FLT_MAX else None
+
+
+def _select_ring_with_cost(traffic, waves, record):
     try:
         waves_f, traffic_f = _to_f32(waves), _to_f32(traffic)
         if not isfinite(waves_f) or not isfinite(traffic_f):
@@ -63,25 +73,29 @@ def select_ring_format(traffic, waves, record):
         raise ValueError("ring traffic exceeds the range of protocol timing") from exc
     best_cost, selected = FLT_MAX, None
     for p in PROTOCOLS:
-        latency, bandwidth = record[p]
-        bw = _to_f32(bandwidth)
-        if bw > 0:
-            cost = _to_f32(_to_f32(_to_f32(latency) * waves_f)
-                           + _to_f32(traffic_f / _to_f32(1000.0 * bw)))
-            if isfinite(cost) and 0 <= cost < best_cost:
-                selected, best_cost = p, cost
+        cost = _timing_cost_f32(*record[p], waves_f, traffic_f)
+        if cost is not None and cost < best_cost:
+            selected, best_cost = p, cost
     if selected is None:
         raise NoEligibleRingProtocol("no eligible ring protocol has finite single-precision cost below FLT_MAX")
-    return selected
+    return selected, best_cost, traffic_f
+
+
+def select_ring_format(traffic, waves, record):
+    """Lowest finite NCCL single-precision cost, with ties in enum order."""
+    protocol, _, _ = _select_ring_with_cost(traffic, waves, record)
+    return protocol
 
 
 def ring_channel_threshold(n, wire_format):
     return RING_THREADS * {"LL": 8 * n, "LL128": 8, "Simple": 64}[wire_format]
 
 
-def _plan_runs(sizes, n, nchannels, record):
+def _plan_runs(sizes, n, nchannels, record, *, pat_simple=None):
     order = sorted(range(len(sizes)), key=lambda i: _traffic_bin(n * sizes[i]))
     waves = _ceil_div(len(order), nchannels)
+    pat_waves_f = (_to_f32(_ceil_div(waves, PAT_LATENCY_BATCH))
+                   if record is not None and pat_simple is not None else None)
     begin = 0
     while begin < len(order):
         end = begin + 1
@@ -89,10 +103,18 @@ def _plan_runs(sizes, n, nchannels, record):
             end += 1
         run = order[begin:end]
         traffic = n * sum(sizes[i] for i in run)
-        protocol = "LL" if record is None else select_ring_format(traffic, waves, record)
+        if record is None:
+            algorithm, protocol = "RING", "LL"
+        else:
+            protocol, ring_cost, traffic_f = _select_ring_with_cost(traffic, waves, record)
+            algorithm = "RING"
+            if pat_simple is not None:
+                pat_cost = _timing_cost_f32(*pat_simple, pat_waves_f, traffic_f)
+                if pat_cost is not None and pat_cost < ring_cost:
+                    algorithm, protocol = "PAT", "Simple"
         limit = max(1, min(nchannels, traffic // ring_channel_threshold(n, protocol)))
         for i in run:
-            yield i, protocol, limit
+            yield i, protocol, limit, algorithm
         begin = end
 
 
@@ -102,10 +124,12 @@ def _positive_int(value, label):
     return int(value)
 
 
-def plan_allgather(sizes, n, nchannels, record):
+def plan_allgather(sizes, n, nchannels, record, *, pat_simple=None):
     """Return tasks in plan order, with their consecutive nonempty channel stripes."""
     if record is not None:
         validate_ring_tuning_record(record)
+    if pat_simple is not None:
+        validate_tuning_pair(pat_simple, "pat_simple")
     if not isinstance(sizes, (list, tuple)):
         raise ValueError("ring plan requires tensor sizes as a nonempty list or tuple")
     sizes = [_positive_int(size, "tensor size") for size in sizes]
@@ -123,17 +147,17 @@ def plan_allgather(sizes, n, nchannels, record):
     elif sizes[0] > nchannels * MAX_FLOW_BYTES:
         capacity = nchannels * MAX_FLOW_BYTES
         raise ValueError(f"tensor size {sizes[0]} exceeds the {nchannels}-channel capacity of {capacity} bytes")
-    runs = list(_plan_runs(sizes, n, nchannels, record))
-    k = min(sum(limit for _, _, limit in runs), nchannels)
-    weights = [n * (4 if proto == "LL" else 1) for _, proto, _ in runs]
-    total = sum(max(MIN_TRAFFIC, sizes[i] * w) for (i, _, _), w in zip(runs, weights))
+    runs = list(_plan_runs(sizes, n, nchannels, record, pat_simple=pat_simple))
+    k = min(sum(limit for _, _, limit, _ in runs), nchannels)
+    weights = [n * (4 if proto == "LL" else 1) for _, proto, _, _ in runs]
+    total = sum(max(MIN_TRAFFIC, sizes[i] * w) for (i, _, _, _), w in zip(runs, weights))
     target = CELL_ALIGNMENT * _ceil_div(total // k, CELL_ALIGNMENT)
 
     # enqueue.cc:655-755. The cursor counts whole cells, even when the last
     # cell's padding is omitted from the data sent on the ring.
     channel = occupied = 0
     tasks = []
-    for (i, protocol, _), weight in zip(runs, weights):
+    for (i, protocol, _, algorithm), weight in zip(runs, weights):
         cell = CELL_ALIGNMENT * _ceil_div(_ceil_div(MIN_TRAFFIC, weight), CELL_ALIGNMENT)
         cells = _ceil_div(sizes[i], cell)
         traffic_per_cell = cell * weight
@@ -158,7 +182,7 @@ def plan_allgather(sizes, n, nchannels, record):
         if hi:
             stripes.append(hi * cell)
         stripes[-1] -= cells * cell - sizes[i]
-        tasks.append(RingTask(i, protocol, channel, tuple(stripes)))
+        tasks.append(RingTask(i, protocol, channel, tuple(stripes), algorithm))
         if hi:
             channel += len(stripes) - 1
             occupied = hi * traffic_per_cell

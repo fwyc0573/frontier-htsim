@@ -51,11 +51,13 @@ def local_hop_ps(size_bytes, nvlink_hop):
     return times
 
 
-def _plan_uniform_grouped(sizes, n, nchannels, record, *, cross_server):
+def _plan_uniform_grouped(sizes, n, nchannels, record, *, cross_server, pat_simple=None):
     if record is not None:
         validate_ring_tuning_record(record)
+    if not (cross_server and n == 2 and nchannels == 2 and record is not None):
+        pat_simple = None
     try:
-        return ag.plan_allgather(sizes, n, nchannels, record), record
+        return ag.plan_allgather(sizes, n, nchannels, record, pat_simple=pat_simple), record
     except ag.NoEligibleRingProtocol:
         if cross_server or record is None:
             raise
@@ -63,8 +65,8 @@ def _plan_uniform_grouped(sizes, n, nchannels, record, *, cross_server):
         return ag.plan_allgather(sizes, n, nchannels, None), None
 
 
-def plan_uniform_grouped_allgather(sizes, n, nchannels, record, *, cross_server):
-    tasks, _ = _plan_uniform_grouped(sizes, n, nchannels, record, cross_server=cross_server)
+def plan_uniform_grouped_allgather(sizes, n, nchannels, record, *, cross_server, pat_simple=None):
+    tasks, _ = _plan_uniform_grouped(sizes, n, nchannels, record, cross_server=cross_server, pat_simple=pat_simple)
     return tasks
 
 
@@ -177,7 +179,8 @@ def _kernel_transfers(entries, n, channels, record):
             cursor = (cursor + count) % channels
 
 
-def ranked_ring_plan(op, rank_tensor_bytes, participant_count, n_channels, tuning_record, cross_server):
+def ranked_ring_plan(op, rank_tensor_bytes, participant_count, n_channels, tuning_record, cross_server,
+                     *, pat_simple=None):
     rows = validate_rank_tensor_bytes(rank_tensor_bytes, op, "nccl_ring", "nccl_ring", n_channels,
                                       participant_count)
     if tuning_record is not None:
@@ -186,7 +189,7 @@ def ranked_ring_plan(op, rank_tensor_bytes, participant_count, n_channels, tunin
     n_channels = int(n_channels)
     if mode == "uniform_grouped":
         tasks = plan_uniform_grouped_allgather(rows[0], participant_count, n_channels, tuning_record,
-                                              cross_server=cross_server)
+                                              cross_server=cross_server, pat_simple=pat_simple)
         return RankedRingPlan(mode, grouped_tasks=tuple(tasks))
     if mode != "ranked":
         return RankedRingPlan(mode)
